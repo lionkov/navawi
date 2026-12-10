@@ -10,9 +10,12 @@ import (
 
 // The super file is one entry of superSize bytes, which the store knows
 // as a leaf of the type btSuper: the root directory's head entry, as in a
-// directory, then nextpath[8], then zeros. Its size tells it from a
-// directory, so that Find finds it.
-const superSize = 2 * DirEntrySize
+// directory, then nextpath[8], then zeros. The store's root table names
+// it, under superName.
+const (
+	superSize = 2 * DirEntrySize
+	superName = "navafs"
+)
 
 var btSuper = navawi.EntryType(superSize)
 
@@ -35,7 +38,7 @@ func NextPath() uint64 {
 func ReadSuper() error {
 	var err error
 
-	super.id, err = store.Find(btSuper)
+	super.id, err = store.Root(superName)
 	if err != nil {
 		return err
 	}
@@ -60,6 +63,12 @@ func ReadSuper() error {
 		return err
 	}
 
+	// The root directory's File holds its root, as every File does.
+	super.root.Root, err = store.Ref(super.id, 0)
+	if err != nil {
+		return err
+	}
+
 	super.root.Ref()
 	super.nextpath, _ = gint64(buf[DirEntrySize:])
 	return nil
@@ -77,6 +86,10 @@ func UpdateSuper() error {
 	pint64(atomic.LoadUint64(&super.nextpath), data[DirEntrySize:])
 	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, btSuper)
 	if err != nil {
+		return err
+	}
+
+	if err := store.SetRoot(superName, id); err != nil {
 		return err
 	}
 

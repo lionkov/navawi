@@ -10,9 +10,12 @@ import (
 )
 
 // The super file is one entry that names the current version of a table
-// file: table[8] generation[8]. It is what an application finds after a
-// crash.
-const btTestSuper = BTEntry1
+// file: table[8] generation[8]. The store's root table names it, under
+// superName, which is how an application finds it after a crash.
+const (
+	btTestSuper = BTEntry1
+	superName   = "crash test"
+)
 
 var crashSeed = flag.Int64("crashseed", 1, "seed for the workload of TestCrash")
 
@@ -114,6 +117,10 @@ func (f *crashFile) update(start, end uint64, count int, data []byte) error {
 		return err
 	}
 
+	if err = st.SetRoot(superName, super); err != nil {
+		return err
+	}
+
 	// The new super file keeps the new table file, which keeps the new
 	// data file. Each old file stays live until here, because its ID was
 	// in use.
@@ -154,18 +161,18 @@ func (f *crashFile) randomUpdate(rnd *rand.Rand, maxsize int) error {
 	return f.update(start, end, count, data)
 }
 
-// openCrashFile finds the latest super file in the store and checks the
-// data file that it names. The file has generation 0 if the store has no
-// super file.
+// openCrashFile finds the super file that the store's root table names and
+// checks the data file that it names. The file has generation 0 if the
+// store has no super file.
 func openCrashFile(st *Store) (*crashFile, error) {
 	var buf [16]byte
 
 	f := &crashFile{st: st}
-	super, err := st.Find(btTestSuper)
+	super, err := st.Root(superName)
 	if err == syscall.ENOENT {
 		return f, nil
 	} else if err != nil {
-		return nil, fmt.Errorf("Find: %v", err)
+		return nil, fmt.Errorf("Root: %v", err)
 	}
 
 	n, err, _ := st.Read(super, 0, buf[:], true)
@@ -173,28 +180,31 @@ func openCrashFile(st *Store) (*crashFile, error) {
 		return nil, fmt.Errorf("super file %d: read %d bytes, error %v", super, n, err)
 	}
 
+	// The store holds a file for whoever takes its ID out of an entry.
 	f.super = super
 	f.supersz = uint64(len(buf))
-	f.table, _ = gint64(buf[:])
 	f.gen, _ = gint64(buf[8:])
+	if f.table, err = st.Ref(super, 0); err != nil {
+		return nil, fmt.Errorf("generation %d: Ref: %v", f.gen, err)
+	}
+
 	table, err := readFile(st, f.table)
 	if err != nil {
 		return nil, fmt.Errorf("generation %d, table file %d: %v", f.gen, f.table, err)
 	}
 
-	if f.root, err = tableRoot(table); err != nil {
+	if _, err = tableRoot(table); err != nil {
 		return nil, fmt.Errorf("generation %d: %v", f.gen, err)
+	}
+
+	if f.root, err = st.Ref(f.table, 0); err != nil {
+		return nil, fmt.Errorf("generation %d: Ref: %v", f.gen, err)
 	}
 
 	f.content, err = readFile(st, f.root)
 	if err != nil {
 		return nil, fmt.Errorf("generation %d, data file %d: %v", f.gen, f.root, err)
 	}
-
-	// The store doesn't know that the files are in use.
-	st.bc.AddLiveBlock(f.super)
-	st.bc.AddLiveBlock(f.table)
-	st.bc.AddLiveBlock(f.root)
 	return f, nil
 }
 
@@ -360,7 +370,7 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 	syncs := []syncPoint{{0, f.gen}}
 	err = f.update(100, 200, 300, bytes.Repeat([]byte{0xa5}, 250))
 	if err == nil {
-		_, err = st.Sync(f.super)
+		err = st.Sync(f.super)
 	}
 
 	// Move the log to the next segment. If the crash left a fragment
@@ -372,7 +382,7 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 		data := make([]byte, testConfig.Segmentsz)
 		fill, err = st.Write(0, 0, 0, len(data), data, BTData)
 		if err == nil {
-			_, err = st.Sync(fill)
+			err = st.Sync(fill)
 		}
 	}
 
@@ -436,7 +446,7 @@ func TestCrash(t *testing.T) {
 
 		contents = append(contents, f.content)
 		if rnd.Intn(4) == 0 {
-			if _, err = st.Sync(f.super); err != nil {
+			if err = st.Sync(f.super); err != nil {
 				t.Fatalf("generation %d: Sync: %v", f.gen, err)
 			}
 

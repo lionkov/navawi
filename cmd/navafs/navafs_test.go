@@ -992,28 +992,49 @@ func TestDotlLocks(t *testing.T) {
 }
 
 // A root that a read holds stays readable when a write replaces it and
-// the store commits, until the read releases it.
+// the store commits, until the read releases it; the store then refuses
+// it. That holds for a root that a write made and for one that a lookup
+// took from the directory after a restart.
 func TestReadHoldsRoot(t *testing.T) {
 	tf := newTestFs(t, "9P2000.L")
 	c := tf.mount()
 	writeFile(t, c, "/a", []byte("old"))
-	treeLock.RLock()
-	f := super.root.children["a"]
-	old := f.Root
-	treeLock.RUnlock()
+	check := func(content, next string, committed bool) {
+		t.Helper()
+		treeLock.RLock()
+		f := super.root.children["a"]
+		treeLock.RUnlock()
+		if f == nil {
+			t.Fatal("no File for /a")
+		}
+		old := f.Root
+		if (old%2 == 0) != committed {
+			t.Fatalf("the root of /a is %d", old)
+		}
 
-	hold(old) // as Read does
-	writeFile(t, c, "/a", []byte("new"))
-	syncStore(t)
-	buf := make([]byte, 3)
-	if _, err, _ := store.Read(old, 0, buf, true); err != nil || string(buf) != "old" {
-		t.Fatalf("held root: %q, %v", buf, err)
+		hold(old) // as Read does
+		writeFile(t, c, "/a", []byte(next))
+		syncStore(t)
+		buf := make([]byte, len(content))
+		if _, err, _ := store.Read(old, 0, buf, true); err != nil || string(buf) != content {
+			t.Fatalf("held root: %q, %v", buf, err)
+		}
+
+		release(old)
+		syncStore(t)
+		if _, err, _ := store.Read(old, 0, buf, true); !errors.Is(err, navawi.ErrNotHeld) {
+			t.Fatalf("a released root: error %v", err)
+		}
 	}
+	check("old", "new", false)
 
-	release(old)
-	syncStore(t)
-	if _, err, _ := store.Read(old, 0, buf, true); err == nil {
-		t.Fatal("a released root is still kept")
+	c = tf.restart()
+	if got := readFile(t, c, "/a"); string(got) != "new" {
+		t.Fatalf("after the restart /a holds %q", got)
+	}
+	check("new", "newer", true)
+	if got := readFile(t, c, "/a"); string(got) != "newer" {
+		t.Fatalf("/a holds %q", got)
 	}
 }
 

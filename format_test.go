@@ -2,6 +2,7 @@ package navawi
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -57,13 +58,11 @@ func TestBlockAlignment(t *testing.T) {
 	for n := 1; n <= 2*blockAlign+1; n++ {
 		data := bytes.Repeat([]byte{byte(n)}, n)
 		root, err := st.Write(0, 0, 0, n, data, BTData)
-		if err == nil {
-			root, err = st.Sync(root)
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
 
+		root = diskID(t, st, root)
 		offset := idOffset(root)
 		if offset%blockAlign != 0 || root != offset|idNoIDs {
 			t.Fatalf("%d bytes: ID %#x, offset %d", n, root, offset)
@@ -77,37 +76,16 @@ func TestBlockAlignment(t *testing.T) {
 	}
 }
 
-// Find gives the ID of a block as a commit gives it, with its tags.
-func TestFindID(t *testing.T) {
-	st, _ := newTestStore(t, 1024*1024, testConfig)
-	defer st.Close()
-
-	for _, bt := range []uint16{BTData, BTEntry1} {
-		root, err := st.Write(0, 0, 0, EntryUnit, make([]byte, EntryUnit), bt)
-		if err == nil {
-			root, err = st.Sync(root)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if id, err := st.Find(bt); err != nil || id != root {
-			t.Errorf("Find of type %#x: ID %#x, error %v; want %#x", bt, id, err, root)
-		}
-	}
-}
-
 // A read fails for an ID that does not agree with the block at its
 // offset, and for one that names no block's start.
 func TestReadChecksID(t *testing.T) {
 	st, d := newTestStore(t, 1024*1024, testConfig)
 	data := bytes.Repeat([]byte{7}, 100)
 	root, err := st.Write(0, 0, 0, len(data), data, BTData)
-	if err == nil {
-		root, err = st.Sync(root)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	root = diskID(t, st, root)
 	if err = st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +104,11 @@ func TestReadChecksID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readFile(st, c.id); err == nil {
-			t.Errorf("read of an ID %s succeeded", c.what)
+		// held, so that the read fails for what the ID is
+		holdDiskID(st, c.id)
+		holdDiskID(st, root)
+		if _, err := readFile(st, c.id); err == nil || errors.Is(err, ErrNotHeld) {
+			t.Errorf("read of an ID %s: error %v", c.what, err)
 		}
 		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
 			t.Errorf("after the ID %s: read %d bytes, error %v", c.what, len(got), err)
@@ -171,7 +152,7 @@ func TestFormatVersion(t *testing.T) {
 	for i := 0; i < 16 && err == nil; i++ {
 		var r uint64
 		if r, err = st.Write(0, 0, 0, len(fill), fill, BTData); err == nil {
-			_, err = st.Sync(r)
+			err = st.Sync(r)
 		}
 	}
 	if err == nil || !strings.Contains(err.Error(), "version") {

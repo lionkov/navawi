@@ -25,10 +25,10 @@ type Mark struct {
 	live map[uint64][]uint32
 }
 
-// Mark finds the committed blocks that are live. Its roots are the given
-// ones and every root that the store holds live: one that Write returned
-// and Forget has not been given. A root may be uncommitted; the mark then
-// starts from the committed blocks that its uncommitted blocks refer to.
+// Mark finds the committed blocks that are live. Its roots are the roots
+// that are held, the root table among them. A root may be uncommitted;
+// the mark then starts from the committed blocks that its uncommitted
+// blocks refer to.
 //
 // The mark reads the index nodes and the leaves of entries that the roots
 // reach, and no plain data. It reads the disk itself, and leaves the
@@ -39,8 +39,8 @@ type Mark struct {
 //
 // Mark fails if it cannot read a block that it must follow, or if what
 // it reads is not the block that the ID names.
-func (s *Store) Mark(roots ...uint64) (*Mark, error) {
-	stack, err := s.bc.freeze(roots)
+func (s *Store) Mark() (*Mark, error) {
+	stack, err := s.bc.freeze()
 	if err != nil {
 		return nil, err
 	}
@@ -152,12 +152,11 @@ func (m *Mark) IsLive(id uint64) bool {
 	return i < len(starts) && starts[i] == st
 }
 
-// freeze returns the committed IDs from which a mark starts: the given
-// roots and the roots that the store holds live, where they are
-// committed, and otherwise the committed IDs that their uncommitted
-// blocks refer to. It returns while no commit is under way, so that
-// every block with a committed ID is on the disk.
-func (bc *BlockCache) freeze(roots []uint64) ([]uint64, error) {
+// freeze returns the committed IDs from which a mark starts: the roots
+// that are held, where they are committed, and otherwise the committed
+// IDs that their uncommitted blocks refer to. It returns while no commit
+// is under way, so that every block with a committed ID is on the disk.
+func (bc *BlockCache) freeze() ([]uint64, error) {
 	for {
 		bc.Lock()
 		if bc.err != nil {
@@ -228,12 +227,6 @@ func (bc *BlockCache) freeze(roots []uint64) ([]uint64, error) {
 		}
 
 		return nil
-	}
-
-	for _, id := range roots {
-		if err := walk(id); err != nil {
-			return nil, err
-		}
 	}
 
 	for id := range bc.liveblocks {

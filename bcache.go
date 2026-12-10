@@ -78,6 +78,14 @@ const (
 
 var ErrClosed = errors.New("store is closed")
 
+// ErrNotHeld is the error of a call that is given a root that nobody
+// holds. A root is held from the time that Write, Root or Ref returns it
+// until Forget is given it, once for each time it was returned. The store
+// keeps the files that are held, the files that the root table names, and
+// the files that entries of those name. It may reuse the space of any
+// other.
+var ErrNotHeld = errors.New("root not held")
+
 const (
 	CBlack	= iota
 	CWhite
@@ -100,6 +108,7 @@ type Block struct {
 	ucprev, ucnext	*Block	// list of uncommitted blocks
 	coffset		uint64	// BlockCache.coffset at the time the block is stored
 	blkref		[]uint64// list of IDs of blocks referenced by an index node or a leaf of entries
+	tabroot		bool	// the block is the root of a version of the root table
 	color		int	// for garbage collection
 
 	// block cache stuff
@@ -124,7 +133,8 @@ type BlockCache struct {
 	ocoffset	uint64	// oldest fake offset that might be present in an uncommitted block content
 	ucfirst, uclast	*Block
 	ucsize		uint32	// size of the uncommitted data
-	liveblocks	map[uint64] bool
+	liveblocks	map[uint64] int	// the roots that callers hold, by the IDs they were given, and how many times each
+	roottab		uint64	// ID of the newest root table whose root has been given a disk ID
 	committing	bool	// some blocks have their disk IDs, but are not durable yet
 	committime	time.Duration
 	commitchan	chan chan error
@@ -210,7 +220,8 @@ func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache
 	bc.ucoffset = 1	// should be odd!
 	bc.coffset = 1
 	bc.ocoffset = 1
-	bc.liveblocks = make(map[uint64] bool)
+	bc.liveblocks = make(map[uint64] int)
+	bc.roottab = sm.rootTable()
 	bc.maxucsize = conf.Maxuncommitted
 	bc.committime = conf.Committime
 	bc.commitchan = make(chan chan error)
@@ -412,6 +423,19 @@ func (bc *BlockCache) makeSpace() {
 }
 
 func (bc *BlockCache) Get(offset uint64) (*Block, error) {
+	return bc.get(offset, false)
+}
+
+// GetRoot is Get for the root of a file that a caller of the store names.
+// It fails with ErrNotHeld unless the root is held.
+func (bc *BlockCache) GetRoot(offset uint64) (*Block, error) {
+	return bc.get(offset, true)
+}
+
+// get returns the block with the ID offset. If root is set, the ID is
+// that of a file's root as a caller of the store gave it, and must be
+// held.
+func (bc *BlockCache) get(offset uint64, root bool) (*Block, error) {
 	var err error
 
 	if offset==0 {
@@ -423,6 +447,11 @@ func (bc *BlockCache) Get(offset uint64) (*Block, error) {
 	if bc.err != nil {
 		bc.Unlock()
 		return nil, bc.err
+	}
+
+	if root && bc.liveblocks[offset]==0 {
+		bc.Unlock()
+		return nil, notHeld(offset)
 	}
 
 again:
@@ -533,7 +562,7 @@ func (bc *BlockCache) store(b *Block, live bool, blkref []uint64) error {
 	bc.ucsize += blockSpace(b.Length)
 	b.blkref = blkref
 	if live {
-		bc.liveblocks[b.Offset] = true
+		bc.liveblocks[b.Offset]++
 	}
 
 	return nil
@@ -711,7 +740,7 @@ func (bc *BlockCache) commitIDs(data []byte, esize int) bool {
 // called with bc lock held
 func (bc *BlockCache) removeUncommitted(c1 uint64) {
 	for offset, _ := range bc.ucache {
-		if offset < c1 && !bc.liveblocks[offset] {
+		if offset < c1 && bc.liveblocks[offset]==0 {
 			delete(bc.ucache, offset)
 		}
 	}
@@ -783,6 +812,10 @@ again:
 		// caller holds, and the mark keeps removeUncommitted from dropping
 		// the ucache entry that resolves it.
 		id := blockID(offset, b.blktype)
+		if b.tabroot {
+			bc.roottab = id
+		}
+
 		bc.ucache[b.Offset] = id
 		delete(bc.cache, b.Offset)
 		b.Offset = id
@@ -828,6 +861,7 @@ again:
 
 	bc.ucsize -= n
 	bc.committing = true
+	roottab := bc.roottab
 	bc.Unlock()
 
 	// now replace the uncommitted IDs in the blocks and copy the data
@@ -860,7 +894,7 @@ again:
 		p = p[blockSpace(bb.Length):]
 	}
 
-	err = bc.sm.CommitFragment(frag, n)
+	err = bc.sm.CommitFragment(frag, n, roottab)
 	if err != nil {
 		return err
 	}
@@ -939,20 +973,69 @@ func (bc *BlockCache) NewBlock(blktype uint16, root bool, length uint16) *Block 
 	return b
 }
 
+func notHeld(id uint64) error {
+	return fmt.Errorf("root %d: %w", id, ErrNotHeld)
+}
+
+// AddLiveBlock holds the root offset once more.
 func (bc *BlockCache) AddLiveBlock(offset uint64) {
 	bc.Lock()
 //	debug("BlockCache.AddLiveBlock %p\n", b)
-	bc.liveblocks[offset] = true
+	bc.liveblocks[offset]++
 	bc.Unlock()
 }
 
-func (bc *BlockCache) RemoveLiveBlock(offset uint64) {
+// RemoveLiveBlock gives up one hold of the root offset.
+func (bc *BlockCache) RemoveLiveBlock(offset uint64) error {
 //	debug("Remove live block %p id %d ucid %d\n", b, b.Offset, b.ucid)
 	bc.Lock()
+	defer bc.Unlock()
+	if bc.err != nil {
+		return bc.err
+	}
+
 	// Leave the ucache entry: uncommitted blocks may still refer to the
 	// ID, and removeUncommitted drops it once none can.
-	delete(bc.liveblocks, offset)
-	bc.Unlock()
+	switch n := bc.liveblocks[offset]; {
+	case n > 1:
+		bc.liveblocks[offset]--
+	case n == 1:
+		delete(bc.liveblocks, offset)
+	default:
+		return notHeld(offset)
+	}
+
+	return nil
+}
+
+// checkHeld returns an error unless the root id is held.
+func (bc *BlockCache) checkHeld(id uint64) error {
+	bc.Lock()
+	defer bc.Unlock()
+	if bc.err != nil {
+		return bc.err
+	}
+
+	if id!=IDNull && bc.liveblocks[id]==0 {
+		return notHeld(id)
+	}
+
+	return nil
+}
+
+// checkEntriesHeld returns an error unless every root that the entries in
+// data name is held. esize is the size of an entry.
+func (bc *BlockCache) checkEntriesHeld(data []byte, esize int) error {
+	bc.Lock()
+	defer bc.Unlock()
+	for ; len(data) >= esize; data = data[esize:] {
+		id, _ := gint64(data)
+		if id!=IDNull && id!=IDInval && bc.liveblocks[id]==0 {
+			return notHeld(id)
+		}
+	}
+
+	return nil
 }
 
 func (bc *BlockCache) Stats() string {

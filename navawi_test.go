@@ -2,6 +2,7 @@ package navawi
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -89,11 +90,11 @@ func TestTwoStores(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if r1, err = st1.Sync(r1); err != nil {
+	if err = st1.Sync(r1); err != nil {
 		t.Fatal(err)
 	}
 
-	if r2, err = st2.Sync(r2); err != nil {
+	if err = st2.Sync(r2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -106,7 +107,8 @@ func TestTwoStores(t *testing.T) {
 	}
 }
 
-// Close must commit the live files, and a closed store must refuse work.
+// Close must commit the files that are held, and a closed store must
+// refuse work.
 func TestClose(t *testing.T) {
 	st, d := newTestStore(t, 1024*1024, testConfig)
 	data := bytes.Repeat([]byte{7}, 3000)
@@ -115,18 +117,25 @@ func TestClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Close assigns the final ID; get it through the uncommitted one.
+	// A name leads to the file after the restart.
+	if err = st.SetRoot("file", root); err != nil {
+		t.Fatal(err)
+	}
+
 	if err = st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	id := st.bc.ucache[root]
 	if _, err = st.Write(0, 0, 0, len(data), data, BTData); err != ErrClosed {
 		t.Errorf("Write on a closed store: error %v", err)
 	}
 
-	if _, err = st.Sync(root); err != ErrClosed {
+	if err = st.Sync(root); err != ErrClosed {
 		t.Errorf("Sync on a closed store: error %v", err)
+	}
+
+	if err = st.Forget(root); err != ErrClosed {
+		t.Errorf("Forget on a closed store: error %v", err)
 	}
 
 	if err = st.Close(); err != ErrClosed {
@@ -139,12 +148,17 @@ func TestClose(t *testing.T) {
 	}
 	defer st.Close()
 
+	id, err := st.Root("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	if b, err := readFile(st, id); err != nil || !bytes.Equal(b, data) {
 		t.Errorf("wrong content after Close, error %v", err)
 	}
 }
 
-// Sync of a file that is not live must fail, not wait for a commit that
+// Sync of a file that is not held must fail, not wait for a commit that
 // will never include the file.
 func TestSyncForgotten(t *testing.T) {
 	st, _ := newTestStore(t, 1024*1024, testConfig)
@@ -159,8 +173,8 @@ func TestSyncForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err = st.Sync(root); err == nil {
-		t.Error("Sync of a forgotten file succeeded")
+	if err = st.Sync(root); !errors.Is(err, ErrNotHeld) {
+		t.Errorf("Sync of a forgotten file: error %v", err)
 	}
 }
 
@@ -169,22 +183,20 @@ func TestChecksum(t *testing.T) {
 	st, d := newTestStore(t, 1024*1024, testConfig)
 	data := bytes.Repeat([]byte{7}, 100)
 	root, err := st.Write(0, 0, 0, len(data), data, BTData)
-	if err == nil {
-		root, err = st.Sync(root)
-	}
-
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Fill the first segment, so that the damage is in a sealed segment.
-	// In the active segment a damaged fragment looks like an interrupted
-	// write and ends the log.
+	root = diskID(t, st, root)
+
+	// Fill the first segment, so that the damage is in a segment that
+	// the chain has left. A damaged fragment after the last checkpoint
+	// looks like an interrupted write and ends the chain.
 	fill := make([]byte, 8192)
 	for i := 0; i < 16; i++ {
 		r, err := st.Write(0, 0, 0, len(fill), fill, BTData)
 		if err == nil {
-			_, err = st.Sync(r)
+			err = st.Sync(r)
 		}
 
 		if err != nil {
@@ -193,7 +205,7 @@ func TestChecksum(t *testing.T) {
 	}
 
 	if idOffset(root) >= uint64(testConfig.Segmentsz) || st.sm.seg.offset == 0 {
-		t.Fatalf("root %#x is not in a sealed segment", root)
+		t.Fatalf("root %#x is not in a segment that the chain has left", root)
 	}
 
 	if err = st.Close(); err != nil {
@@ -207,6 +219,7 @@ func TestChecksum(t *testing.T) {
 	}
 	defer st.Close()
 
+	holdDiskID(st, root)
 	_, err = readFile(st, root)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Errorf("read of a damaged block: error %v", err)
@@ -273,7 +286,7 @@ func TestReadDuringCommit(t *testing.T) {
 		}
 
 		refs.Store(root)
-		if _, err := st.Sync(root); err != nil {
+		if err := st.Sync(root); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -316,7 +329,7 @@ func TestWritersForget(t *testing.T) {
 					}
 					root = nroot
 					if i%5 == w {
-						if _, err := st.Sync(root); err != nil {
+						if err := st.Sync(root); err != nil {
 							failed <- fmt.Errorf("writer %d, round %d: Sync(%d): %v", w, i, root, err)
 							return
 						}

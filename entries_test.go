@@ -29,7 +29,8 @@ func records(ids ...uint64) []byte {
 // checkRecords checks that the file root holds a record for each of want,
 // in order, and that each record's ID, once its file is committed, is the
 // committed ID of a file with the content contents[want[i]]. A want of
-// IDNull or IDInval is a record that holds that ID.
+// IDNull or IDInval is a record that holds that ID. It takes each file
+// from its record with Ref, as the only holder that the file may have.
 func checkRecords(t *testing.T, st *Store, root uint64, want []uint64, contents map[uint64][]byte, committed bool) {
 	t.Helper()
 	data, err := readFile(st, root)
@@ -54,12 +55,21 @@ func checkRecords(t *testing.T, st *Store, root uint64, want []uint64, contents 
 		case committed && id%2 != 0:
 			t.Fatalf("record %d names %d, which is not a committed ID", i, id)
 		default:
-			got, err := readFile(st, id)
+			// The record may have received the file's committed ID
+			// since it was read.
+			held, err := st.Ref(root, uint64(i*recLen))
+			if err != nil || held != id && held%2 != 0 {
+				t.Fatalf("record %d names %d: Ref gave %d, error %v", i, id, held, err)
+			}
+			got, err := readFile(st, held)
 			if err != nil {
-				t.Fatalf("record %d names %d: %v", i, id, err)
+				t.Fatalf("record %d names %d: %v", i, held, err)
 			}
 			if !bytes.Equal(got, contents[w]) {
-				t.Fatalf("record %d names %d, which does not hold file %d", i, id, w)
+				t.Fatalf("record %d names %d, which does not hold file %d", i, held, w)
+			}
+			if err := st.Forget(held); err != nil {
+				t.Fatalf("record %d names %d: Forget: %v", i, held, err)
 			}
 		}
 	}
@@ -181,13 +191,12 @@ func runEntries(t *testing.T, conf Config) {
 		st.Forget(id)
 	}
 
-	if root, err = st.Sync(root); err != nil {
+	if err = st.Sync(root); err != nil {
 		t.Fatal(err)
 	}
 	checkRecords(t, st, root, model, contents, true)
 
 	// Splices of committed leaves, around IDs that are new.
-	st.bc.AddLiveBlock(root)
 	data := []byte("a newer file")
 	newer, err := st.Write(0, 0, 0, len(data), data, BTData)
 	if err != nil {
@@ -197,11 +206,15 @@ func runEntries(t *testing.T, conf Config) {
 	splice(0, 0, 0, IDNull, newer)
 	splice(30, 31, 0, newer)
 	st.Forget(newer)
-	if root, err = st.Sync(root); err != nil {
+	if err = st.Sync(root); err != nil {
 		t.Fatal(err)
 	}
 	checkRecords(t, st, root, model, contents, true)
 
+	// After a restart only a name leads to the records.
+	if err := st.SetRoot("records", root); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -210,6 +223,9 @@ func runEntries(t *testing.T, conf Config) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if root, err = st.Root("records"); err != nil {
+		t.Fatal(err)
+	}
 	checkRecords(t, st, root, model, contents, true)
 	checkLeaves(t, st, root, maxleaf)
 }
@@ -229,7 +245,7 @@ func TestEntriesOutliveForget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Sync(later); err != nil {
+	if err := st.Sync(later); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,7 +267,7 @@ func TestEntriesOutliveForget(t *testing.T) {
 	st.bc.removeUncommitted(c1)
 	st.bc.Unlock()
 
-	if root, err = st.Sync(root); err != nil {
+	if err = st.Sync(root); err != nil {
 		t.Fatal(err)
 	}
 	checkRecords(t, st, root, []uint64{file}, map[uint64][]byte{file: data}, true)

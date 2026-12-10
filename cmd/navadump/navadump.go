@@ -6,7 +6,7 @@ import (
 	"github.com/lionkov/navawi"
 )
 
-var root = flag.Uint64("r", 0, "file id")
+var name = flag.String("n", "navafs", "name of the root to dump")
 
 func main() {
 	flag.Parse()
@@ -21,6 +21,14 @@ func main() {
 		return
 	}
 
-	s, err := store.Dump(*root, true)
+	// The store reads only a root that is held, and a named root is the
+	// only one that a new process can take.
+	root, err := store.Root(*name)
+	if err != nil {
+		fmt.Printf("Error: root %q: %s\n", *name, err)
+		return
+	}
+
+	s, _ := store.Dump(root, true)
 	fmt.Printf("%s", s)
 }

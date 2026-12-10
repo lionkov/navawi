@@ -66,7 +66,7 @@ func (s *Store) find(root uint64, offset uint64) (bp *BTPath, err error) {
 		return bp, nil
 	}
 
-	b, err = bc.Get(root)
+	b, err = bc.GetRoot(root)
 	if err!=nil {
 		bc.Unref(b)
 		return nil, err
@@ -668,11 +668,10 @@ func (bc *BlockCache) copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype u
 }
 
 // Replace the content of (@start, @end) with region @count bytes long, with content @data
-// The function creates a file with the changes and returns its ID. The id is subject to change.
-// In order to get the final ID, the Commit function should be called.
-// The Write function adds the newly created ID to the list of live files. When the file
-// is no longer deemed as live, it should be removed using SetLive(..., false) function.
-// If the file's ID is stored in another file, Discard won't affect its storage to the disk.
+// The function creates a file with the changes and returns its ID, which the caller holds
+// until it gives the ID to Forget. The caller must hold @root, and every root that an entry
+// in @data names; Write fails with ErrNotHeld otherwise. A file that nobody holds is kept
+// if its ID is stored in an entry of a file that is kept.
 //
 // Examples:
 // 1) insert 100 bytes at offset 1000
@@ -685,6 +684,12 @@ func (bc *BlockCache) copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype u
 //	write(, 1000, 1100, 100, data)	// len(data) == 100
 //
 func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint64, error) {
+	return s.write(root, start, end, count, data, ctype, false)
+}
+
+// write is Write. If tab is set, the file is the root table: the commit
+// that writes the new root records it as the root table.
+func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uint16, tab bool) (uint64, error) {
 	var l int
 	var newblocks []*Block
 	var rootblk *Block
@@ -702,6 +707,14 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 		var err error
 		keep, err = checkEntries(data, esize)
+		if err!=nil {
+			return 0, err
+		}
+
+		// An entry names only a root that the caller holds: any other
+		// number may be the ID of no block, of a block that is no
+		// root, or of space that has been reused.
+		err = bc.checkEntriesHeld(data, esize)
 		if err!=nil {
 			return 0, err
 		}
@@ -1002,6 +1015,7 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 	}
 
 	rootblk.SetRoot(true)
+	rootblk.tabroot = tab
 	newblocks = append(newblocks, rootblk)
 //	debug("Store root block %v %p %v\n", rootblk.Offset, rootblk.Data, rootblk.Data)
 	// Read the ID before StoreBlocks makes the block visible to the commit
@@ -1212,9 +1226,10 @@ func entryFiles(data []byte, esize int) []uint64 {
 	return ids
 }
 
-// checkEntries checks data that is to be written as entries of esize
-// bytes: its length, and the ID that each entry begins with. It returns
-// the oldest uncommitted ID among them, or zero if there is none.
+// checkEntries checks that data, which is to be written as entries of
+// esize bytes, is whole entries. It returns the oldest uncommitted ID
+// that an entry begins with, or zero if there is none. Whether the IDs
+// are those of roots is for checkEntriesHeld.
 func checkEntries(data []byte, esize int) (uint64, error) {
 	if len(data)%esize != 0 {
 		return 0, errors.New(fmt.Sprintf("data of %d bytes is not a whole number of %d-byte entries", len(data), esize))
@@ -1223,14 +1238,8 @@ func checkEntries(data []byte, esize int) (uint64, error) {
 	keep := uint64(0)
 	for off := 0; off < len(data); off += esize {
 		id, _ := gint64(data[off:])
-		switch {
-		case id%2 == 1:
-			if keep==0 || id<keep {
-				keep = id
-			}
-
-		case id!=IDNull && id!=IDInval && !validID(id):
-			return 0, errors.New(fmt.Sprintf("entry at %d holds the invalid ID %d", off, id))
+		if id%2 == 1 && (keep==0 || id<keep) {
+			keep = id
 		}
 	}
 

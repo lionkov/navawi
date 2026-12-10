@@ -1,7 +1,6 @@
 package navawi
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,6 +50,7 @@ type Store struct {
 	dc	*DiskCache
 	sm	*SegmentManager
 	bc	*BlockCache
+	roots	rootTable
 }
 
 // Open opens the store in the named file or device.
@@ -89,6 +89,12 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 		return nil, err
 	}
 
+	err = s.loadRoots()
+	if err!=nil {
+		s.bc.close()
+		return nil, err
+	}
+
 	return s, nil
 }
 
@@ -98,6 +104,11 @@ func (s *Store) Close() error {
 	err := s.bc.close()
 	if err == ErrClosed {
 		return err
+	}
+
+	// so that the next mount has no fragments to read
+	if err==nil {
+		err = s.sm.Checkpoint()
 	}
 
 	if cerr := s.disk.Close(); err==nil {
@@ -118,9 +129,11 @@ func (s *Store) Stats() string {
 	return s.bc.Stats()
 }
 
-// Return the up-to-date ID for the specified root
+// Id returns the ID that the file root, which the caller holds, has on the
+// disk, or root itself if the file is not committed. The ID is for
+// reports: it is not held, and the store refuses it.
 func (s *Store) Id(root uint64) (uint64, error) {
-	b, err := s.bc.Get(root)
+	b, err := s.bc.GetRoot(root)
 	if err!=nil {
 		return 0, err
 	}
@@ -128,89 +141,38 @@ func (s *Store) Id(root uint64) (uint64, error) {
 	return b.Offset, nil
 }
 
-// Sync makes the file with ID root durable and returns its final ID. The
-// file must be live. When Sync returns without error, the file survives a
-// crash.
-func (s *Store) Sync(root uint64) (uint64, error) {
+// Sync writes the file root, which the caller holds, to the disk, with
+// everything else that is written and not yet there, and returns when it
+// is durable. After a crash the file is found if it is a named root or if
+// a named root leads to it.
+func (s *Store) Sync(root uint64) error {
 //	debug("Sync %v\n", root)
-	if root==0 {
-		return 0, nil
-	}
-
-	if root%2==0 {
-		return root, s.bc.Commit(root)
-	}
-
-	b, err := s.bc.Get(root)
-	if err!=nil {
-		return root, err
-	}
-
-//	debug("blk %p type %x\n", b, b.blktype)
-	if !b.IsRoot() {
-		return root, errors.New("not root")
-	}
-
-	err = s.bc.Commit(root)
-	if err!=nil {
-		return root, err
-	}
-
-	// If the file was not live, the commit dropped it and Id fails.
-	return s.Id(root)
-}
-
-// Forget the file with ID root. If the file is not referenced by other files
-// it will be garbage collected (eventually)
-//
-// A root written by Write stays live, and its ID resolvable, until Forget
-// is called with the ID that Write returned, even after the root is
-// committed.
-func (s *Store) Forget(root uint64) error {
-//	debug("Forget %d\n", root)
-	b, err := s.bc.Get(root)
-	if err!=nil {
+	err := s.bc.checkHeld(root)
+	if err!=nil || root==IDNull {
 		return err
 	}
 
-	if !b.IsRoot() {
-		return errors.New("not root")
-	}
-
-	s.bc.RemoveLiveBlock(root)
-	return nil
+	return s.bc.Commit(root)
 }
 
-// Find the latest file that contains data of the specified type
-// Current implementation allows only short files (with root block at
-// level 0) to be found. Find returns syscall.ENOENT if there is no such
-// file.
-func (s *Store) Find(btype uint16) (uint64, error) {
-	bc := s.bc
-
-	btype |= BTRoot
-	root := uint64(0)
-
-	// first search the uncommitted blocks
-	bc.Lock()
-	for b := bc.uclast; b != nil; b = b.ucprev {
-		if b.blktype == btype {
-			root = b.Offset
-			break
-		}
-	}
-	bc.Unlock()
-
-	if root!=0 {
-		return root, nil
+// Forget gives up one hold of the file root: one for each time that
+// Write, Root or Ref returned the ID. A file that nobody holds, and that
+// no entry of a file that is kept names, is garbage.
+//
+// The ID that the caller was given stays good, whatever commits do to the
+// file, until the caller's last hold of it is given up.
+func (s *Store) Forget(root uint64) error {
+//	debug("Forget %d\n", root)
+	if root==IDNull {
+		return nil
 	}
 
-	// search the committed blocks
-	return s.sm.FindBlock(btype)
+	return s.bc.RemoveLiveBlock(root)
 }
 
+// Size returns the size of the file root, which the caller holds.
 func (s *Store) Size(root uint64) (uint64, error) {
-	b, err := s.bc.Get(root)
+	b, err := s.bc.GetRoot(root)
 	if err!= nil {
 		return 0, err
 	}

@@ -145,6 +145,42 @@ func readFile(st *Store, root uint64) ([]byte, error) {
 	return buf, nil
 }
 
+// diskID makes the file root durable and returns its ID on the disk. The
+// ID is for looking at the disk: nobody holds it, and the store refuses
+// it.
+func diskID(t *testing.T, st *Store, root uint64) uint64 {
+	t.Helper()
+	err := st.Sync(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id, err := st.Id(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if id%2 != 0 {
+		t.Fatalf("root %d has no disk ID after Sync", root)
+	}
+
+	return id
+}
+
+// holdDiskID holds the block with the disk ID id as a root. Only a test
+// can do it: the store gives its callers no ID without a hold, and takes
+// none from them without one.
+func holdDiskID(st *Store, id uint64) {
+	st.bc.AddLiveBlock(id)
+}
+
+// heldRoots returns the number of roots that are held.
+func heldRoots(st *Store) int {
+	st.bc.Lock()
+	defer st.bc.Unlock()
+	return len(st.bc.liveblocks)
+}
+
 // gateDisk is a memDisk whose reads can be held after they have taken the
 // data, so that a test can change the disk before a read returns.
 type gateDisk struct {
@@ -198,84 +234,5 @@ func TestDiskCacheDiscard(t *testing.T) {
 
 	if b[0] != 1 || b[7] != 8 {
 		t.Errorf("read after a write returned stale data: %v", b)
-	}
-}
-
-// A crash can tear the trailer that seals a segment. If the segment is
-// full, that trailer is also the one that ends its log. The segment must
-// then still be the active one, and must seal properly later.
-func TestTornSeal(t *testing.T) {
-	const segsz = 64 * 1024
-
-	d := newMemDisk(2 * segsz)
-	if err := FormatDisk(d, 2*segsz, segsz); err != nil {
-		t.Fatal(err)
-	}
-
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// fill the first segment exactly
-	n := sm.seg.freeSpace() - FGHeaderSize
-	frag, err := sm.AllocFragment(n, n)
-	if err == nil {
-		err = sm.CommitFragment(frag, n)
-	}
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !sm.seg.isFull() {
-		t.Fatalf("%d bytes free in the segment", sm.seg.freeSpace())
-	}
-
-	// the next allocation seals the segment: crash in that write
-	state := append([]byte(nil), d.data...)
-	nwrites := len(d.writes)
-	if _, err = sm.AllocFragment(8, 8); err != nil {
-		t.Fatal(err)
-	}
-
-	if len(d.writes) != nwrites+1 || sm.seg.offset != segsz {
-		t.Fatalf("sealing made %d writes, active segment %d", len(d.writes)-nwrites, sm.seg.offset)
-	}
-
-	w := d.writes[nwrites]
-	copy(state[w.off:], w.data[:3])
-
-	d = &memDisk{data: state}
-	dc := NewDiskCache(d, 4096, 16)
-	sm, err = NewSegmentManager(dc, d)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if sm.seg.offset != 0 || !sm.seg.isFull() {
-		t.Fatalf("after the crash: active segment %d, %d bytes free", sm.seg.offset, sm.seg.freeSpace())
-	}
-
-	frag, err = sm.AllocFragment(8, 8)
-	if err == nil {
-		err = sm.CommitFragment(frag, 8)
-	}
-
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	s, err := readSegmentHeader(dc, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if clean, err := s.scan(dc, nil); err != nil || !clean {
-		t.Errorf("first segment after sealing: clean %v, error %v", clean, err)
-	}
-
-	if off, err := FindActiveSegment(dc); err != nil || off != segsz {
-		t.Errorf("active segment %d, error %v", off, err)
 	}
 }

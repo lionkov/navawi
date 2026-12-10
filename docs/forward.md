@@ -34,9 +34,12 @@ Contents:
   block format with its version, and navafs rebuilt on them (e7a593e).
   Section 5 describes them. This revision of the note follows as its
   own commit.
-- Since then: two fixes to the store (9b58f5f) and the read-only mark,
-  which is committed with this revision of the note ("The mark, as
-  built", section 5).
+- Since then: two fixes to the store (9b58f5f) and the read-only mark
+  (958049a; "The mark, as built", section 5).
+- Committed with this revision of the note: the chain of fragments,
+  the checkpoint, the root table and the hold rule ("The chain, the
+  root table and the hold rule, as built", section 5). The disk format
+  is version 2.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -100,8 +103,12 @@ with the old version.
 - A block not yet on disk has an odd ID drawn from a counter. A commit
   gives the block its disk offset. A map from odd IDs to disk offsets
   resolves the odd ID until the caller forgets it.
-- A root returned by `Write` stays live, and its ID resolvable, until the
-  caller passes that ID to `Forget`.
+- A root is usable only while it is held. `Write`, `Root` and `Ref`
+  return a root with a hold, and `Forget` gives one hold up. Every call
+  that takes a root refuses one that nobody holds, with `ErrNotHeld`,
+  and `Write` refuses an entry that names one. The ID that a caller was
+  given stays good, whatever commits do to the block, until the caller
+  gives up its last hold of it.
 - Two IDs name no block. `IDNull` (0) is the empty file. `IDInval` (2)
   is never a file: an entry may hold it, and every call that takes a
   root refuses it.
@@ -119,8 +126,8 @@ needs no code of the application's to find the IDs.
   the application's.
 - A leaf of entries holds whole entries. The store rounds the leaf limit
   down to a multiple of the entry size, and `Write` refuses data that
-  is not whole entries, an entry whose ID can name nothing, and a
-  splice that would cut a leaf of entries inside an entry.
+  is not whole entries, an entry that names a root the caller does not
+  hold, and a splice that would cut a leaf of entries inside an entry.
 - The mark follows the IDs of entries as it follows those of index
   nodes. The commit replaces each uncommitted ID with the disk offset
   of its file, in place; a read of such a leaf takes the block's lock.
@@ -135,7 +142,7 @@ super file (one 128-byte entry). Section 7 gives the layouts.
 - Uncommitted blocks sit in a list, in the order they were stored.
   `Write` stores a file's leaves first and its root last, so a block
   refers only to blocks earlier in the list.
-- Before each commit, a mark from the live roots drops uncommitted
+- Before each commit, a mark from the held roots drops uncommitted
   blocks that nothing refers to. Versions superseded between two commits
   never reach the disk. This is why few index nodes are written.
 - A commit takes blocks from the head of the list, assigns their disk
@@ -144,44 +151,55 @@ super file (one 128-byte entry). Section 7 gives the layouts.
   `Maxuncommitted` (64 MB), every `Committime` (30 s), or when `Sync` is
   called.
 - `Sync(root)` returns when the root is durable. It flushes everything
-  that was dirty, not only that file.
+  that was dirty, not only that file. It returns no ID: the caller goes
+  on with the one it holds.
 
 ### The disk
 
 ```
 disk:      | segment 0 | segment 1 | segment 2 | ... | segment N |
-                          sealed      active       unused
 
-segment:   | header 32 | fragment | fragment | ... | trailer 8 |  free  | trailer 8 |
-                                                     ^ end of log         ^ end of segment
+segment:   | header 32 | fragment | fragment | ... |  unused  |
 
-fragment:  | header 16 | block | block | ... | padding to 8 bytes |
+segment 0: | header 32 | ... | checkpoint at 4096 | checkpoint at 8192 | fragments from 12288 ...
+
+fragment:  | header 40 | block | block | ... | padding to 8 bytes |
 ```
 
 - **Segment.** 16 MB by default. Its header holds its size, the
   addresses of the previous and next segments, and the version of the
-  disk format (1). A disk of another version does not open. `navafmt` writes every
-  header when it formats the disk, so the chain is fixed. The trailer at
-  the end of the segment says whether it is sealed.
-- **Fragment.** What one commit writes: a header with the size and a
-  CRC-32C of the fragment, then blocks. A commit that does not fit in
-  the active segment writes what fits and continues in the next segment
-  with another fragment.
-- **One tip.** The log grows at `nextfrag` in the active segment. When
-  the next fragment does not fit, the store seals the segment and moves
-  to the next. The last segment is never sealed; the store returns
-  `ErrFull`.
-- **Mount.** The store walks the chain from segment 0 to the first
-  unsealed segment and scans its fragments. The log ends at the first
-  position that holds no valid fragment.
-- **No superblock.** `Find(type)` locates a file by scanning backward
-  from the tip for the latest block of that type. navafs finds its super
-  file this way.
+  disk format (2). A disk of another version does not open. `navafmt`
+  writes every header when it formats the disk.
+- **Fragment.** What one commit writes: a header, then blocks. The
+  header holds the fragment's size, its number, the address of the next
+  fragment, the ID of the root table as of the commit, and a CRC-32C of
+  the fragment.
+- **The chain.** Each fragment has a number one more than the last and
+  names where the next goes: right after itself, or the head of the
+  next segment when less than a fragment header of room is left. When a
+  commit's first block does not fit in the room that is left, an empty
+  fragment leads the chain to the next segment. The chain ends at the
+  first address that does not hold the whole fragment with the next
+  number.
+- **Checkpoint.** A record of a fragment number, the address of that
+  fragment, and the root table before it. Two places in segment 0 hold
+  records, written by turns, 4 KB apart so that the write of one cannot
+  tear the other. The store writes one when the chain enters a new
+  segment and at `Close`.
+- **Mount.** The store takes the newer valid checkpoint record and
+  follows the chain from it. That is at most the fragments of one
+  segment, and none after a `Close`.
+- **The root table.** A file of 64-byte entries, each a root's ID and
+  its name. `SetRoot(name, root)` names a root and `Root(name)` finds
+  it. The table is how an application finds its data after a restart;
+  navafs names its super so. An entry stays once made: a name taken
+  away keeps its entry with `IDNull`.
+- **When the disk is full** the last fragment names no next address,
+  and writes fail with `ErrFull`. The disk still mounts.
 - **Offset order is time order.** A block at a higher offset was written
-  later. This
-  holds only while there is one tip and no space is reused.
+  later. This holds only while there is one tip and no space is reused.
 - **Segments are passive.** They carry no usage count, no age and no
-  state beyond the seal.
+  state.
 
 ### What a crash can and cannot do
 
@@ -198,7 +216,9 @@ guarantees an order:
 
 An application that needs several changes to happen together does it
 through a root. navafs's super file names one consistent tree, and that
-root is a single block in a single fragment.
+root is a single block in a single fragment. The root table is such a
+root for the store as a whole: the fragment that holds its new root
+records it, and a fragment that does not holds the one before.
 
 ### The tools
 
@@ -208,7 +228,7 @@ root is a single block in a single fragment.
 | `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`); block and disk cache statistics on `:6060` |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
-| `cmd/navadump` | Print a file's tree |
+| `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
 
 ## 3. Roadmap
 
@@ -259,6 +279,7 @@ root is a single block in a single fragment.
 | The store cuts entry leaves only between entries, and refuses a splice that would break an entry | 2026-12-10 |
 | Free space is a list in each segment: the segment header points to the first free block, and each free block to the next. No ID and no entry carries a block's length | 2026-12-10 |
 | The cleaner is the garbage collector: a mark from the roots. No reference counts | 2026-12-10 |
+| A root is usable only while held. `Write`, `Root` and `Ref` grant holds, which are counted; `Sync` returns no ID; `Mark` takes no roots | 2026-12-10 |
 
 ### Proposed and not yet confirmed
 
@@ -266,7 +287,6 @@ root is a single block in a single fragment.
   table above lists as decided.
 - The rule that assigns writes to logs (section 7).
 - A commit record for commits that span several logs (section 7).
-- The means by which only the store grants a hold on a root (section 7).
 
 ## 5. Steps 1 and 4, and navafs, as built
 
@@ -278,7 +298,7 @@ are commit afc06d9.
 - `navawi.Open(name, conf)` or `OpenDisk(disk, conf)` returns a `*Store`.
   `Write`, `Read`, `Sync`, `Forget`, `Find`, `Size`, `Id`, `Dump` and
   `Stats` are its methods. The package globals
-  and `Init` are gone.
+  and `Init` are gone. (`Find` has since given way to the root table.)
 - `Config` replaces `Conf` and also holds the commit threshold and the
   commit interval. `DefaultConfig` has the old values.
 - A `Disk` interface (`ReadAt`, `WriteAt`, `Sync`, `Close`) sits under
@@ -353,10 +373,10 @@ All were in the original code.
 
 - Disks written before the format had a version number are refused as
   version 0.
-- A damaged fragment in the active segment looks like a torn tail and
-  silently ends the log there. A checkpoint that records the log end
-  would close the gap.
-- Mount walks every segment to find the active one.
+- A damaged fragment after the last checkpoint looks like a torn tail
+  and silently ends the chain there. The checkpoint, written at each
+  new segment and at `Close`, bounds that to the last segment of a
+  store that was not closed.
 - A write error poisons the store, reads included.
 - The crash test runs one writer. Concurrent writers are tested without
   crashes.
@@ -473,8 +493,8 @@ It is the first part of the garbage collector of section 7, built
 read-only; nothing uses its result yet. The two fixes below are commit
 9b58f5f.
 
-- `Store.Mark(roots...)` in `mark.go`. Its roots are the given ones
-  and every root the store holds live. For an uncommitted root it
+- `Store.Mark()` in `mark.go`. Its roots are the roots that are held,
+  the root table among them. For an uncommitted root it
   starts from the committed blocks that the uncommitted ones refer to,
   which it collects under the block cache's lock; it first waits out a
   commit that is under way, whose blocks have IDs and may not be on
@@ -491,11 +511,9 @@ read-only; nothing uses its result yet. The two fixes below are commit
   in the page cache. The lists take 4 bytes for each live block, 52 KB;
   the whole pass allocated 381 KB, which includes the set of blocks
   read and the growth of the lists.
-- navafs holds no root in the store after a restart: it finds its
-  super with `Find` and reads roots out of entries. A mark with no
-  roots given therefore finds nothing in a navafs store that has just
-  been opened, and navafs must pass its super. The hold rule of section
-  7 is what ends this.
+- When it was built the mark also took roots from its caller, because
+  navafs held none after a restart. The hold rule (below) ended that:
+  the store holds the root table, which names navafs's super.
 - Two faults in the store came to light when the mark was tested
   beside several writers. Both were present in 6933fe1; neither
   involves the mark.
@@ -516,6 +534,134 @@ read-only; nothing uses its result yet. The two fixes below are commit
   without either fix. All tests pass under the race detector; crash
   seeds 1–40 pass. Each of 15 safeguards of the mark and the two fixes
   was removed in a scratch copy, and a test failed for each.
+
+### The chain, the root table and the hold rule, as built
+
+Item 2 of the collector's order of building (section 7). It changes the
+disk format, which is now version 2; a disk of version 1 is refused.
+Section 2 describes the disk as it is now.
+
+**The chain and the checkpoint** (`segment.go`).
+
+- A fragment header is 40 bytes: magic, size, the fragment's number,
+  the address of the next fragment, the root table's ID, and the
+  checksum. The next address is the place after the fragment, or the
+  head of the next segment when less than a header's room is left, or 0
+  when the disk has no room.
+- When a commit's first block does not fit in what is left of a
+  segment, an empty fragment is written there to lead the chain on.
+- Two checkpoint records lie at 4096 and 8192 in segment 0, whose
+  fragments start at 12288. A record holds a fragment number, that
+  fragment's address, and the root table before it. The store writes
+  the records by turns: when the chain enters a segment, after the
+  fragment that leads there is durable, and at `Close`.
+- Mount takes the record with the higher number and follows the chain
+  to the first address that does not hold the whole fragment with the
+  next number. It reads the headers of the segments the chain passes,
+  and no others.
+- Gone: the segment trailers and their seal, `FindActiveSegment`, the
+  scan of a segment at mount, `FindBlock`, and `Store.Find`.
+  `TestTornSeal` went with the trailers.
+- When the last segment has no room for a commit's first block, the
+  write fails with `ErrFull` and the chain is left as it is, so the
+  disk mounts, as it did before.
+
+**The root table** (`roots.go`).
+
+- `SetRoot(name, root)` names a root; `Root(name)` returns it, held.
+  A name is 1 to 56 bytes. `SetRoot` with `IDNull` takes a name away.
+- The table is a file of 64-byte entries, an ID and a name, in the
+  order of the names. `SetRoot` writes one entry. The store keeps the
+  names in memory, read at mount, and searches them there.
+- The commit that writes a new root of the table records its ID in the
+  fragment, and every later fragment repeats it. A naming is durable
+  when a commit has written it; a crash before that leaves the names as
+  the last commit had them.
+- An entry stays once it is made. A name taken away keeps its entry,
+  with `IDNull`.
+
+**The hold rule.**
+
+- The store counts holds for each ID it has given out. `Write`, `Root`
+  and `Ref` each add one; `Forget` takes one away, and fails for a root
+  that is not held.
+- `Ref(root, offset)` returns the ID at the start of the entry at
+  offset in a held file of entries, and holds the file it names. It
+  reads the ID and takes the hold under the leaf's lock, so that a
+  commit cannot replace the ID in the leaf, and drop the means of
+  resolving the old one, in between.
+- `Read`, `Write`, `Size`, `Sync`, `Id`, `Ref`, `SetRoot` and `Dump`
+  refuse a root that is not held, with `ErrNotHeld`. `Write` also
+  refuses data whose entries name a root that is not held. That check
+  took the place of the check that an entry's ID could name a block:
+  no such number is held. `IDNull` needs no hold.
+- A hold is on the ID as it was given. A caller that holds the ID that
+  `Write` returned does not hold the file's disk ID, and the store
+  refuses that one. `Id` still returns the disk ID, for reports.
+- `Sync` returns only an error. `Mark` takes no roots.
+- Cost. A call that takes a root makes one map lookup more, under the
+  lock that the lookup of the root's block takes already. `Write` of
+  entries takes that lock once more, for a lookup for each ID in the
+  data. `Sync` and `Forget` take it once, and no longer read the root's
+  block.
+- navafs. A `File` holds its root once. A lookup takes the root from
+  the directory with `Ref`; the root directory takes its own from the
+  super, which navafs finds as the root named `navafs`. The table that
+  keeps a root while a read uses it now covers committed roots too,
+  since the store refuses a root once it is forgotten: a read of a file
+  takes navafs's own mutex twice, where it took none for a committed
+  root before. navafs panics if it gives up a hold that it does not
+  have.
+- `navadump` takes the name of a root (`-n`), since a number from the
+  command line is not a held root. `navatest` lost its `-r` option for
+  the same reason, and read one root after forgetting it, which is
+  corrected.
+
+**Limits.**
+
+- Nothing reclaims space yet, so the hold rule guards nothing yet. It
+  is in place before the sweep, which depends on it.
+- The chain leads only to the place after a fragment or to the next
+  segment in order. The allocator of item 3 will lead it to free
+  blocks.
+- The checkpoint is written at each new segment and at `Close`, so a
+  mount after a crash reads the fragments of at most one segment. No
+  interval is set within a segment.
+- The root table only grows: an entry of a name taken away is reused
+  when the name is given again, and not otherwise.
+- The crash test still runs one writer.
+
+**Verified.**
+
+- `chain_test.go`: the chain across segments and to a full disk, a
+  mount after each fragment, a stale fragment at the end of the chain,
+  and `TestChainCrash`, which mounts every state that a crash can
+  leave of the writes of 40 fragments and three checkpoints, torn
+  writes among them. `roots_test.go`: names across leaves, commits and
+  restarts; a naming lost by a crash; `Ref`. `hold_test.go`: every
+  call against roots that are not held, and `Ref` beside commits.
+- `TestCrash` finds its super through the root table and takes the
+  files under it with `Ref`. Seeds 1–40 pass; seed 1 gives 1,621 crash
+  states.
+- All tests pass under the race detector.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 19 of the chain, the checkpoint and the root
+  table; 17 of the hold rule; 14 of the mark; 13 of entry leaves; 9 of
+  the format; 33 of navafs. The count of 15 for the mark, above,
+  included two removals that did not compile, which proved nothing.
+  They were rewritten, and the scripts now tell a failure to build
+  from a failed test.
+- The copy of Go's source tree reads back intact after a restart, and
+  after the move and the removals, also under the race detector. The
+  mark there finds 13,120 blocks, one more than before: the root
+  table's. It starts from every held root, and navafs then held one
+  for each file the test had read, so the pass allocated 973 KB where
+  it allocated 381 KB from the super alone.
+- `gcmap_test.go` runs on the new format (`TestExpAppend`,
+  `TestExpDB64`). It reads the end of the log from the chain, and holds
+  the disk IDs it goes on with, which only a test can do.
+- `navafsx` ran 3,000 operations in each of two threads on a 1 GB
+  file, and `navatest` passed.
 
 ## 6. The cleaner
 
@@ -713,7 +859,7 @@ bytes, and the three bits that leaves free are tags.
   (below) have it clear.
 - The flag follows from the block's type, so a block still has exactly
   one ID. The store builds the ID at commit. Everything that hands out
-  a committed ID returns the full one: `Id`, `Sync`, `Find`, and the
+  a committed ID returns the full one: `Id`, `Ref`, and the
   map from odd IDs. Applications treat IDs as opaque, as they do now.
 - The ID becomes a disk offset in one place, `readBlock`, which checks
   the header against the ID: the magic, the type against the flag, and
@@ -790,8 +936,7 @@ in a committed leaf.
   uid and gid names (the user table gives them from the numbers), and
   the muid. A 9P2000 stat reports the owner as the last modifier.
 - The super is one 128-byte entry (`BTEntry8`): the root directory's
-  fields and the next path number. Until the checkpoint's root table
-  replaces `Find`, the different size tells it from a directory.
+  fields and the next path number. The root table names it.
 - Cost: the mark reads whole directory leaves to use an eighth of them.
 
 ### The garbage collector (design for review, 2026-12-10)
@@ -1035,9 +1180,11 @@ The block header and the ID do not change.
    else, checks a disk, and gives the pass's cost in reads and memory.
    **Built (section 5).**
 2. The root table, the chain, the checkpoint and the hold rule.
+   **Built (section 5)**, for one log that fills the segments in order.
+   The allocator of item 3 is what makes the chain lead anywhere else.
 3. The free list, the sweep and the allocator.
 
-### No pointer to a reused extent (decided; the means are proposed)
+### No pointer to a reused extent (decided; the hold rule is built, section 5)
 
 Decided: the store reuses an extent only when nothing can point to it.
 It does not guard against such pointers after the fact: references
@@ -1059,15 +1206,14 @@ closed by construction.
   root table of the checkpoint for a named root; and a call that takes
   the ID at a given offset in the data of a held file, which the store
   reads itself. Each held root thus derives from a held root, so the
-  frozen set reaches it or holds it. `Read`, `Write`, `Size` and `Sync`
-  refuse a root that is not held. The check is made once a call, on the
-  root, under the lock that the root's lookup takes already; no block
-  below the root is checked. An application cannot make a root from a
-  number it kept or decoded.
+  frozen set reaches it or holds it. Every call that takes a root
+  refuses one that is not held, and `Write` refuses an entry that names
+  one. The check is made once a call, on the root, under the lock that
+  the root's lookup takes already; no block below the root is checked.
+  An application cannot make a root from a number it kept or decoded.
 
-`Find` goes away with the root table. navafs today takes roots from
-directory entries by decoding them; it must take them through the call
-above, from the directory's held root.
+`Find` went with the root table. navafs takes each root through the
+call above (`Ref`), from the directory's held root.
 
 What this does not cover is a device that reports a write durable and
 drops it. That is not a pointer to a reused extent, and nothing here
@@ -1281,9 +1427,9 @@ author on 2026-12-09.
    number for each fragment may serve as well as one for each block.
    With a version in the format, adding it later is a change of
    version, not a silent break.
-3. Build that format and a read-only mark. **The format is built
-   (section 5); the mark, the births and deaths, and the replay in the
-   simulator are not.** The mark records when blocks
+3. Build that format and a read-only mark. **The format and the mark
+   are built (section 5); the births and deaths, and the replay in the
+   simulator, are not.** The mark records when blocks
    die, which nothing else in the store can tell; with births from the
    commit, the simulator can replay real lifetimes. The mark also
    checks a disk's consistency and gives its own cost.
@@ -1292,6 +1438,8 @@ author on 2026-12-09.
    usable only while held (section 7), with a crash test that covers
    them. It depends on
    no workload evidence, and hole reuse needs it even with one log.
+   **Built (section 5)**, but for the commit record, which only
+   commits across several logs need.
 5. Build hole reuse with one log. Measure at steady state on flash.
 6. Decide, from those measurements, whether to build several logs and
    how much of evacuation.
@@ -1306,6 +1454,9 @@ author on 2026-12-09.
 | `entries_test.go` | The tests of entry leaves |
 | `format_test.go` | The tests of the block ID, the alignment and the format version |
 | `mark.go`, `mark_test.go` | The read-only mark and its tests |
+| `segment.go`, `chain_test.go` | The segments, the chain of fragments and the checkpoint, and their tests |
+| `roots.go`, `roots_test.go` | The root table and `Ref`, and their tests |
+| `hold_test.go` | The tests of the hold rule |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |

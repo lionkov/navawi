@@ -118,12 +118,8 @@ func markStore(t *testing.T) (st *Store, d *memDisk, root, garbage uint64) {
 		t.Helper()
 		for i := 0; i < 40; i++ {
 			id := write(0, 0, 0, bytes.Repeat([]byte{byte(i)}, 8192))
-			sid, err := st.Sync(id)
-			if err != nil {
-				t.Fatal(err)
-			}
+			garbage = diskID(t, st, id)
 			st.Forget(id)
-			garbage = sid
 		}
 	}
 
@@ -139,7 +135,7 @@ func markStore(t *testing.T) (st *Store, d *memDisk, root, garbage uint64) {
 	big := write(first, 30000, 30000, []byte("past a hole"))
 	st.Forget(first)
 	files = append(files, big)
-	if _, err := st.Sync(big); err != nil {
+	if err := st.Sync(big); err != nil {
 		t.Fatal(err)
 	}
 	fill()
@@ -168,13 +164,12 @@ func markStore(t *testing.T) (st *Store, d *memDisk, root, garbage uint64) {
 	return st, d, root, garbage
 }
 
-// The mark finds the blocks that the roots reach, each once, and no
-// others, from the roots the store holds and from a root it is given. It
-// reads only the blocks that hold IDs.
+// The mark finds the blocks that the roots held reach, each once, and no
+// others. It reads only the blocks that hold IDs. After a restart, when
+// nobody holds a root, it finds the same blocks from the root table.
 func TestMark(t *testing.T) {
 	st, d, root, garbage := markStore(t)
-	root, err := st.Sync(root)
-	if err != nil {
+	if err := st.Sync(root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -192,7 +187,23 @@ func TestMark(t *testing.T) {
 		t.Error("the mark found a forgotten file")
 	}
 
-	// The same from a root that is given, in a store that holds none.
+	// A name for the root adds the blocks of the root table.
+	if err := st.SetRoot("records", root); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sync(root); err != nil {
+		t.Fatal(err)
+	}
+	reach(t, st, st.roots.root, want)
+	if m, err = st.Mark(); err != nil {
+		t.Fatal(err)
+	}
+	checkMark(t, st, m, want)
+
+	// The same in a store where only the root table is held.
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -201,10 +212,7 @@ func TestMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if m, err = st.Mark(); err != nil || m.Blocks != 0 {
-		t.Fatalf("a mark with no roots: %+v, %v", m, err)
-	}
-	if m, err = st.Mark(root, root, IDNull); err != nil {
+	if m, err = st.Mark(); err != nil {
 		t.Fatal(err)
 	}
 	checkMark(t, st, m, want)
@@ -218,15 +226,16 @@ func TestMarkUncommitted(t *testing.T) {
 	st, _ := newTestStore(t, 1024*1024, testConfig)
 	defer st.Close()
 
+	if m, err := st.Mark(); err != nil || m.Blocks != 0 {
+		t.Fatalf("a mark in a store with no roots: %+v, %v", m, err)
+	}
+
 	data := bytes.Repeat([]byte("data"), 5000)
 	old, err := st.Write(0, 0, 0, len(data), data, BTData)
 	if err != nil {
 		t.Fatal(err)
 	}
-	committed, err := st.Sync(old)
-	if err != nil {
-		t.Fatal(err)
-	}
+	committed := diskID(t, st, old)
 	root, err := st.Write(old, 100, 110, 6, []byte("change"), BTData)
 	if err != nil {
 		t.Fatal(err)
@@ -254,29 +263,27 @@ func TestMarkUncommitted(t *testing.T) {
 	if m.IsLive(committed) {
 		t.Error("the mark found the root that the change replaced")
 	}
-
-	// The uncommitted root, given, adds nothing.
-	if m, err = st.Mark(dir, root); err != nil {
-		t.Fatal(err)
-	}
-	checkMark(t, st, m, want)
 }
 
-// The mark fails on a damaged block that it must follow, and on an ID
-// that names no block. Damage to plain data, which it does not read,
+// The mark fails on a damaged block that it must follow, and on a root
+// whose ID names no block. Damage to plain data, which it does not read,
 // does not stop it.
 func TestMarkDamage(t *testing.T) {
 	st, d, root, _ := markStore(t)
-	root, err := st.Sync(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer st.Close()
+	rid := diskID(t, st, root)
 
-	for _, id := range []uint64{blockAlign, blockAlign | idNoIDs, 1<<20 | idNoIDs | idSpare, root | idSpare, root + blockAlign, 12345} {
-		if _, err := st.Mark(id); err == nil {
+	for _, id := range []uint64{blockAlign, blockAlign | idNoIDs, 1<<20 | idNoIDs | idSpare, rid | idSpare, rid + blockAlign, 12345} {
+		holdDiskID(st, id)
+		if _, err := st.Mark(); err == nil {
 			t.Errorf("a mark from the ID %#x succeeded", id)
 		}
+		if err := st.Forget(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Mark(); err != nil {
+		t.Fatalf("a mark from the root alone: %v", err)
 	}
 
 	// the first leaf of the records, and a small file it names
@@ -305,7 +312,7 @@ func TestMarkDamage(t *testing.T) {
 func TestMarkLeavesCaches(t *testing.T) {
 	st, _, root, _ := markStore(t)
 	defer st.Close()
-	if _, err := st.Sync(root); err != nil {
+	if err := st.Sync(root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -338,10 +345,9 @@ func TestMarkConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held, err = st.Sync(held); err != nil {
+	if err = st.Sync(held); err != nil {
 		t.Fatal(err)
 	}
-	st.bc.AddLiveBlock(held)
 	want := map[uint64]uint32{}
 	reach(t, st, held, want)
 
@@ -367,7 +373,7 @@ func TestMarkConcurrent(t *testing.T) {
 				}
 				root = nroot
 				if i%5 == w {
-					if _, err := st.Sync(root); err != nil {
+					if err := st.Sync(root); err != nil {
 						failed <- err
 						return
 					}

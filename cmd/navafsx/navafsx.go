@@ -296,7 +296,11 @@ func testloop(thread int) {
 
 	id := f.root
 	if err == nil {
-		id, err = store.Sync(f.root)
+		err = store.Sync(f.root)
+	}
+
+	if err == nil {
+		id, err = store.Id(f.root)
 	}
 
 	if err==nil {

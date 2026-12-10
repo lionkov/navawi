@@ -10,7 +10,6 @@ import (
 
 var id2testid map[uint64]uint64
 var disk *string = flag.String("disk", "godisk", "navawi disk")
-var readid = flag.Int("r", 0, "read id")
 var store *navawi.Store
 
 func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint64, error) {
@@ -86,15 +85,6 @@ func main() {
 
 	data = make([]byte, 100)
 	buf = make([]byte, len(data))
-	if *readid != 0 {
-		n, err, _ = store.Read(uint64(*readid), 0, buf, true)
-		if err != nil {
-			goto error
-		}
-		fmt.Printf("id %v read %v bytes: %v\n", id, n, buf)
-		return
-	}
-
 	for i := 0; i < 100; i++ {
 		data[i] = byte(i)
 	}
@@ -115,7 +105,7 @@ func main() {
 	}
 	store.Forget(id)
 
-	n, err = Read(id, 0, buf)
+	n, err = Read(id1, 0, buf)
 	if err != nil {
 		goto error
 	}
@@ -154,7 +144,12 @@ func main() {
 	}
 
 	fmt.Printf("id %v read %v bytes: %v\n", id1, n, buf)
-	id, err = store.Sync(id1)
+	err = store.Sync(id1)
+	if err != nil {
+		goto error
+	}
+
+	id, err = store.Id(id1)
 	if err != nil {
 		goto error
 	}

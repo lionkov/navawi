@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"github.com/lionkov/navawi"
 	"github.com/lionkov/ninep"
 	"sync"
@@ -30,10 +31,10 @@ var cacheLock sync.Mutex
 
 // A File is a file or directory of the tree.
 //
-// Its Root is 0, a committed ID, or an uncommitted ID that the File keeps
-// live. A File stays in its directory's children until it is removed, so
-// the uncommitted ID in a directory entry always belongs to a File in
-// memory, and lookup never makes a File from one.
+// Its Root is 0 or an ID that the File holds in the store, once: the ID
+// came from a Write, or from the Ref that took it out of the file's
+// directory entry. Whoever replaces the Root, or drops the File, gives
+// the hold up with forget.
 type File struct {
 	FileInfo
 	dir      *File            // the directory that holds the file; nil for the root
@@ -87,14 +88,28 @@ func (dir *File) lookup(name string) (*File, error) {
 		return nil, err
 	}
 
+	// The store gives the root with a hold. The directory's file does
+	// not change under treeLock, so the entry is where FindEntry found
+	// it.
+	fi.Root, err = store.Ref(dir.Root, fi.entryOffset)
+	if err != nil {
+		return nil, err
+	}
+
 	cacheLock.Lock()
-	defer cacheLock.Unlock()
 	if f = dir.children[name]; f == nil {
 		f = &File{FileInfo: *fi, dir: dir}
 		if dir.children == nil {
 			dir.children = make(map[string]*File)
 		}
 		dir.children[name] = f
+		fi = nil
+	}
+	cacheLock.Unlock()
+
+	if fi != nil {
+		// Another lookup made the File first, with a hold of its own.
+		storeForget(fi.Root)
 	}
 
 	return f, nil
@@ -506,17 +521,15 @@ func syncFs() error {
 	hold(id)
 	treeLock.RUnlock()
 
-	_, err := store.Sync(id)
+	err := store.Sync(id)
 	release(id)
 	return err
 }
 
 // Roots in use outside treeLock: by reads of files, and by syncFs. A root
 // replaced while it is in use is forgotten when the last use ends; until
-// then the store keeps it.
-//
-// Only an uncommitted root, an odd ID, needs keeping: a committed one
-// stays readable on the disk.
+// then navafs holds it in the store, which refuses a root that is not
+// held.
 var holds = struct {
 	sync.Mutex
 	n    map[uint64]int  // uses of each root
@@ -524,7 +537,7 @@ var holds = struct {
 }{n: make(map[uint64]int), dead: make(map[uint64]bool)}
 
 func hold(root uint64) {
-	if root%2 == 0 {
+	if root == 0 {
 		return
 	}
 
@@ -534,7 +547,7 @@ func hold(root uint64) {
 }
 
 func release(root uint64) {
-	if root%2 == 0 {
+	if root == 0 {
 		return
 	}
 
@@ -549,7 +562,7 @@ func release(root uint64) {
 	holds.Unlock()
 
 	if dead {
-		store.Forget(root)
+		storeForget(root)
 	}
 }
 
@@ -557,7 +570,7 @@ func release(root uint64) {
 // uses it. Whoever replaced root in its File or in the super calls forget,
 // after the replacement, so no new use of root can begin.
 func forget(root uint64) {
-	if root%2 == 0 {
+	if root == 0 {
 		return
 	}
 
@@ -569,5 +582,14 @@ func forget(root uint64) {
 	}
 	holds.Unlock()
 
-	store.Forget(root)
+	storeForget(root)
+}
+
+// storeForget gives up the hold that navafs has of root in the store. To
+// give up a hold that navafs does not have is a fault in navafs's
+// accounting, which would leave some file's root unheld: it panics.
+func storeForget(root uint64) {
+	if err := store.Forget(root); errors.Is(err, navawi.ErrNotHeld) {
+		panic(err)
+	}
 }
