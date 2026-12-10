@@ -99,6 +99,14 @@ func NewSegmentManager(dc *DiskCache, disk Disk) (*SegmentManager, error) {
 	return sm, nil
 }
 
+// segmentSize returns the size of the disk's segments, which are all of
+// one size.
+func (sm *SegmentManager) segmentSize() uint32 {
+	sm.Lock()
+	defer sm.Unlock()
+	return sm.seg.size
+}
+
 func (sm *SegmentManager) writeTrailer(offset uint64, magic uint32) error {
 	var tr [SGTrailerSize]byte
 

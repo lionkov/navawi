@@ -296,14 +296,20 @@ func blockChecksum(raw []byte) uint32 {
 	return crc32.Update(c, crcTable, raw[BTHeaderSize:])
 }
 
-// readBlock reads the committed block that id names and checks that what
-// the disk holds there is that block: its header agrees with the ID, and
-// its checksum with its content.
-func (bc *BlockCache) readBlock(id uint64, b *Block) error {
-	debug("BlockCache.readBlock id %x\n", id)
+// A blockReader reads count bytes of the disk at offset. The disk cache
+// is one; the mark has its own, which leaves the caches alone.
+type blockReader interface {
+	ReadAll(offset uint64, count uint32) ([]byte, error)
+}
+
+// readBlock reads through r the committed block that id names and checks
+// that what the disk holds there is that block: its header agrees with
+// the ID, and its checksum with its content.
+func readBlock(r blockReader, id uint64, b *Block) error {
+	debug("readBlock id %x\n", id)
 	offset := idOffset(id)
 	b.Offset = id
-	hdr, err := bc.dc.ReadAll(offset, BTHeaderSize)
+	hdr, err := r.ReadAll(offset, BTHeaderSize)
 	if err!=nil {
 		return err
 	}
@@ -323,7 +329,7 @@ func (bc *BlockCache) readBlock(id uint64, b *Block) error {
 		return errors.New(fmt.Sprintf("the block at offset %d, of type %x, is not the block of ID %#x", offset, b.blktype, id))
 	}
 
-	b.raw, err = bc.dc.ReadAll(offset, uint32(b.Length) + BTHeaderSize)
+	b.raw, err = r.ReadAll(offset, uint32(b.Length) + BTHeaderSize)
 	if err!=nil {
 		return err
 	}
@@ -454,7 +460,7 @@ again:
 
 	if b == nil {
 		b = new(Block)
-		err = bc.readBlock(offset, b)
+		err = readBlock(bc.dc, offset, b)
 		if err!=nil {
 			return nil, err
 		}
@@ -469,7 +475,7 @@ again:
 		// the block is in the cache, but hasn't been read from the disk
 		// nothing bad should happen even if the block is read simultaneously
 		// from more than one goroutine
-		err = bc.readBlock(offset, b)
+		err = readBlock(bc.dc, offset, b)
 		if err!=nil {
 			return nil, err
 		}

@@ -34,7 +34,11 @@ Contents:
   block format with its version, and navafs rebuilt on them (e7a593e).
   Section 5 describes them. This revision of the note follows as its
   own commit.
-- **Uncommitted:** `CLAUDE.md`, the two experiment programs
+- Since then: two fixes to the store (9b58f5f) and the read-only mark,
+  which is committed with this revision of the note ("The mark, as
+  built", section 5).
+- **Uncommitted:** `CLAUDE.md`, the two experiment
+  programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
   notes (`reports/`, `research_notes/`).
 
@@ -462,6 +466,56 @@ Commit e7a593e. Section 7 has the design and the layouts.
   the store and 29 in navafs was removed in a scratch copy, and a test
   failed for each. The copy of Go's source tree passed as before, with
   the same counts, also under the race detector.
+
+### The mark, as built
+
+It is the first part of the garbage collector of section 7, built
+read-only; nothing uses its result yet. The two fixes below are commit
+9b58f5f.
+
+- `Store.Mark(roots...)` in `mark.go`. Its roots are the given ones
+  and every root the store holds live. For an uncommitted root it
+  starts from the committed blocks that the uncommitted ones refer to,
+  which it collects under the block cache's lock; it first waits out a
+  commit that is under way, whose blocks have IDs and may not be on
+  the disk.
+- It follows index nodes and entry leaves and reads no plain data. It
+  reads the disk itself, one read for a block no longer than an index
+  node, and leaves the block cache and the disk cache as they are.
+- The result gives, for each segment, the offsets at which live blocks
+  start, in order, and the counts of blocks found and read.
+- Not built: the limit on the mark's memory.
+- Measured on the copy of Go's source tree in navafs (10,703 files in
+  1,219 directories, 113 MB): 13,119 live blocks in 7 segments; 1,518
+  blocks read, 0.99 MB, which is 0.9% of the data; 2.7 ms with the disk
+  in the page cache. The lists take 4 bytes for each live block, 52 KB;
+  the whole pass allocated 381 KB, which includes the set of blocks
+  read and the growth of the lists.
+- navafs holds no root in the store after a restart: it finds its
+  super with `Find` and reads roots out of entries. A mark with no
+  roots given therefore finds nothing in a navafs store that has just
+  been opened, and navafs must pass its super. The hold rule of section
+  7 is what ends this.
+- Two faults in the store came to light when the mark was tested
+  beside several writers. Both were present in 6933fe1; neither
+  involves the mark.
+  - A descent reads an uncommitted ID in an index node and then looks
+    the block up. A commit between the two could give the block its
+    disk ID, replace the ID in the node, and drop the means of
+    resolving the old ID, so the lookup failed. The descent now reads
+    the ID in the node again in that case (`getChild`). The path that
+    does not fail is unchanged.
+  - The store took the last ID committed as the bound below which no
+    uncommitted block holds an uncommitted ID, and dropped the means
+    of resolving older ones. Blocks are committed in the order they
+    were stored, which is not the order of their IDs when writers
+    interleave, so it dropped IDs that uncommitted index nodes still
+    held, and the next commit failed and stopped the store. The bound
+    is now the oldest block that is made and not yet stored.
+- Verified by `mark_test.go` and by `TestWritersForget`, which fails
+  without either fix. All tests pass under the race detector; crash
+  seeds 1–40 pass. Each of 15 safeguards of the mark and the two fixes
+  was removed in a scratch copy, and a test failed for each.
 
 ## 6. The cleaner
 
@@ -979,6 +1033,7 @@ The block header and the ID do not change.
 
 1. The mark, read-only, with roots from its caller. It needs nothing
    else, checks a disk, and gives the pass's cost in reads and memory.
+   **Built (section 5).**
 2. The root table, the chain, the checkpoint and the hold rule.
 3. The free list, the sweep and the allocator.
 
@@ -1250,6 +1305,7 @@ author on 2026-12-09.
 | `crash_test.go`, `disk_test.go`, `navawi_test.go` | The tests of steps 1 and 4 |
 | `entries_test.go` | The tests of entry leaves |
 | `format_test.go` | The tests of the block ID, the alignment and the format version |
+| `mark.go`, `mark_test.go` | The read-only mark and its tests |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |
