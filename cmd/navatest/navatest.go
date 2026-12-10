@@ -11,6 +11,7 @@ import (
 var id2testid map[uint64]uint64
 var disk *string = flag.String("disk", "godisk", "navawi disk")
 var readid = flag.Int("r", 0, "read id")
+var store *navawi.Store
 
 func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint64, error) {
 	var nroot, ntestroot uint64
@@ -21,7 +22,7 @@ func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint6
 		return 0, errors.New("invalid root")
 	}
 
-	nroot, err1 = navawi.Write(root, start, end, count, data, ctype)
+	nroot, err1 = store.Write(root, start, end, count, data, ctype)
 	ntestroot, err2 = navawitest.Write(testroot, start, end, count, data, ctype)
 	if err1 != nil {
 		return 0, err1
@@ -41,7 +42,7 @@ func Read(root, offset uint64, data []byte) (int, error) {
 		return 0, errors.New("invalid root")
 	}
 
-	n1, err1, _ := navawi.Read(root, offset, data, true)
+	n1, err1, _ := store.Read(root, offset, data, true)
 	if err1 != nil {
 		return 0, err1
 	}
@@ -78,7 +79,7 @@ func main() {
 	id2testid = make(map[uint64]uint64)
 	id2testid[0] = 0
 	navawitest.Init()
-	err = navawi.Init(*disk)
+	store, err = navawi.Open(*disk, navawi.DefaultConfig)
 	if err != nil {
 		goto error
 	}
@@ -86,7 +87,7 @@ func main() {
 	data = make([]byte, 100)
 	buf = make([]byte, len(data))
 	if *readid != 0 {
-		n, err, _ = navawi.Read(uint64(*readid), 0, buf, true)
+		n, err, _ = store.Read(uint64(*readid), 0, buf, true)
 		if err != nil {
 			goto error
 		}
@@ -112,7 +113,7 @@ func main() {
 	if err != nil {
 		goto error
 	}
-	navawi.Forget(id)
+	store.Forget(id)
 
 	n, err = Read(id, 0, buf)
 	if err != nil {
@@ -128,13 +129,13 @@ func main() {
 	if err != nil {
 		goto error
 	}
-	navawi.Forget(id)
+	store.Forget(id)
 
 	id, err = Write(id1, 15, 25, 0, nil, navawi.BTData)
 	if err != nil {
 		goto error
 	}
-	navawi.Forget(id1)
+	store.Forget(id1)
 
 	n, err = Read(id, 0, buf)
 	if err != nil {
@@ -145,7 +146,7 @@ func main() {
 	if err != nil {
 		goto error
 	}
-	navawi.Forget(id)
+	store.Forget(id)
 
 	n, err = Read(id1, 0, buf)
 	if err != nil {
@@ -153,7 +154,7 @@ func main() {
 	}
 
 	fmt.Printf("id %v read %v bytes: %v\n", id1, n, buf)
-	id, err = navawi.Sync(id1)
+	id, err = store.Sync(id1)
 	if err != nil {
 		goto error
 	}

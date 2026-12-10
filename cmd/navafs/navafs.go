@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"log"
 	"os"
+	"os/signal"
 	"syscall"
 	"github.com/lionkov/navawi"
         "github.com/lionkov/go9p/p"
@@ -16,21 +17,25 @@ var debug = flag.Int("d", 0, "print debug messages")
 var disk *string = flag.String("disk", "godisk", "navawi disk")
 var Enoent = &p.Error{Err: "file not found", Errornum: uint32(syscall.ENOENT)}
 var fs *Fs
+var store *navawi.Store
 
 func main() {
 	flag.Parse()
 
-	if err := navawi.Init(*disk); err != nil {
+	var err error
+
+	store, err = navawi.Open(*disk, navawi.DefaultConfig)
+	if err != nil {
 		log.Println(err)
 		return
 	}
 
-	if ok:=navawi.RegisterDataType(btsuper); !ok {
+	if ok:=store.RegisterDataType(btsuper); !ok {
 		log.Println("can't register super type")
 		return
 	}
 
-	if ok:=navawi.RegisterDataType(btdirentry); !ok {
+	if ok:=store.RegisterDataType(btdirentry); !ok {
 		log.Println("can't register directory entry type")
 		return
 	}
@@ -51,9 +56,23 @@ func main() {
 		}
 	}
 
+	// Commit the file system before exiting.
+	sigc := make(chan os.Signal, 1)
+	signal.Notify(sigc, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigc
+		if err := store.Close(); err != nil {
+			log.Println(err)
+			os.Exit(1)
+		}
+
+		os.Exit(0)
+	}()
+
 	fs.Start(fs)
+	store.HandleStats(http.DefaultServeMux)
 	go http.ListenAndServe(":6060", nil)
-	err := fs.StartNetListener("tcp", *addr)
+	err = fs.StartNetListener("tcp", *addr)
 	if err != nil {
 		log.Println(err)
 	}

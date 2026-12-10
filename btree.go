@@ -17,6 +17,7 @@ type BTEntry struct {
 }
 
 type BTPath struct {
+	bc	*BlockCache
 	levels	int
 	entries	[BTMaxLevels] BPathEntry
 }
@@ -51,12 +52,14 @@ func search(base uint64, offset uint64, data []byte) (pos int, start, end uint64
 	return
 }
 
-func find(root uint64, offset uint64) (bp *BTPath, err error) {
+func (s *Store) find(root uint64, offset uint64) (bp *BTPath, err error) {
 	var b *Block
 	var pos int
 	var end uint64
 
+	bc := s.bc
 	bp = new(BTPath)
+	bp.bc = bc
 	if root==0 {
 		// empty file
 //		bp.entries[0].pos = offset
@@ -146,6 +149,8 @@ func find(root uint64, offset uint64) (bp *BTPath, err error) {
 func (bp *BTPath) next(level int) (bool, error) {
 	var l int
 
+	bc := bp.bc
+
 	for l = level + 1; l < bp.levels; l++ {
 		e := &bp.entries[l]
 
@@ -209,6 +214,8 @@ func (bp *BTPath) next(level int) (bool, error) {
 func (bp *BTPath) nextSize(level int) (int, error) {
 	var l int
 
+	bc := bp.bc
+
 	for l = level + 1; l < bp.levels; l++ {
 		e := &bp.entries[l]
 
@@ -262,6 +269,8 @@ func (bp *BTPath) nextSize(level int) (int, error) {
 // Entries below the specified level are not up-to-date after the call
 func (bp *BTPath) prev(level int) (bool, error) {
 	var l int
+
+	bc := bp.bc
 
 	// find the first useful entry
 	for l = level + 1; l < bp.levels; l++ {
@@ -330,6 +339,8 @@ func (bp *BTPath) prev(level int) (bool, error) {
 // Doesn't change the specified BTPath
 func (bp *BTPath) prevSize(level int) (int, error) {
 	var l int
+
+	bc := bp.bc
 
 //	debug("prevSize: level %d\n", level)
 	// find the first useful entry
@@ -422,7 +433,7 @@ func (bp *BTPath) clone() *BTPath {
 	for i:= 0; i<bp.levels; i++ {
 		e := &bp.entries[i]
 		if e.Block!=nil {
-			bc.Ref(e.Block)
+			bp.bc.Ref(e.Block)
 		}
 	}
 
@@ -432,6 +443,8 @@ func (bp *BTPath) clone() *BTPath {
 func (bp *BTPath) seek(offset uint64) error {
 	var l int
 	var end uint64
+
+	bc := bp.bc
 
 	e := &bp.entries[0]
 	if e.start<offset && e.end>offset {
@@ -526,7 +539,7 @@ func (bp *BTPath) seek(offset uint64) error {
 
 func (bp *BTPath) Release() {
 	for i:=0; i<bp.levels; i++ {
-		bc.Unref(bp.entries[i].Block)
+		bp.bc.Unref(bp.entries[i].Block)
 		bp.entries[i].Block = nil
 	}
 }
@@ -556,7 +569,7 @@ func blockSize(b *Block) uint64 {
 }
 
 // copy data from the multiple []byte slices to a list of blocks of type ctype
-func copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype uint16, maxblksz int) []*Block {
+func (bc *BlockCache) copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype uint16, maxblksz int) []*Block {
 //	debug("copyToBlocks ds %v datasz %d\n", ds, datasz)
 	bnum := datasz / maxblksz
 	if datasz%maxblksz != 0 {
@@ -665,14 +678,15 @@ func copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype uint16, maxblksz i
 // 4) rewrite 100 bytes at offset 1000
 //	write(, 1000, 1100, 100, data)	// len(data) == 100
 //
-func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint64, error) {
+func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint64, error) {
 	var l int
 	var newblocks []*Block
 	var rootblk *Block
 
+	bc := s.bc
 
 	debug("Write root %v start %v end %v count %d\n", root, start, end, count)
-	sbp, err := find(root, start)
+	sbp, err := s.find(root, start)
 	if err != nil {
 		return 0, err
 	}
@@ -728,7 +742,7 @@ func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint6
 	}
 
 //	debug("second lholesz %v rholesz %v\n", lholesz, rholesz)
-	maxblksz := Conf.Maxdatablocksz
+	maxblksz := s.conf.Maxdatablocksz
 	for l = 0; l < BTMaxLevels; l++ {
 //		debug("Level %d -----------\n", l)
 //		debug("sbp %v\n", sbp)
@@ -852,7 +866,7 @@ func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint6
 		}
 
 //		debug("Write: ds %v\n", ds)
-		blks := copyToBlocks(ds, bs, datasz, ctype, maxblksz)
+		blks := bc.copyToBlocks(ds, bs, datasz, ctype, maxblksz)
 		bnum := len(blks)
 		lblk := (*Block)(nil)
 		if lbuf!=nil {
@@ -931,7 +945,7 @@ func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint6
 			p = pint64(blockSize(rblk), p)
 		}
 
-		maxblksz = Conf.Maxblocksz
+		maxblksz = s.conf.Maxblocksz
 		ctype = BTNode1 + uint16(l)
 	}
 
@@ -950,9 +964,9 @@ func Write(root, start, end uint64, count int, data []byte, ctype uint16) (uint6
 	return id, err
 }
 
-func Read(root, offset uint64, data []byte, any bool) (int, error, uint16) {
+func (s *Store) Read(root, offset uint64, data []byte, any bool) (int, error, uint16) {
 //	debug("Read root %v offset %v count %v\n", root, offset, len(data))
-	bp, err := find(root, offset)
+	bp, err := s.find(root, offset)
 	if err!=nil || bp.isEndOfFile(0) {
 		return 0, err, BTHole
 	}
@@ -1021,9 +1035,9 @@ func Read(root, offset uint64, data []byte, any bool) (int, error, uint16) {
 	return count, nil, ctype
 }
 
-func Dump(root uint64, showlevels bool) (string, error) {
+func (st *Store) Dump(root uint64, showlevels bool) (string, error) {
 	s := fmt.Sprintf("Dump file %d", root)
-	bp, err := find(root, 0)
+	bp, err := st.find(root, 0)
 	if err!=nil {
 		s = fmt.Sprintf("%s\n\tError: %s\n", s, err)
 		return s, err
@@ -1065,7 +1079,7 @@ func Dump(root uint64, showlevels bool) (string, error) {
 
 	lvl := bp.levels
 	for l := 1; l < lvl; l++ {
-		bp, err := find(root, 0)
+		bp, err := st.find(root, 0)
 		if err!=nil {
 			s = fmt.Sprintf("%s\tError: %s\n", s, err)
 			return s, err
@@ -1091,7 +1105,11 @@ func Dump(root uint64, showlevels bool) (string, error) {
 }
 
 type btdata int
-type btnode int
+
+type btnode struct {
+	id	uint16
+	bc	*BlockCache
+}
 
 func (btdata) Id() uint16 {
 	return BTData
@@ -1105,11 +1123,11 @@ func (btdata) Commit([]byte) bool {
 	return true
 }
 
-func (bn btnode) Id() uint16 {
-	return uint16(bn)
+func (bn *btnode) Id() uint16 {
+	return bn.id
 }
 
-func (btnode) Files(data []byte) []uint64 {
+func (*btnode) Files(data []byte) []uint64 {
 	bnum := len(data) / BTEntrySize
 	blks := make([]uint64, bnum)
 	for i :=0; i < bnum; i++ {
@@ -1119,13 +1137,13 @@ func (btnode) Files(data []byte) []uint64 {
 	return blks
 }
 
-func (btnode) Commit(data []byte) bool {
+func (bn *btnode) Commit(data []byte) bool {
 	n := len(data) / BTEntrySize
 	for i := 0; i < n; i++ {
 		ent := data[i*BTEntrySize:(i+1)*BTEntrySize]
 		bid, _ := gint64(ent)
 		if (bid%2) == 1 {
-			cb, err := bc.Get(bid)
+			cb, err := bn.bc.Get(bid)
 			if err!=nil {
 //				debug("error while committing: %v\n", err)
 				return false
@@ -1143,14 +1161,10 @@ func (btnode) Commit(data []byte) bool {
 	return true
 }
 
-var bdata btdata
-var bnodes [7]btnode
-
-func initBtree() {
-	bc.RegisterDataType(bdata)
-	for i:=0; i<len(bnodes); i++ {
-		bnodes[i] = btnode(0x28b1+i)
-		bc.RegisterDataType(bnodes[i])
+func (s *Store) initBtree() {
+	s.bc.RegisterDataType(btdata(0))
+	for id := uint16(BTNode1); id <= BTNode7; id++ {
+		s.bc.RegisterDataType(&btnode{id, s.bc})
 	}
 }
 

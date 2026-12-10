@@ -1,61 +1,17 @@
 package navawi
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
+	"bytes"
+	"strings"
 	"sync"
 	"testing"
 )
-
-// The package keeps its state in globals and Init registers HTTP
-// handlers, so a test binary can initialize it only once.
-func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "navawi-test")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-
-	err = initTestDisk(filepath.Join(dir, "disk"), 256*1024*1024)
-	code := 1
-	if err == nil {
-		code = m.Run()
-	} else {
-		fmt.Fprintln(os.Stderr, err)
-	}
-
-	os.RemoveAll(dir)
-	os.Exit(code)
-}
-
-func initTestDisk(name string, size int64) error {
-	d, err := os.Create(name)
-	if err != nil {
-		return err
-	}
-
-	err = d.Truncate(size)
-	if err == nil {
-		err = FormatDisk(d, uint64(size), Conf.Segmentsz)
-	}
-
-	if cerr := d.Close(); err == nil {
-		err = cerr
-	}
-
-	if err != nil {
-		return err
-	}
-
-	return Init(name)
-}
 
 // A root must stay resolvable under the ID Write returned until it is
 // forgotten, even after commits renumber it, and Forget must clear its
 // live mark. Each writer keeps its current root live until its next
 // write, so commits renumber live roots; the small commit threshold makes
-// commits frequent. An expired ID panics in Get; a missed mark stays in
+// commits frequent. An expired ID fails in Get; a missed mark stays in
 // liveblocks.
 func TestLiveRoots(t *testing.T) {
 	const (
@@ -64,15 +20,10 @@ func TestLiveRoots(t *testing.T) {
 		datasz  = 4096
 	)
 
-	bc.Lock()
-	maxucsize := bc.maxucsize
-	bc.maxucsize = 16 * 1024
-	bc.Unlock()
-	defer func() {
-		bc.Lock()
-		bc.maxucsize = maxucsize
-		bc.Unlock()
-	}()
+	conf := DefaultConfig
+	conf.Maxuncommitted = 16 * 1024
+	st, _ := newTestStore(t, 256*1024*1024, conf)
+	defer st.Close()
 
 	var wg sync.WaitGroup
 	errs := make(chan error, threads)
@@ -83,9 +34,9 @@ func TestLiveRoots(t *testing.T) {
 			data := make([]byte, datasz)
 			root := uint64(0)
 			for j := 0; j < writes; j++ {
-				newroot, err := Write(root, 0, datasz, datasz, data, BTData)
+				newroot, err := st.Write(root, 0, datasz, datasz, data, BTData)
 				if err == nil && root != 0 {
-					err = Forget(root)
+					err = st.Forget(root)
 				}
 
 				if err != nil {
@@ -96,7 +47,7 @@ func TestLiveRoots(t *testing.T) {
 				root = newroot
 			}
 
-			errs <- Forget(root)
+			errs <- st.Forget(root)
 		}()
 	}
 
@@ -108,10 +59,154 @@ func TestLiveRoots(t *testing.T) {
 		}
 	}
 
+	bc := st.bc
 	bc.Lock()
 	n := len(bc.liveblocks)
 	bc.Unlock()
 	if n != 0 {
 		t.Errorf("%d live marks remain after every root was forgotten", n)
+	}
+}
+
+// Two stores in one process must not share state.
+func TestTwoStores(t *testing.T) {
+	st1, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st1.Close()
+	st2, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st2.Close()
+
+	d1 := bytes.Repeat([]byte{1}, 3000)
+	d2 := bytes.Repeat([]byte{2}, 5000)
+	r1, err := st1.Write(0, 0, 0, len(d1), d1, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r2, err := st2.Write(0, 0, 0, len(d2), d2, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if r1, err = st1.Sync(r1); err != nil {
+		t.Fatal(err)
+	}
+
+	if r2, err = st2.Sync(r2); err != nil {
+		t.Fatal(err)
+	}
+
+	if b, err := readFile(st1, r1); err != nil || !bytes.Equal(b, d1) {
+		t.Errorf("store 1: wrong content, error %v", err)
+	}
+
+	if b, err := readFile(st2, r2); err != nil || !bytes.Equal(b, d2) {
+		t.Errorf("store 2: wrong content, error %v", err)
+	}
+}
+
+// Close must commit the live files, and a closed store must refuse work.
+func TestClose(t *testing.T) {
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	data := bytes.Repeat([]byte{7}, 3000)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Close assigns the final ID; get it through the uncommitted one.
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	id := st.bc.ucache[root]
+	if _, err = st.Write(0, 0, 0, len(data), data, BTData); err != ErrClosed {
+		t.Errorf("Write on a closed store: error %v", err)
+	}
+
+	if _, err = st.Sync(root); err != ErrClosed {
+		t.Errorf("Sync on a closed store: error %v", err)
+	}
+
+	if err = st.Close(); err != ErrClosed {
+		t.Errorf("second Close: error %v", err)
+	}
+
+	st, err = OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if b, err := readFile(st, id); err != nil || !bytes.Equal(b, data) {
+		t.Errorf("wrong content after Close, error %v", err)
+	}
+}
+
+// Sync of a file that is not live must fail, not wait for a commit that
+// will never include the file.
+func TestSyncForgotten(t *testing.T) {
+	st, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+
+	root, err := st.Write(0, 0, 0, 100, make([]byte, 100), BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = st.Sync(root); err == nil {
+		t.Error("Sync of a forgotten file succeeded")
+	}
+}
+
+// A block damaged on the disk must fail its checksum when read.
+func TestChecksum(t *testing.T) {
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	data := bytes.Repeat([]byte{7}, 100)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err == nil {
+		root, err = st.Sync(root)
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill the first segment, so that the damage is in a sealed segment.
+	// In the active segment a damaged fragment looks like an interrupted
+	// write and ends the log.
+	fill := make([]byte, 8192)
+	for i := 0; i < 16; i++ {
+		r, err := st.Write(0, 0, 0, len(fill), fill, BTData)
+		if err == nil {
+			_, err = st.Sync(r)
+		}
+
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if root >= uint64(testConfig.Segmentsz) || st.sm.seg.offset == 0 {
+		t.Fatalf("root %d is not in a sealed segment", root)
+	}
+
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d.data[root+BTHeaderSize+50] ^= 1
+	st, err = OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = readFile(st, root)
+	if err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Errorf("read of a damaged block: error %v", err)
 	}
 }

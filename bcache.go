@@ -3,7 +3,7 @@ package navawi
 import (
 	"errors"
 	"fmt"
-	"os"
+	"hash/crc32"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,10 +32,7 @@ const (	// Predefined Block Types
 	BTNode7		= 0x28b7	// level 7
 )
 
-const (
-	MaxNoncommitSize = 64*1024*1024	// 10MB
-	MaxCommitTime = 30000000000	// 30s
-)
+var ErrClosed = errors.New("store is closed")
 
 const (
 	CBlack	= iota
@@ -50,6 +47,8 @@ type Block struct {
 //	magic		uint32
 	Length		uint16
 	blktype		uint16	// block type
+//	checksum	uint32	// CRC-32C of the eight bytes above and the data
+//	reserved	uint32
 	Data		[]byte
 	raw		[]byte	// raw data, including the header
 
@@ -68,6 +67,7 @@ type BlockCache struct {
 	sync.Mutex
 	err		error
 	dc		*DiskCache
+	sm		*SegmentManager
 	maxcount	uint32
 	maxucsize	uint32
 	cache		map[uint64] *Block
@@ -83,8 +83,11 @@ type BlockCache struct {
 	ucfirst, uclast	*Block
 	ucsize		uint32	// size of the uncommitted data
 	liveblocks	map[uint64] bool
-	lastcommit	int64	// time of last commit
-	commitchan	chan chan bool
+	committing	bool	// some blocks have their disk IDs, but are not durable yet
+	committime	time.Duration
+	commitchan	chan chan error
+	done		chan bool	// closed to stop commitproc
+	exited		chan bool	// closed when commitproc returns
 
 	usfirst		*Block	// list of allocated, but not stored yet
 
@@ -100,18 +103,22 @@ type DataType interface {
 	Commit(data []byte) bool
 }
 
-func NewBlockCache(dc *DiskCache, disk *os.File, maxcount uint32) (*BlockCache, error) {
+func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache, error) {
 	bc := new(BlockCache)
 	bc.dc = dc
-	bc.maxcount = maxcount
+	bc.sm = sm
+	bc.maxcount = conf.Bcachesz
 	bc.cache = make(map[uint64] *Block)
 	bc.ucache = make(map[uint64] uint64)
 	bc.ucoffset = 1	// should be odd!
 	bc.coffset = 1
 	bc.ocoffset = 1
 	bc.liveblocks = make(map[uint64] bool)
-	bc.maxucsize = MaxNoncommitSize
-	bc.commitchan = make(chan chan bool)
+	bc.maxucsize = conf.Maxuncommitted
+	bc.committime = conf.Committime
+	bc.commitchan = make(chan chan error)
+	bc.done = make(chan bool)
+	bc.exited = make(chan bool)
 	bc.dtypes = make(map[uint16] DataType)
 
 	nblk := new(Block)
@@ -121,75 +128,70 @@ func NewBlockCache(dc *DiskCache, disk *os.File, maxcount uint32) (*BlockCache, 
 	nblk.Data = make([]byte, 0)
 	bc.nullblk = nblk
 
-	http.Handle("/navawi/bcache", bc)
-
 	go bc.commitproc()
 	return bc, nil
 }
 
 func (bc *BlockCache) commitproc() {
-	var c chan bool
-	var err error
+	defer close(bc.exited)
 
-	tick := time.Tick(MaxCommitTime)
+	tick := time.NewTicker(bc.committime)
+	defer tick.Stop()
 	for {
-		c = nil
-		select {
-		case _ = <- tick:
-			err = bc.commit(false)
+		var c chan error
+		var force bool
 
-		case c = <- bc.commitchan:
-			err = bc.commit(c!=nil)
+		select {
+		case <-bc.done:
+			return
+
+		case <-tick.C:
+			force = true
+
+		case c = <-bc.commitchan:
+			force = c!=nil
 		}
 
-		if err != nil {
-			bc.Lock()
-			if bc.err == nil {
+		// After a failed commit the cache state is unknown: don't try again.
+		bc.Lock()
+		err := bc.err
+		bc.Unlock()
+		if err==nil {
+			err = bc.commit(force)
+			if err!=nil {
+				bc.Lock()
 				bc.err = err
+				bc.Unlock()
 			}
-			bc.Unlock()
-			if c!=nil {
-				c<-false
-			}
-			return
 		}
 
 		if c!=nil {
-			c<-true
+			c <- err
 		}
+	}
+}
 
-/*
-		bc.Lock()
-		n := 0
-		for o, _ := range bc.cache {
-			if o%2 == 1 {
-				n++
-			}
-		}
-
-		m := 0
-		for b := bc.lru; b != nil; b = b.mru {
-			m++
-		}
-
-		l := 0
-		for b := bc.mru; b != nil; b = b.lru {
-			l++
-		}
-
-		uf := 0
-		for b := bc.ucfirst; b != nil; b = b.ucnext {
-			uf++
-		}
-		ul := 0
-		for b := bc.uclast; b != nil; b = b.ucprev {
-			ul++
-		}
+// Commits the uncommitted blocks, stops commitproc, and makes every later
+// operation fail with ErrClosed.
+func (bc *BlockCache) close() error {
+	bc.Lock()
+	if bc.err == ErrClosed {
 		bc.Unlock()
+		return ErrClosed
+	}
+	bc.Unlock()
 
-		fmt.Printf("len(cache) %d uncommitted %d len(ucache) %d mrulen %d lrulen %d ufirst %d ulast %d\n", len(bc.cache), n, len(bc.ucache), m, l, uf, ul)
-*/
-	}		
+	err := bc.Commit(1)
+	close(bc.done)
+	<-bc.exited
+	bc.Lock()
+	if err==nil {
+		err = bc.err
+	}
+
+	bc.err = ErrClosed
+	bc.Unlock()
+	return err
 }
 
 func (bc *BlockCache) RegisterDataType(bt DataType) bool {
@@ -208,8 +210,10 @@ func (bc *BlockCache) RegisterDataType(bt DataType) bool {
 	return true
 }
 
-func RegisterDataType(bt DataType) bool {
-	return bc.RegisterDataType(bt)
+// The checksum of a block, given its raw content: header and data.
+func blockChecksum(raw []byte) uint32 {
+	c := crc32.Update(0, crcTable, raw[0:8])
+	return crc32.Update(c, crcTable, raw[BTHeaderSize:])
 }
 
 // reads a block from the disk and parses the header
@@ -231,9 +235,14 @@ func (bc *BlockCache) readBlock(offset uint64, b *Block) error {
 
 	b.Length, p = gint16(p)
 	b.blktype, p = gint16(p)
+	csum, _ := gint32(p)
 	b.raw, err = bc.dc.ReadAll(offset, uint32(b.Length) + BTHeaderSize)
 	if err!=nil {
 		return err
+	}
+
+	if csum != blockChecksum(b.raw) {
+		return errors.New(fmt.Sprintf("invalid block checksum: offset %d", offset))
 	}
 
 	b.Data = b.raw[BTHeaderSize:]
@@ -337,7 +346,8 @@ again:
 				goto again
 			}
 
-			panic(fmt.Sprintf("uncommitted block %d not found", offset))
+			bc.Unlock()
+			return nil, errors.New(fmt.Sprintf("uncommitted block %d not found", offset))
 		}
 
 		bc.Unlock()
@@ -459,22 +469,29 @@ func (bc *BlockCache) StoreBlocks(bs []*Block) error {
 	return nil
 }
 
-func (bc *BlockCache) Commit(b *Block) error {
-	c := make(chan bool)
-
-	for b==nil || b.Offset%2!=0 {
-		bc.commitchan <- c
-		ok := <-c
-		if !ok {
-			return bc.err
-		}
-
-		if b==nil {
-			break
+// Commit returns when the block with the specified ID, if it is live, is
+// durable. It commits every uncommitted block.
+func (bc *BlockCache) Commit(offset uint64) error {
+	if offset%2 == 0 {
+		// The block has its disk ID. It is durable unless the commit
+		// that assigned the ID is still writing.
+		bc.Lock()
+		err := bc.err
+		committing := bc.committing
+		bc.Unlock()
+		if err!=nil || !committing {
+			return err
 		}
 	}
 
-	return nil
+	c := make(chan error)
+	select {
+	case bc.commitchan <- c:
+		return <-c
+
+	case <-bc.done:
+		return ErrClosed
+	}
 }
 
 // called with bc lock held
@@ -489,12 +506,15 @@ func (bc *BlockCache) checkCommit() {
 }
 
 // called with bc lock held
-func (bc *BlockCache) gc() {
+func (bc *BlockCache) gc() error {
 	// mark
 	for offset, _ := range bc.liveblocks {
 		b := bc.cache[offset]
 //		debug("BlockCache.gc live block %p\n", b)
-		bc.mark(b)
+		err := bc.mark(b)
+		if err!=nil {
+			return err
+		}
 	}
 
 	// sweep
@@ -526,18 +546,20 @@ func (bc *BlockCache) gc() {
 		b.color = CBlack
 		b = bnext
 	}
+
+	return nil
 }
 
 // called with bc lock held
-func (bc *BlockCache) mark(b *Block) {
+func (bc *BlockCache) mark(b *Block) error {
 	if b==nil || b.color == CWhite || b.Offset%2 == 0 {
-		return
+		return nil
 	}
 
 	b.color = CWhite
 	btype := b.Type()
 	if btype==BTData {
-		return
+		return nil
 	}
 
 	if b.bt==nil {
@@ -551,7 +573,7 @@ func (bc *BlockCache) mark(b *Block) {
 	}
 
 	if b.blkref==nil {
-		return
+		return nil
 	}
 
 	for bs, i := b.blkref, 0; i< len(bs); i++ {
@@ -564,13 +586,19 @@ func (bc *BlockCache) mark(b *Block) {
 		if bb==nil {
 			o := bc.ucache[bs[i]]
 			if o==0 {
-				panic(fmt.Sprintf("block with id %d doesn't exist b.Offset %d bc.ocoffset %d b.coffset %d\n", bs[i], b.Offset, bc.ocoffset, b.coffset))
+				return errors.New(fmt.Sprintf("block %d refers to block %d, which doesn't exist", b.Offset, bs[i]))
 			}
 
 			continue
 		}
-		bc.mark(bb)
+
+		err := bc.mark(bb)
+		if err!=nil {
+			return err
+		}
 	}
+
+	return nil
 }
 
 // called with bc lock held
@@ -588,7 +616,12 @@ func (bc *BlockCache) commit(force bool) error {
 
 	bc.Lock()
 again:
-	bc.gc()
+	err := bc.gc()
+	if err!=nil {
+		bc.Unlock()
+		return err
+	}
+
 	blast = nil
 	if force {
 		blast = bc.uclast
@@ -619,7 +652,10 @@ again:
 	}
 
 //	debug("BlockCache.commit ucsize %d ucfirst %p\n", bc.ucsize, bc.ucfirst)
-	frag, err := sm.AllocFragment(uint32(bc.ucfirst.Length + BTHeaderSize), bc.ucsize)
+	// the fragment must have space for at least the first block
+	minsz := uint32(bc.ucfirst.Length)
+	minsz += minsz%2 + BTHeaderSize
+	frag, err := bc.sm.AllocFragment(minsz, bc.ucsize)
 	if err!=nil {
 		bc.Unlock()
 		return err
@@ -666,12 +702,14 @@ again:
 		bc.uclast = nil
 	}
 //	debug("BlockCache.commit ucsize %v n %v\n", bc.ucsize, n)
-	bc.ucsize -= n
-	bc.Unlock()
-
 	if n==0 {
-		return nil
+		bc.Unlock()
+		return errors.New("fragment too small for the first uncommitted block")
 	}
+
+	bc.ucsize -= n
+	bc.committing = true
+	bc.Unlock()
 
 	// now call the commit callbacks (if any) and copy the data
 	buf := frag.Data
@@ -680,24 +718,32 @@ again:
 		if bb.bt != nil {
 			// the only place where the content of the block can change
 			bb.Lock()
-			bb.bt.Commit(bb.Data)
+			ok := bb.bt.Commit(bb.Data)
 			bb.coffset = bc.coffset
 			bb.Unlock()
+			if !ok {
+				// The block refers to a block that has no disk ID.
+				// Writing it would put an ID on the disk that
+				// nothing can resolve.
+				return errors.New(fmt.Sprintf("block %d refers to an uncommitted block", bb.Offset))
+			}
 		}
 
 		m := bb.Length
 		m += m%2
 		copy(p, bb.raw[0:bb.Length + BTHeaderSize])
+		pint32(blockChecksum(p[0:bb.Length + BTHeaderSize]), p[8:])
 		p = p[m+BTHeaderSize:]
 	}
 
-	err = sm.CommitFragment(frag, n)
+	err = bc.sm.CommitFragment(frag, n)
 	if err != nil {
 		return err
 	}
 
 	// remove uncommitted blocks with odd offsets from the cache
 	bc.Lock()
+	bc.committing = false
 
 	// first make sure that c1 is the min of the rest of the coffset for the uncommitted blocks
 	for b := bc.ucfirst; b != nil; b = b.ucnext {
@@ -812,10 +858,6 @@ func (bc *BlockCache) Stats() string {
 	return s
 }
 
-func Stats() string {
-	return bc.Stats()
-}
-
 func (b *Block) SetRoot(root bool) {
 	if root {
 		b.blktype |= BTRoot
@@ -859,6 +901,5 @@ func (bc *BlockCache) ServeHTTP(c http.ResponseWriter, r *http.Request) {
 	io.WriteString(c, fmt.Sprintf("<p>Number of hits: %d\n", bc.nhits))
 	io.WriteString(c, fmt.Sprintf("<p>Number of misses: %d\n", bc.nmisses))
 	io.WriteString(c, fmt.Sprintf("<p>Number of drops: %d\n", bc.ndrops))
-	io.WriteString(c, fmt.Sprintf("<p>Number of drops: %d\n", dc.ndrops))
 	bc.Unlock()
 }

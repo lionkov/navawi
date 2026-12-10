@@ -54,6 +54,7 @@ var dump = flag.Uint("dump", math.MaxUint32, "attach dump to each write operatio
 var check = flag.Bool("C", true, "keep copy of the content of the file in memory for correctness checks")
 
 var testc chan error
+var store *navawi.Store
 
 func (f *File) Read(op *Op) error {
 	if *debug {
@@ -63,7 +64,7 @@ func (f *File) Read(op *Op) error {
 	buf := make([]byte, op.count)
 	l := 0
 	for o, p := uint64(op.start), buf; len(p) > 0; {
-		count, err, _ := navawi.Read(f.root, o, p, false)
+		count, err, _ := store.Read(f.root, o, p, false)
 		if err!=nil {
 			return err
 		}
@@ -131,7 +132,7 @@ func (f *File) Write(op *Op) error {
 		buf[i] = byte(f.rnd.Intn(256))
 	}
 
-	newroot, err := navawi.Write(f.root, uint64(op.start), uint64(op.end), int(op.count), buf, navawi.BTData)
+	newroot, err := store.Write(f.root, uint64(op.start), uint64(op.end), int(op.count), buf, navawi.BTData)
 	if err!=nil {
 		return err
 	}
@@ -157,7 +158,7 @@ func (f *File) Write(op *Op) error {
 		f.datalen = uint64(filesz)
 	}
 
-	navawi.Forget(f.root)
+	store.Forget(f.root)
 	f.root = newroot
 	return err
 }
@@ -170,7 +171,7 @@ func (f *File) checkFile() error {
 	offset := uint64(0)
 	buf := make([]byte, 1024*1024)
 	for offset < f.datalen {
-		n, err, _ := navawi.Read(f.root, offset, buf, false)
+		n, err, _ := store.Read(f.root, offset, buf, false)
 		if err != nil {
 			return err
 		}
@@ -220,14 +221,14 @@ func (f *File) test(id uint) (err error) {
 		err = f.Write(op)
 		if err == nil {
 			if *dump <= id {
-				op.dump, err = navawi.Dump(f.root, true)
+				op.dump, err = store.Dump(f.root, true)
 			}
 
 			if err==nil && *checkAll <= id {
-//				navawi.Sync(f.root)
+//				store.Sync(f.root)
 				err = f.checkFile()
 //				if err!=nil {
-//					s, _ := navawi.Dump(f.root)
+//					s, _ := store.Dump(f.root)
 //					fmt.Printf("## %s\n", s)
 //				}
 			}
@@ -246,7 +247,7 @@ func (f *File) checkSize() error {
 		return nil
 	}
 
-	sz, err := navawi.Size(f.root)
+	sz, err := store.Size(f.root)
 	if err!=nil {
 		return err
 	}
@@ -295,7 +296,7 @@ func testloop(thread int) {
 
 	id := f.root
 	if err == nil {
-		id, err = navawi.Sync(f.root)
+		id, err = store.Sync(f.root)
 	}
 
 	if err==nil {
@@ -332,12 +333,13 @@ func main() {
 		return
 	}
 
-	err = navawi.Init(flag.Arg(0))
+	store, err = navawi.Open(flag.Arg(0), navawi.DefaultConfig)
 	if err != nil {
 		fmt.Printf("Error: %s\n", err)
 		return
 	}
 
+	store.HandleStats(http.DefaultServeMux)
 	go http.ListenAndServe(":6060", nil)
 	testc = make(chan error)
 	for i:=0; i < *threadnum; i++ {
@@ -348,6 +350,10 @@ func main() {
 		_ = <- testc
 	}
 
+	err = store.Close()
+	if err != nil {
+		fmt.Printf("Error: %s\n", err)
+	}
 
 /*
 	fmt.Printf("Before GC\n")

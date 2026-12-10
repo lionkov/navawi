@@ -1,0 +1,447 @@
+package navawi
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"math/rand"
+	"syscall"
+	"testing"
+)
+
+const btTestSuper = 0x5678
+
+var crashSeed = flag.Int64("crashseed", 1, "seed for the workload of TestCrash")
+
+// testSuper is the type of a one-block file that names the current
+// version of a data file: generation[8] root[8]. It is what an application
+// finds after a crash.
+type testSuper struct {
+	st *Store
+}
+
+func (testSuper) Id() uint16 {
+	return btTestSuper
+}
+
+func (testSuper) Files(data []byte) []uint64 {
+	root, _ := gint64(data[8:])
+	return []uint64{root}
+}
+
+func (ts testSuper) Commit(data []byte) bool {
+	root, _ := gint64(data[8:])
+	id, err := ts.st.Id(root)
+	if err != nil || id%2 != 0 {
+		return false
+	}
+
+	pint64(id, data[8:])
+	return true
+}
+
+// splice is the model of Store.Write: it returns f with the bytes from
+// start to end replaced by count bytes, which are data followed by zeros.
+func splice(f []byte, start, end uint64, count int, data []byte) []byte {
+	var nf []byte
+
+	if start < uint64(len(f)) {
+		nf = append(nf, f[:start]...)
+	} else {
+		nf = append(nf, f...)
+		nf = append(nf, make([]byte, start-uint64(len(f)))...)
+	}
+
+	nf = append(nf, data...)
+	nf = append(nf, make([]byte, count-len(data))...)
+	if end < uint64(len(f)) {
+		nf = append(nf, f[end:]...)
+	}
+
+	return nf
+}
+
+// crashFile is a data file and the super file that names it.
+type crashFile struct {
+	st      *Store
+	gen     uint64
+	root    uint64 // data file
+	super   uint64 // super file
+	supersz uint64
+	content []byte
+}
+
+// update replaces a range of the data file and writes a super file for the
+// new generation.
+func (f *crashFile) update(start, end uint64, count int, data []byte) error {
+	var buf [16]byte
+
+	st := f.st
+	root, err := st.Write(f.root, start, end, count, data, BTData)
+	if err != nil {
+		return err
+	}
+
+	f.gen++
+	p := pint64(f.gen, buf[:])
+	pint64(root, p)
+	super, err := st.Write(f.super, 0, f.supersz, len(buf), buf[:], btTestSuper)
+	if err != nil {
+		return err
+	}
+
+	// The new super file keeps the new data file. Each old file stays
+	// live until here, because its ID was in use.
+	if f.root != 0 {
+		if err = st.Forget(f.root); err != nil {
+			return err
+		}
+	}
+
+	if f.super != 0 {
+		if err = st.Forget(f.super); err != nil {
+			return err
+		}
+	}
+
+	f.root = root
+	f.super = super
+	f.supersz = uint64(len(buf))
+	f.content = splice(f.content, start, end, count, data)
+	return nil
+}
+
+// randomUpdate makes a random change that keeps the file under maxsize.
+func (f *crashFile) randomUpdate(rnd *rand.Rand, maxsize int) error {
+	const maxop = 2048
+
+	start := uint64(rnd.Intn(len(f.content) + maxop/2))
+	end := start + uint64(rnd.Intn(maxop))
+	count := rnd.Intn(maxop)
+	if len(f.content) > maxsize {
+		count = 0
+	}
+
+	// data shorter than count leaves a hole
+	data := make([]byte, rnd.Intn(count+1))
+	rnd.Read(data)
+	if rnd.Intn(8) == 0 {
+		data = nil
+	}
+
+	return f.update(start, end, count, data)
+}
+
+// openCrashFile finds the latest super file in the store and checks the
+// data file that it names. The file has generation 0 if the store has no
+// super file.
+func openCrashFile(st *Store) (*crashFile, error) {
+	var buf [16]byte
+
+	f := &crashFile{st: st}
+	if !st.RegisterDataType(testSuper{st}) {
+		return nil, errors.New("can't register the super type")
+	}
+
+	super, err := st.Find(btTestSuper)
+	if err == syscall.ENOENT {
+		return f, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("Find: %v", err)
+	}
+
+	n, err, _ := st.Read(super, 0, buf[:], true)
+	if err != nil || n != len(buf) {
+		return nil, fmt.Errorf("super file %d: read %d bytes, error %v", super, n, err)
+	}
+
+	f.super = super
+	f.supersz = uint64(len(buf))
+	f.gen, _ = gint64(buf[:])
+	f.root, _ = gint64(buf[8:])
+	f.content, err = readFile(st, f.root)
+	if err != nil {
+		return nil, fmt.Errorf("generation %d, data file %d: %v", f.gen, f.root, err)
+	}
+
+	// The store doesn't know that the files are in use.
+	st.bc.AddLiveBlock(f.super)
+	st.bc.AddLiveBlock(f.root)
+	return f, nil
+}
+
+// A syncPoint records that Sync had reported the generation durable by the
+// time the disk had taken nwrites writes.
+type syncPoint struct {
+	nwrites int
+	gen     uint64
+}
+
+// crashStates builds the states in which a crash could leave a disk that
+// had the content initial and then took the writes, and calls check with
+// each. dsyncs has the number of writes that each sync of the disk made
+// durable. The argument n of check is the number of writes that had
+// started before the crash; what describes the state.
+//
+// For a crash during each write, the states are: the earlier writes
+// complete; the write cut after a few bytes, or torn at random; and every
+// combination of the writes that were not yet durable, each of them lost,
+// torn, or complete. The torn states are left out unless torn is set.
+func crashStates(initial []byte, writes []diskWrite, dsyncs []int, torn bool, rnd *rand.Rand, check func(what string, n int, state []byte) bool) {
+	// base holds the first i writes.
+	base := append([]byte(nil), initial...)
+	state := make([]byte, len(initial))
+	nsynced := 0 // number of the first i writes that are durable
+	for i := 0; i <= len(writes); i++ {
+		for len(dsyncs) > 0 && dsyncs[0] <= i {
+			nsynced = dsyncs[0]
+			dsyncs = dsyncs[1:]
+		}
+
+		copy(state, base)
+		if !check("writes complete", i, state) || i == len(writes) {
+			return
+		}
+
+		w := writes[i]
+		if torn {
+			// the short cuts go through the header of a fragment
+			for _, n := range []int{4, 8, 12, len(w.data) - 1} {
+				if n >= len(w.data) {
+					continue
+				}
+
+				copy(state, base)
+				copy(state[w.off:], w.data[:n])
+				if !check(fmt.Sprintf("%d bytes of %d written", n, len(w.data)), i, state) {
+					return
+				}
+			}
+
+			copy(state, base)
+			tear(state, w, rnd)
+			if !check("write torn", i, state) {
+				return
+			}
+		}
+
+		unsynced := writes[nsynced : i+1]
+		if len(unsynced) > 6 {
+			panic(fmt.Sprintf("write %d: %d unsynced writes", i, len(unsynced)))
+		}
+
+		// Digit j of set, in base 3, tells what became of unsynced
+		// write j: 0 lost, 1 complete, 2 torn.
+		nsets := 1
+		for range unsynced {
+			nsets *= 3
+		}
+
+	sets:
+		for set := 0; set < nsets; set++ {
+			copy(state, initial)
+			for _, w := range writes[:nsynced] {
+				copy(state[w.off:], w.data)
+			}
+
+			what := ""
+			for j, n := 0, set; j < len(unsynced); j, n = j+1, n/3 {
+				w := unsynced[j]
+				switch n % 3 {
+				case 0:
+					what += " lost"
+				case 1:
+					what += " complete"
+					copy(state[w.off:], w.data)
+				case 2:
+					if !torn {
+						continue sets
+					}
+
+					what += " torn"
+					tear(state, w, rnd)
+				}
+			}
+
+			if !check("unsynced writes:"+what, i, state) {
+				return
+			}
+		}
+
+		copy(base[w.off:], w.data)
+	}
+}
+
+// mingen returns the last generation that Sync had reported durable
+// before write n started.
+func mingen(syncs []syncPoint, n int) uint64 {
+	gen := uint64(0)
+	for _, s := range syncs {
+		if s.nwrites <= n {
+			gen = s.gen
+		}
+	}
+
+	return gen
+}
+
+// checkCrash opens a store on a disk with the specified content, as after
+// a crash, and checks that
+//   - the store opens;
+//   - it has a generation of the file not older than min, the last one
+//     that Sync reported durable;
+//   - the file has the content that it had in that generation.
+//
+// If again is set, checkCrash goes on to check that the store takes new
+// writes, enough to fill the active segment; that the newest generation
+// survives closing the store; and that the store recovers from a crash
+// at any of the writes made here, recovery's own among them.
+func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
+	var initial []byte
+
+	if again {
+		initial = append([]byte(nil), data...)
+	}
+
+	d := &memDisk{data: data}
+	st, err := OpenDisk(d, testConfig)
+	if err != nil {
+		return fmt.Errorf("open: %v", err)
+	}
+
+	f, err := openCrashFile(st)
+	if err != nil {
+		st.Close()
+		return err
+	}
+
+	if f.gen < min || f.gen >= uint64(len(contents)) {
+		st.Close()
+		return fmt.Errorf("generation %d, expected %d to %d", f.gen, min, len(contents)-1)
+	}
+
+	if !bytes.Equal(f.content, contents[f.gen]) {
+		st.Close()
+		return fmt.Errorf("generation %d: wrong content", f.gen)
+	}
+
+	if !again {
+		return st.Close()
+	}
+
+	syncs := []syncPoint{{0, f.gen}}
+	err = f.update(100, 200, 300, bytes.Repeat([]byte{0xa5}, 250))
+	if err == nil {
+		_, err = st.Sync(f.super)
+	}
+
+	// Move the log to the next segment. If the crash left a fragment
+	// there, the fragment must not come back as the newest data.
+	if err == nil {
+		var fill uint64
+
+		syncs = append(syncs, syncPoint{len(d.writes), f.gen})
+		data := make([]byte, testConfig.Segmentsz)
+		fill, err = st.Write(0, 0, 0, len(data), data, BTData)
+		if err == nil {
+			_, err = st.Sync(fill)
+		}
+	}
+
+	if err != nil {
+		st.Close()
+		return fmt.Errorf("write after recovery: %v", err)
+	}
+
+	if err = st.Close(); err != nil {
+		return fmt.Errorf("close after recovery: %v", err)
+	}
+
+	// The generations after f.gen-1 were lost in the crash; f.gen is new.
+	contents = append(contents[:f.gen:f.gen], f.content)
+	err = checkCrash(append([]byte(nil), d.data...), f.gen, contents, false)
+	if err != nil {
+		return fmt.Errorf("second open: %v", err)
+	}
+
+	crashStates(initial, d.writes, d.syncs, false, nil, func(what string, n int, state []byte) bool {
+		err = checkCrash(state, mingen(syncs, n), contents, false)
+		if err != nil {
+			err = fmt.Errorf("second crash at write %d of %d, %s: %v", n, len(d.writes), what, err)
+		}
+
+		return err == nil
+	})
+
+	return err
+}
+
+// TestCrash runs a workload, then crashes it at every write and checks
+// the store that recovers.
+func TestCrash(t *testing.T) {
+	const (
+		disksz  = 2 * 1024 * 1024
+		maxsize = 12 * 1024
+	)
+
+	gens := 500
+	if testing.Short() {
+		gens = 50
+	}
+
+	rnd := rand.New(rand.NewSource(*crashSeed))
+	st, d := newTestStore(t, disksz, testConfig)
+	initial := append([]byte(nil), d.data...)
+	nformat := len(d.writes)
+
+	var syncs []syncPoint
+	f, err := openCrashFile(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	contents := [][]byte{nil}
+	for i := 0; i < gens; i++ {
+		if err = f.randomUpdate(rnd, maxsize); err != nil {
+			t.Fatalf("generation %d: %v", f.gen, err)
+		}
+
+		contents = append(contents, f.content)
+		if rnd.Intn(4) == 0 {
+			if _, err = st.Sync(f.super); err != nil {
+				t.Fatalf("generation %d: Sync: %v", f.gen, err)
+			}
+
+			syncs = append(syncs, syncPoint{len(d.writes) - nformat, f.gen})
+		}
+	}
+
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	writes := d.writes[nformat:]
+	dsyncs := make([]int, 0, len(d.syncs))
+	for _, n := range d.syncs {
+		if n >= nformat {
+			dsyncs = append(dsyncs, n-nformat)
+		}
+	}
+
+	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, active segment %d",
+		gens, len(syncs), len(writes), len(dsyncs), st.sm.seg.offset)
+
+	ncrashes := 0
+	crashStates(initial, writes, dsyncs, true, rnd, func(what string, n int, state []byte) bool {
+		ncrashes++
+		err := checkCrash(state, mingen(syncs, n), contents, true)
+		if err != nil {
+			t.Errorf("crash at write %d of %d, %s: %v", n, len(writes), what, err)
+		}
+
+		return err == nil
+	})
+
+	t.Logf("%d crashes", ncrashes)
+}

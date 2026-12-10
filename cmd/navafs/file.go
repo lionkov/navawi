@@ -64,7 +64,7 @@ func (f *File) Remove() error {
 		dir.wlock.Unlock()
 		return err
 	}
-	navawi.Forget(dir.Root)
+	store.Forget(dir.Root)
 	dir.Root = newroot
 
 	// remove the file from the children map
@@ -132,7 +132,7 @@ func (dir *File) Create(name string, mode uint32, uid p.User, gid p.Group, ext s
 	}
 
 	// create succeeded, update the offsets
-	navawi.Forget(dir.Root)
+	store.Forget(dir.Root)
 	dir.Root = newroot
 	for _, c := range dir.children {
 		if c != f && c.entryOffset >= f.entryOffset {
@@ -163,7 +163,7 @@ func (f *File) Unref() {
 	}
 
 	fmt.Printf("File.Unref %p destroyed\n", f)
-	navawi.Forget(f.Root)
+	store.Forget(f.Root)
 }
 
 func (f *File) Read(offset uint64, buf []byte) (int, error) {
@@ -171,21 +171,21 @@ func (f *File) Read(offset uint64, buf []byte) (int, error) {
 	root := f.Root
 	f.Unlock()
 
-	count, err, _ := navawi.Read(root, offset, buf, false)
+	count, err, _ := store.Read(root, offset, buf, false)
 	fmt.Printf("File.Read count %d error %v\n", count, err)
 	return count, err
 }
 
 func (f *File) Write(offset uint64, buf []byte) (int, error) {
 	f.wlock.Lock()
-	newroot, err := navawi.Write(f.Root, offset, offset+uint64(len(buf)), len(buf), buf, navawi.BTData)
+	newroot, err := store.Write(f.Root, offset, offset+uint64(len(buf)), len(buf), buf, navawi.BTData)
 	if err != nil {
 		f.wlock.Unlock()
 		return 0, err
 	}
-	navawi.Forget(f.Root)
+	store.Forget(f.Root)
 	f.Root = newroot
-	f.Length, err = navawi.Size(f.Root)
+	f.Length, err = store.Size(f.Root)
 	fmt.Printf("File.Write new size %d\n", f.Length)
 	f.wlock.Unlock()
 	if err!=nil {
@@ -203,18 +203,18 @@ func (f *File) Wstat(fi *FileInfo) error {
 
 	if fi.Length != f.Length {
 		if fi.Length > f.Length {
-			newroot, err := navawi.Write(f.Root, f.Length, f.Length, int(fi.Length-f.Length), nil, navawi.BTData)
+			newroot, err := store.Write(f.Root, f.Length, f.Length, int(fi.Length-f.Length), nil, navawi.BTData)
 			if err != nil {
 				return err
 			}
 			fi.Root = newroot
 		} else {
-			newroot, err := navawi.Write(f.Root, fi.Length, f.Length, 0, nil, navawi.BTData)
+			newroot, err := store.Write(f.Root, fi.Length, f.Length, 0, nil, navawi.BTData)
 			if err != nil {
 				return err
 			}
 
-			navawi.Forget(fi.Root)
+			store.Forget(fi.Root)
 			fi.Root = newroot
 		}
 
@@ -233,7 +233,7 @@ func (f *File) Wstat(fi *FileInfo) error {
 	}
 
 	if err == nil {
-		navawi.Forget(f.dir.Root)
+		store.Forget(f.dir.Root)
 		f.dir.Root = newdir
 	}
 	f.dir.wlock.Unlock()
@@ -264,7 +264,7 @@ func (f *File) update() error {
 			return err
 		}
 
-		navawi.Forget(d.Root)
+		store.Forget(d.Root)
 		d.Root = newroot
 		d.wlock.Unlock()
 	}

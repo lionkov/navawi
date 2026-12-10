@@ -2,7 +2,6 @@ package navawi
 
 import (
 _	"fmt"
-	"os"
 	"sync"
 	"io"
 	"fmt"
@@ -13,11 +12,12 @@ _	"fmt"
 
 type DiskCache struct {
 	sync.Mutex
-	disk		*os.File
+	disk		Disk
 	blksz		uint32
 	maxcount	uint32
 	cache		map[uint64] *entry
 	lru, mru	*entry
+	discardgen	uint64		// number of Discard calls
 
 	// stats
 	nreads		uint64		// number of reads from the disk
@@ -34,14 +34,13 @@ type entry struct {
 	lru, mru	*entry
 }
 
-func NewDiskCache(d *os.File, blksz uint32, maxcount uint32) *DiskCache {
+func NewDiskCache(d Disk, blksz uint32, maxcount uint32) *DiskCache {
 	dc := new(DiskCache)
 	dc.disk = d
 	dc.blksz = blksz
 	dc.maxcount = maxcount
 	dc.cache = make(map[uint64] *entry)
 
-	http.Handle("/navawi/dcache", dc)
 	return dc
 }
 
@@ -126,6 +125,22 @@ func (dc *DiskCache) lruadd(e *entry) {
 //	dc.lrucheck()
 }
 
+// Adds an entry read from the disk to the cache, unless another reader
+// added the same block first.
+// called with lock held
+func (dc *DiskCache) add(e *entry) {
+	if dc.cache[e.offset] != nil {
+		return
+	}
+
+	if uint32(len(dc.cache)) >= dc.maxcount {
+		dc.lruremove()
+	}
+
+	dc.cache[e.offset] = e
+	dc.lruadd(e)
+}
+
 // called with lock held
 func (dc *DiskCache) lruupdate(e *entry) {
 	if e==nil {
@@ -161,6 +176,7 @@ func (dc *DiskCache) read(offset uint64, count uint32) ([]byte, error) {
 	}
 
 	dc.Lock()
+	gen := dc.discardgen
 	en[0], f0 = dc.cache[off]
 	if f0 {
 		dc.lruupdate(en[0])
@@ -215,22 +231,18 @@ func (dc *DiskCache) read(offset uint64, count uint32) ([]byte, error) {
 
 	if !f0 || !f1 {
 		dc.Lock()
-		if !f0 {
-			if uint32(len(dc.cache)) >= dc.maxcount {
-				dc.lruremove()
+		// A Discard since the entries were read may have covered them:
+		// what was read may be older than what is on the disk now.
+		// It is still what the caller asked for, but it must not be
+		// cached.
+		if gen == dc.discardgen {
+			if !f0 {
+				dc.add(en[0])
 			}
 
-			dc.cache[en[0].offset] = en[0]
-			dc.lruadd(en[0])
-		}
-
-		if !f1 {
-			if uint32(len(dc.cache)) >= dc.maxcount {
-				dc.lruremove()
+			if !f1 {
+				dc.add(en[1])
 			}
-
-			dc.cache[en[1].offset] = en[1]
-			dc.lruadd(en[1])
 		}
 		dc.Unlock()
 	}
@@ -240,6 +252,7 @@ func (dc *DiskCache) read(offset uint64, count uint32) ([]byte, error) {
 
 func (dc *DiskCache) Discard(start, end uint64) {
 	dc.Lock()
+	dc.discardgen++
 	soff := start - start%uint64(dc.blksz)
 	eoff := end - end%uint64(dc.blksz) + uint64(dc.blksz)
 	for ; soff < eoff; soff += uint64(dc.blksz) {

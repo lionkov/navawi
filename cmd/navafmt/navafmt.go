@@ -33,7 +33,7 @@ func main() {
 		sz = uint64(fi.Size())
 	}
 
-	err = navawi.FormatDisk(d, sz, navawi.Conf.Segmentsz)
+	err = navawi.FormatDisk(d, sz, navawi.DefaultConfig.Segmentsz)
 	if err!=nil {
 		goto error
 	}

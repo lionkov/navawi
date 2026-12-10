@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
         "github.com/lionkov/go9p/p"
-	"github.com/lionkov/navawi"
 	"io"
 	"syscall"
 )
@@ -58,7 +57,7 @@ func readUntilStart(dir, offset uint64, buf []byte) ([]byte, error) {
 			buf = tbuf
 		}
 
-		n, err, _ := navawi.Read(dir, offset+uint64(pos), buf[pos:], false)
+		n, err, _ := store.Read(dir, offset+uint64(pos), buf[pos:], false)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +87,7 @@ func readBackUntilStart(dir, offset uint64, buf []byte) (uint64, []byte, error) 
 			copy(tbuf[size:], buf)
 		}
 
-		n, err, _ := navawi.Read(dir, offset-uint64(size), buf[0:size], false)
+		n, err, _ := store.Read(dir, offset-uint64(size), buf[0:size], false)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -124,7 +123,7 @@ func findEntry(dir, offset uint64) (uint64, []byte, error) {
 			buf = tbuf
 		}
 
-		n, err, _ := navawi.Read(dir, offset+uint64(pos), buf[pos:], false)
+		n, err, _ := store.Read(dir, offset+uint64(pos), buf[pos:], false)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -153,7 +152,7 @@ L:
 		tbuf := make([]byte, len(buf)+size)
 		copy(tbuf[size:], buf)
 		buf = tbuf
-		n, err, _ := navawi.Read(dir, offset-uint64(size), buf[0:size], false)
+		n, err, _ := store.Read(dir, offset-uint64(size), buf[0:size], false)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -238,7 +237,7 @@ func bsearchEntry(dir uint64, name string) (uint64, []byte, error) {
 
 	n = 0
 	b = 0
-	t, err := navawi.Size(dir)
+	t, err := store.Size(dir)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -369,21 +368,21 @@ func CreateEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
 	}
 
 	entry, _ := encodeFileInfo(fi, nil)
-	dir, err = navawi.Write(dir, offset, offset, len(entry), entry, BTDirEntry)
+	dir, err = store.Write(dir, offset, offset, len(entry), entry, BTDirEntry)
 	fi.entryOffset = offset
 	fi.entrySize = uint64(len(entry))
 	return dir, err
 }
 
 func RemoveEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
-	return navawi.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
+	return store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
 }
 
 // uses fi.entryOffset and fi.entrySize to decide which entry to modify
 // returns the new size in fi.entrySize
 func ModifyEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
 	newentry, _ := encodeFileInfo(fi, nil)
-	dir, err = navawi.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, len(newentry), newentry, BTDirEntry)
+	dir, err = store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, len(newentry), newentry, BTDirEntry)
 	fi.entrySize = uint64(len(newentry))
 	return dir, err
 }
@@ -399,14 +398,14 @@ func RenameEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
 	}
 
 	// remove the entry from the old offset
-	newdir, err = navawi.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
+	newdir, err = store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
 	if err != nil {
 		return 0, err
 	}
 
 	// insert it at the new offset
 	newentry, _ := encodeFileInfo(fi, nil)
-	newdir, err = navawi.Write(newdir, offset, offset, len(newentry), newentry, BTDirEntry)
+	newdir, err = store.Write(newdir, offset, offset, len(newentry), newentry, BTDirEntry)
 	return newdir, err
 }
 
@@ -485,7 +484,7 @@ func (btDirEntry) Commit(data []byte) bool {
 		entry := data[0:n]
 		decodeEntry(entry)
 		id, _ := gint64(entry[len(entry)-8:])
-		newid, err := navawi.Id(id)
+		newid, err := store.Id(id)
 		if err != nil {
 			fmt.Printf("btDirEntry.Commit: Error %v\n", err)
 			return false

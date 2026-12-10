@@ -3,11 +3,14 @@ package navawi
 import (
 	"errors"
 	"fmt"
-	"os"
 	"hash/crc32"
 	"sync"
 	"syscall"
 )
+
+var ErrFull = errors.New("storage full")
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 const (
 	SGHMagic	= 0x48d2a89d
@@ -20,6 +23,12 @@ const (
 	SGActive	= 0x2f858a21
 	FGMagic 	= 0x5f3329ab
 	FGHeaderSize	= 16
+
+	// Fragments start and end on a multiple of FGAlign bytes from the
+	// start of the segment. The trailer that follows the last fragment
+	// then either is the trailer at the end of the segment or lies
+	// wholly before it; it never overlaps it.
+	FGAlign		= SGTrailerSize
 )
 
 type Segment struct {
@@ -41,9 +50,9 @@ type Segment struct {
 
 type Fragment struct {
 	// magic	uint32
-	size		uint32
+	size		uint32		// includes the header and the padding to FGAlign
 	flags		uint32
-	// checksum	uint32		// CRC32
+	// checksum	uint32		// CRC-32C of the fragment, computed with this field zero
 
 	offset		uint64
 	DataOffset	uint64
@@ -54,29 +63,45 @@ type Fragment struct {
 type SegmentManager struct {
 	sync.Mutex
 	dc	*DiskCache	// for reading
-	disk	*os.File	// for writing
+	disk	Disk		// for writing
 	seg	*Segment	// currently active segment
-
-	trailer	[]byte
 }
 
-func NewSegmentManager(dc *DiskCache, disk *os.File) (*SegmentManager, error) {
+// NewSegmentManager finds the active segment and the end of the log in
+// it. A crash can leave a partly written fragment at the end of the log;
+// the log ends before it, and the next write replaces it.
+func NewSegmentManager(dc *DiskCache, disk Disk) (*SegmentManager, error) {
 	sm := new(SegmentManager)
 	sm.dc = dc
 	sm.disk = disk
-	sm.trailer = make([]byte, SGTrailerSize)
 
 	offset, err := FindActiveSegment(dc)
 	if err!=nil {
 		return nil, err
 	}
 
-	sm.seg, err = ReadSegment(dc, offset)
+	s, err := readSegmentHeader(dc, offset)
 	if err!=nil {
 		return nil, err
 	}
 
+	_, err = s.scan(dc, nil)
+	if err!=nil {
+		return nil, err
+	}
+
+	sm.seg = s
 	return sm, nil
+}
+
+func (sm *SegmentManager) writeTrailer(offset uint64, magic uint32) error {
+	var tr [SGTrailerSize]byte
+
+	p := pint32(magic, tr[0:])
+	_ = pint32(0, p)	// reserved
+	_, err := sm.disk.WriteAt(tr[0:], int64(offset))
+	sm.dc.Discard(offset, offset+SGTrailerSize)
+	return err
 }
 
 func FindActiveSegment(dc *DiskCache) (offset uint64, err error) {
@@ -110,8 +135,11 @@ func FindActiveSegment(dc *DiskCache) (offset uint64, err error) {
 		}
 
 //		debug("FindActiveSegment offset %x data %v\n", offset+uint64(size) - SGTrailerSize, tr)
+		// A segment is sealed only if its trailer says so. A crash
+		// while the seal was written can leave anything else here;
+		// the segment is then still active.
 		tmagic, p = gint32(tr)
-		if tmagic==SGUnsealed {
+		if tmagic!=SGSealed {
 			break
 		}
 
@@ -125,7 +153,7 @@ func FindActiveSegment(dc *DiskCache) (offset uint64, err error) {
 	return offset, nil		
 }
 
-func FormatSegment(disk *os.File, offset uint64, size uint32, prev, next uint64) error {
+func FormatSegment(disk Disk, offset uint64, size uint32, prev, next uint64) error {
 	b := make([]byte, SGHeaderSize + SGTrailerSize)
 
 	// segment header
@@ -150,8 +178,12 @@ func FormatSegment(disk *os.File, offset uint64, size uint32, prev, next uint64)
 	return err
 }
 
-func FormatDisk(disk *os.File, disksz uint64, segsz uint32) error {
+func FormatDisk(disk Disk, disksz uint64, segsz uint32) error {
 	var prev, offset uint64
+
+	if segsz%FGAlign != 0 || segsz < SGHeaderSize + SGTrailerSize {
+		return errors.New(fmt.Sprintf("invalid segment size %d", segsz))
+	}
 
 	segnum := 0
 	for prev, offset = ^uint64(0), 0; offset < disksz; offset += uint64(segsz) {
@@ -170,12 +202,11 @@ func FormatDisk(disk *os.File, disksz uint64, segsz uint32) error {
 	}
 
 //	debug("Formatted %d segments\n", segnum)
-	return nil
+	return disk.Sync()
 }
 
-func ReadSegment(dc *DiskCache, offset uint64) (*Segment, error) {
-//	debug("ReadSegment offset %v\n", offset)
-	b, err := dc.ReadAll(offset, SGHeaderSize + FGHeaderSize)
+func readSegmentHeader(dc *DiskCache, offset uint64) (*Segment, error) {
+	b, err := dc.ReadAll(offset, SGHeaderSize)
 	if err!=nil {
 		return nil, err
 	}
@@ -190,61 +221,106 @@ func ReadSegment(dc *DiskCache, offset uint64) (*Segment, error) {
 	s.size, p = gint32(p)
 	s.prev, p = gint64(p)
 	s.next, p = gint64(p)
-	_, p = gint64(p)
+	if s.size%FGAlign != 0 || s.size < SGHeaderSize + SGTrailerSize {
+		return nil, errors.New(fmt.Sprintf("invalid segment size %d at offset %d", s.size, offset))
+	}
 
 	s.nextfrag = offset + SGHeaderSize
-L:
-	for s.nextfrag < offset + uint64(s.size) {
-		m, p = gint32(p)
-		switch m {
-		default:
-			return nil, errors.New(fmt.Sprintf("not a fragment: %x", m))
-		case SGSealed, SGUnsealed:
-			break L
-		case FGMagic:
-		}
+	return s, nil
+}
 
-		sz, _ := gint32(p)
-		s.nextfrag += uint64(sz)
-		p, err = dc.ReadAll(s.nextfrag, FGHeaderSize)
+// ReadSegment reads the segment at offset and finds the end of its log.
+func ReadSegment(dc *DiskCache, offset uint64) (*Segment, error) {
+	s, err := readSegmentHeader(dc, offset)
+	if err!=nil {
+		return nil, err
+	}
+
+	_, err = s.scan(dc, nil)
+	if err!=nil {
+		return nil, err
 	}
 
 	return s, nil
 }
 
-// TODO: Fix
-func (s *Segment) Check(disk *os.File) error {
-	b := make([]byte, int64(s.size - SGHeaderSize))
-	_, err := disk.ReadAt(b, int64(s.offset + SGHeaderSize))
-	if err!=nil {
-		return err
-	}
+// The checksum of a fragment, computed as if its checksum field were zero.
+// raw is not modified: it may belong to the disk cache.
+func fragmentChecksum(raw []byte) uint32 {
+	var zero [4]byte
 
-	// check the consistency of all fragments
-	for len(b) > 0 {
-		var sz uint32
+	c := crc32.Update(0, crcTable, raw[0:12])
+	c = crc32.Update(c, crcTable, zero[0:])
+	return crc32.Update(c, crcTable, raw[FGHeaderSize:])
+}
 
-		m, p := gint32(b)
-		if m!=FGMagic {
-			return errors.New("invalid fragment magic")
+// scan walks the fragments of the segment in log order and sets s.nextfrag
+// to the end of the log. If f is not nil, scan calls it with the disk
+// offset and the content of each fragment's data.
+//
+// The log ends at the first position that doesn't hold a fragment with a
+// valid checksum. clean reports whether that position holds a segment
+// trailer, as it does unless a write was interrupted or the segment is
+// damaged.
+func (s *Segment) scan(dc *DiskCache, f func(offset uint64, data []byte) error) (clean bool, err error) {
+	var b []byte
+
+	pos := s.offset + SGHeaderSize
+	end := s.offset + uint64(s.size) - SGTrailerSize
+	for {
+		b, err = dc.ReadAll(pos, 4)
+		if err!=nil {
+			return false, err
 		}
 
-		sz, p = gint32(p)
-		if sz == 0 {
+		m, _ := gint32(b)
+		if m==SGSealed || m==SGUnsealed {
+			clean = true
 			break
 		}
 
-		_, p = gint32(p)
-		csum, _ := gint32(p)
-		_ = pint32(0, p)
-		if csum != crc32.ChecksumIEEE(b[0:sz]) {
-			return errors.New("invalid checksum")
+		if m!=FGMagic || pos+FGHeaderSize > end {
+			break
 		}
 
-		b = b[sz:]
+		b, err = dc.ReadAll(pos, FGHeaderSize)
+		if err!=nil {
+			return false, err
+		}
+
+		sz, _ := gint32(b[4:])
+		if sz <= FGHeaderSize || sz%FGAlign != 0 || uint64(sz) > end-pos {
+			break
+		}
+
+		b, err = dc.ReadAll(pos, sz)
+		if err!=nil {
+			return false, err
+		}
+
+		csum, _ := gint32(b[12:])
+		if csum != fragmentChecksum(b) {
+			break
+		}
+
+		if f!=nil {
+			err = f(pos+FGHeaderSize, b[FGHeaderSize:])
+			if err!=nil {
+				return false, err
+			}
+		}
+
+		pos += uint64(sz)
 	}
 
-	return nil
+	s.nextfrag = pos
+	return clean, nil
+}
+
+// The size of a fragment that holds datasz bytes of data.
+func fragmentSize(datasz uint32) uint32 {
+	sz := datasz + FGHeaderSize
+	return sz + (FGAlign - sz%FGAlign)%FGAlign
 }
 
 func (s *Segment) freeSpace() uint32 {
@@ -257,9 +333,9 @@ func (s *Segment) isFull() bool {
 
 func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error) {
 //	debug("SegmentManager.AllocFragment minsz %d datasz %d\n", minsz, datasz)
-	// add the space for the header
-	minsz += FGHeaderSize
-	datasz += FGHeaderSize
+	// add the space for the header and the padding
+	minsz = fragmentSize(minsz)
+	datasz = fragmentSize(datasz)
 	frag := new(Fragment)
 
 	sm.Lock()
@@ -286,7 +362,6 @@ again:
 	}
 
 	offset := s.nextfrag
-	s.nextfrag += uint64(datasz)
 	s.frag = frag
 	sm.Unlock()
 
@@ -301,39 +376,50 @@ again:
 
 // called with sm locked
 func (sm *SegmentManager) nextSegment() error {
-	var tr [SGTrailerSize]byte
-
-	trailer := tr[0:]
 	s := sm.seg
-	p := pint32(SGSealed, trailer[0:])
-	_ = pint32(0, p)
-	_, err := sm.disk.WriteAt(trailer[0:], int64(s.nextfrag))
-	if err!=nil {
-		return err
-	}
-	sm.dc.Discard(s.nextfrag, s.nextfrag+SGTrailerSize)
-
-	// same, at the end of the segment
-	_, err = sm.disk.WriteAt(trailer[0:], int64(s.offset + uint64(s.size - SGTrailerSize)))
-	if err!=nil {
-		return err
-	}
-	sm.dc.Discard(s.offset + uint64(s.size - SGTrailerSize), s.offset + uint64(s.size))
-
-	sm.seg = nil
 	if s.next == ^uint64(0) {
+		// Leave the last segment active, so the disk can be opened again.
 		debug("** storage full\n")
-		return errors.New("storage full")
+		return ErrFull
+	}
+
+	// The trailer at the end of the segment is what seals it. The one
+	// after the last fragment must be durable first, so that the log of
+	// a sealed segment always ends in a valid trailer, even if what a
+	// crash left after the last fragment was not one.
+	end := s.offset + uint64(s.size - SGTrailerSize)
+	err := sm.writeTrailer(s.nextfrag, SGSealed)
+	if err==nil && s.nextfrag != end {
+		err = sm.disk.Sync()
+		if err==nil {
+			err = sm.writeTrailer(end, SGSealed)
+		}
+	}
+
+	// The seal must be durable before anything is written to the next
+	// segment. Otherwise a crash could keep a fragment there and lose
+	// the seal; the log would resume in this segment and later run into
+	// that stale fragment.
+	if err==nil {
+		err = sm.disk.Sync()
+	}
+
+	if err!=nil {
+		return err
 	}
 
 	sm.seg, err = ReadSegment(sm.dc, s.next)
+	if err!=nil {
+		sm.seg = s
+	}
+
 	return err
 }
 
 func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32) error {
 	var err error
 
-	datasz += FGHeaderSize
+	datasz = fragmentSize(datasz)
 	if datasz > frag.size {
 		return errors.New(fmt.Sprintf("data size exceeds initial allocation allocated %d requested %d", frag.size, datasz))
 	}
@@ -347,7 +433,7 @@ func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32) error {
 	p = pint32(frag.size, p)
 	p = pint32(0, p)
 	_ = pint32(0, p)
-	_ = pint32(crc32.ChecksumIEEE(frag.raw[0:frag.size]), p)
+	_ = pint32(fragmentChecksum(frag.raw[0:frag.size]), p)
 
 	// write the trailer
 	p = pint32(SGUnsealed, frag.raw[frag.size:])
@@ -356,7 +442,12 @@ func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32) error {
 	debug("WriteAt %d count %d\n", frag.offset, len(frag.raw))
 	_, err = sm.disk.WriteAt(frag.raw, int64(frag.offset))
 	sm.dc.Discard(frag.offset, frag.offset+uint64(len(frag.raw)))
+	if err==nil {
+		err = sm.disk.Sync()
+	}
+
 	sm.Lock()
+	sm.seg.nextfrag = frag.offset + uint64(frag.size)
 	sm.seg.frag = nil
 	sm.Unlock()
 	return err
@@ -371,11 +462,6 @@ func fragmentFindBlock(btype uint16, buf []byte, offset uint64) (root uint64, er
 		}
 
 		sz, p := gint16(buf[4:])
-		if sz==0 {
-			debug("fragmentFindBlock: sz 0 buf %v\n", buf)
-			break
-		}
-
 		bt, _ := gint16(p)
 		debug("fragmentFindBlock: offset %d sz %d type %x looking for %x\n", offset, sz, bt, btype)
 		if bt==btype {
@@ -393,78 +479,49 @@ func fragmentFindBlock(btype uint16, buf []byte, offset uint64) (root uint64, er
 	return
 }
 
-func (s *Segment) findBlock(btype uint16) (root uint64, err error) {
-	var buf []byte
-	var fr uint64
-
-	debug("Segment.findBlock: segment size %d\n", s.size)
-	for offset:=uint64(SGHeaderSize); offset<uint64(s.size); {
-		buf, err = sm.dc.ReadAll(offset, FGHeaderSize)
-		if err!=nil {
-			return
-		}
-
-		m, _ := gint32(buf)
-		if m==SGSealed || m==SGUnsealed {
-			break
-		}
-
-		if m!=FGMagic {
-			return 0, errors.New(fmt.Sprintf("invalid fragment magic at offset %d expected %x got %x", offset, FGMagic, m))
-		}
-
-		sz, _ := gint32(buf[4:])
-		if sz==0 {
-			break
-		}
-
-		debug("Segment.findBlock: fragment size %d header %v\n", sz, buf)
-		buf, err = sm.dc.ReadAll(offset+FGHeaderSize, sz-FGHeaderSize)
-		if err!=nil {
-			return
-		}
-
-		fr, err = fragmentFindBlock(btype, buf, offset+FGHeaderSize)
-		if err!=nil {
-			return
-		}
-
-		if fr != 0 {
-			root = fr
-		}
-
-		offset += uint64(sz)
-	}
-
-	if root==0 {
-		err = syscall.ENOENT
-	}
-
-	return
-}
-
+// FindBlock returns the ID of the last committed block of the specified
+// type, or syscall.ENOENT if there is none.
 func (sm *SegmentManager) FindBlock(btype uint16) (root uint64, err error) {
-	s := sm.seg
-	for s != nil {
-		root, err = s.findBlock(btype)
-		if root!=0 || err!=nil {
-			break
+	find := func(offset uint64, data []byte) error {
+		r, err := fragmentFindBlock(btype, data, offset)
+		if r!=0 {
+			root = r
 		}
+
+		return err
+	}
+
+	// Scan a copy of the active segment: a commit may be changing the
+	// original. The scan can meet a fragment that is still being
+	// written; it ends there, and no committed block is missed.
+	sm.Lock()
+	s := *sm.seg
+	sm.Unlock()
+	_, err = s.scan(sm.dc, find)
+	for err==nil && root==0 {
+		var ps *Segment
+		var clean bool
 
 		if s.prev == ^uint64(0) {
-			err = errors.New("block not found")
+			return 0, syscall.ENOENT
+		}
+
+		ps, err = readSegmentHeader(sm.dc, s.prev)
+		if err!=nil {
 			break
 		}
 
-		s, err = ReadSegment(sm.dc, s.prev)
-		if err != nil {
-			break
+		s = *ps
+		clean, err = s.scan(sm.dc, find)
+		if err==nil && !clean {
+			err = errors.New(fmt.Sprintf("corrupted fragment at offset %d", s.nextfrag))
 		}
 	}
 
 	if err!=nil {
 		debug("SegmentManager.FindBlock err %s\n", err)
+		return 0, err
 	}
 
-	return
+	return root, nil
 }
