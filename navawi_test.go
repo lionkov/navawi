@@ -2,6 +2,7 @@ package navawi
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,5 +284,54 @@ func TestReadDuringCommit(t *testing.T) {
 	case msg := <-torn:
 		t.Fatal(msg)
 	default:
+	}
+}
+
+// Writers, each on its own file, replace the file's root at every write
+// and forget the old one, while commits run after every few blocks. A
+// writer that descends a tree reads an uncommitted ID in a node and then
+// looks the block up; a commit in between gives the block its disk ID.
+// And a writer makes a node for leaves that it made before a commit of
+// another writer's newer blocks. Neither may lose a block. Run it with
+// -race as well.
+func TestWritersForget(t *testing.T) {
+	for iter := 0; iter < 10; iter++ {
+		st, _ := newTestStore(t, 64<<20, testConfig)
+		failed := make(chan error, 4)
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				var root uint64
+				for i := 0; i < 400; i++ {
+					chunk := bytes.Repeat([]byte{byte(w), byte(i)}, 700)
+					nroot, err := st.Write(root, uint64(i%40)*1000, uint64(i%40)*1000+1400, len(chunk), chunk, BTData)
+					if err != nil {
+						failed <- fmt.Errorf("writer %d, round %d: Write(%d): %v", w, i, root, err)
+						return
+					}
+					if root != 0 {
+						st.Forget(root)
+					}
+					root = nroot
+					if i%5 == w {
+						if _, err := st.Sync(root); err != nil {
+							failed <- fmt.Errorf("writer %d, round %d: Sync(%d): %v", w, i, root, err)
+							return
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		select {
+		case err := <-failed:
+			t.Fatalf("store %d: %v", iter, err)
+		default:
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("store %d: %v", iter, err)
+		}
 	}
 }

@@ -129,7 +129,7 @@ func (s *Store) find(root uint64, offset uint64) (bp *BTPath, err error) {
 			continue
 		}
 
-		b, err = bc.Get(blk)
+		b, err = bc.getChild(b, uint64(pos)*BTEntrySize, blk)
 		if err!=nil {
 			for i:=0; i<BTMaxLevels; i++ {
 				if bp.entries[i].Block != nil {
@@ -183,7 +183,7 @@ func (bp *BTPath) next(level int) (bool, error) {
 			e.start = bp.entries[l].start
 			e.end = e.start + sz
 		} else {
-			b, err := bc.Get(blk)
+			b, err := bc.getChild(bp.entries[l].Block, bp.entries[l].pos*BTEntrySize, blk)
 			if err!=nil {
 				return false, err
 			}
@@ -236,8 +236,10 @@ func (bp *BTPath) nextSize(level int) (int, error) {
 	e.RUnlock()
 //	debug("nextSize: level %d pos %d entnum %d sz %d\n", l, e.pos, e.entnum, sz)
 
+	// where blk was read: in the block pb, at the offset poff of its data
+	pb, poff := e.Block, (e.pos+1)*BTEntrySize
 	for ; l>level+1; l-- {
-		b, err := bc.Get(blk)
+		b, err := bc.getChild(pb, poff, blk)
 		if err!=nil {
 //			debug("nextSize: error %v\n", err)
 			return 0, err
@@ -248,10 +250,11 @@ func (bp *BTPath) nextSize(level int) (int, error) {
 		sz, _ = gint64(p)
 		b.RUnlock()
 		bc.Unref(b)
+		pb, poff = b, 0
 	}
 
 	if l > 0 {
-		b, err := bc.Get(blk)
+		b, err := bc.getChild(pb, poff, blk)
 		if err!=nil {
 			return 0, err
 		}
@@ -306,7 +309,7 @@ func (bp *BTPath) prev(level int) (bool, error) {
 			e.start = bp.entries[l].start
 			e.end = e.start + sz
 		} else {
-			b, err := bc.Get(blk)
+			b, err := bc.getChild(bp.entries[l].Block, bp.entries[l].pos*BTEntrySize, blk)
 			if err!=nil {
 				return false, err
 			}
@@ -364,8 +367,10 @@ func (bp *BTPath) prevSize(level int) (int, error) {
 	e.RUnlock()
 
 //	debug("prevSize: l %d bp.levels %d pos %d blk %d sz %d\n", l, bp.levels, pos, blk, sz)
+	// where blk was read: in the block pb, at the offset poff of its data
+	pb, poff := e.Block, pos*BTEntrySize
 	for ; l > level+1; l-- {
-		b, err := bc.Get(blk)
+		b, err := bc.getChild(pb, poff, blk)
 		if err!=nil {
 //			debug("prevSize: error %v\n", err)
 			return 0, err
@@ -377,13 +382,14 @@ func (bp *BTPath) prevSize(level int) (int, error) {
 			blk, p = gint64(b.Data[(en - 1)*BTEntrySize:])
 			sz, _ = gint64(p)
 			b.RUnlock()
+			pb, poff = b, uint64(en - 1)*BTEntrySize
 		}
 
 		bc.Unref(b)
 	}
 
 	if l > 0 {
-		b, err := bc.Get(blk)
+		b, err := bc.getChild(pb, poff, blk)
 		if err!=nil {
 			return 0, err
 		}
@@ -521,7 +527,7 @@ func (bp *BTPath) seek(offset uint64) error {
 				var err error
 
 //				debug("BTPath.seek: %d get %d\n", b.Offset, blk)
-				b, err = bc.Get(blk)
+				b, err = bc.getChild(b, uint64(pos)*BTEntrySize, blk)
 				if err!=nil {
 					return err
 				}
@@ -1160,6 +1166,25 @@ func (st *Store) Dump(root uint64, showlevels bool) (string, error) {
 	}
 
 	return s, nil
+}
+
+// getChild returns the block with the ID id, which the caller read in
+// the index node p, at the offset off of its data. Between that read and
+// this call a commit may have given the block its disk ID, replaced id
+// with it in p, and dropped the means of resolving id, which no block
+// holds any longer. getChild then reads the ID in p again.
+func (bc *BlockCache) getChild(p *Block, off uint64, id uint64) (*Block, error) {
+	b, err := bc.Get(id)
+	if err!=nil && id%2==1 {
+		p.RLock()
+		nid, _ := gint64(p.Data[off:])
+		p.RUnlock()
+		if nid!=id {
+			return bc.Get(nid)
+		}
+	}
+
+	return b, err
 }
 
 // nodeFiles returns the IDs of the children that the index node data

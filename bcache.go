@@ -120,7 +120,7 @@ type BlockCache struct {
 
 	// uncommitted blocks
 	ucoffset	uint64	// next odd integer to use as id for uncommitted blocks
-	coffset		uint64	// (fake/odd) offset of the last uncommitted block that was committed
+	coffset		uint64	// (fake/odd) offset of the oldest block that was made and not yet stored at the last commit
 	ocoffset	uint64	// oldest fake offset that might be present in an uncommitted block content
 	ucfirst, uclast	*Block
 	ucsize		uint32	// size of the uncommitted data
@@ -773,7 +773,6 @@ again:
 		}
 
 //		debug("BlockCache.commit %d (%d) --> %d (%d)\n", b.Offset, b.coffset, offset, b.Length)
-		bc.coffset = b.Offset
 		// A live mark stays on the uncommitted ID: that is the ID the
 		// caller holds, and the mark keeps removeUncommitted from dropping
 		// the ucache entry that resolves it.
@@ -800,6 +799,21 @@ again:
 	if bc.ucfirst == nil {
 		bc.uclast = nil
 	}
+
+	// A block made from now on names, of its own accord, only blocks
+	// that its Write makes: those now made and not yet stored, and newer
+	// ones. (An ID that it copies from another block, or that an
+	// application puts in an entry, comes with its own bound.) Blocks are
+	// committed in the order they were stored, which is not the order of
+	// their IDs when several writers work at once, so the last ID
+	// committed is no bound.
+	bc.coffset = bc.ucoffset
+	for ub := bc.usfirst; ub != nil; ub = ub.ucnext {
+		if bc.coffset > ub.Offset {
+			bc.coffset = ub.Offset
+		}
+	}
+
 //	debug("BlockCache.commit ucsize %v n %v\n", bc.ucsize, n)
 	if n==0 {
 		bc.Unlock()
