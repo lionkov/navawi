@@ -1,81 +1,469 @@
 # The way forward
 
-This note records the design discussion of November 2026 about turning
-navawi from a research prototype into a storage system fit for real use.
-It states what was decided, what was measured, what was learned from
-other systems, and what remains open. Its main subject is the cleaner,
-which reclaims the space of dead blocks.
+This note holds what is needed to continue the work of turning navawi
+from a research prototype into a storage system fit for real use. It
+records how the store works today, what has been built, what has been
+decided, what was measured and learned, and what remains open.
 
-Nothing here is final. The measurements are small and synthetic, and the
-last section says what evidence is required before the open questions
-are settled.
+It was last revised on 2026-12-09, after the work moved from a Mac to a
+Linux machine.
 
-## Roadmap
+Contents:
 
-Six steps were proposed. Steps 1 and 4 came first; the rest are in
-discussion.
+1. State of the repository
+2. How the store works today
+3. Roadmap
+4. Constraints and decisions
+5. Steps 1 and 4, and navafs, as built
+6. The cleaner: question, measurements, what other systems do
+7. The design so far
+8. Open questions
+9. Evidence required before deciding
+10. Next steps
+11. Files and sources
+
+## 1. State of the repository
+
+- `main` (08a48a3) is the revived prototype: it builds with current Go,
+  and the package and tools are renamed from gostor to navawi.
+- `forward-notes` adds the first version of this note (ceecf05) and is
+  pushed. After it, not pushed: steps 1 and 4 of the roadmap (6933fe1),
+  and navafs rebuilt on `github.com/lionkov/ninep` with 9P2000.L, its
+  faults fixed, and the change to the store it needed: applications'
+  data types no longer see blocks (afc06d9); and entry leaves, the
+  block format with its version, and navafs rebuilt on them (e7a593e).
+  Section 5 describes them. This revision of the note follows as its
+  own commit.
+- **Uncommitted:** `CLAUDE.md`, the two experiment programs
+  (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
+  notes (`reports/`, `research_notes/`).
+
+To check a copy of the tree:
+
+```
+go build ./... && go vet ./...
+go test .             # about 5 s; TestCrash runs 500 generations
+go test -short .      # under 1 s
+go test -race .       # about 70 s
+```
+
+The module needs `github.com/lionkov/ninep`, so a fresh machine needs
+the network once, or a copied module cache. `go.mod` says Go 1.24.0, the
+least that ninep accepts. Steps 1 and 4 were done with Go 1.27.4; the
+switch to ninep was built and tested with Go 1.24.5.
+
+## 2. How the store works today
+
+### Files and blocks
+
+A file is a copy-on-write B-tree. It has no name and no stable identity:
+it is known by the ID of its root block, and every change yields a new
+root.
+
+- **Block.** A 16-byte header (magic, 16-bit length, 16-bit type,
+  CRC-32C, 4 reserved bytes) followed by the data, padded to a multiple
+  of 8 bytes. Every block is variable-length; only the maximum is fixed.
+- **Leaf.** Holds file data, at most `Maxdatablocksz` bytes (57,344 by
+  default). Its type comes from the caller: plain data, or one of the
+  64 types of entries.
+- **Index node.** A sequence of 16-byte entries, each a child ID and the
+  size of the data beneath that child. At most `Maxblocksz` bytes (8,192
+  by default), which is 512 entries. A child ID of 0 is a hole of the
+  given size.
+- **No keys.** A node stores sizes, not offsets. A lookup sums sizes to
+  find the child that covers a byte offset. A splice in the middle of a
+  file therefore renumbers nothing.
+- **No minimum fill.** `Write` gathers the pieces it must rewrite at each
+  level (the parts of the first and last touched blocks that survive,
+  the new data, and a neighbour on either side if it is below the
+  maximum) and packs them into blocks of the maximum size, with the
+  remainder in a last, shorter block. A file smaller than one leaf is a
+  single block that is also the root.
+
+The one write operation is a splice:
+`Write(root, start, end, count, data, type)` replaces the bytes from
+`start` to `end` with `count` bytes and returns the new root. It copies
+the path from the changed leaves to the root; everything else is shared
+with the old version.
+
+### IDs
+
+- A committed block's ID is the disk offset of its header, a multiple
+  of 8, with a flag in bit 1 that says the block holds no IDs (section
+  7). IDs are even. Applications treat them as opaque; only `readBlock`
+  takes one for an offset, and it fails unless the type in the header
+  there agrees with the flag.
+- A block not yet on disk has an odd ID drawn from a counter. A commit
+  gives the block its disk offset. A map from odd IDs to disk offsets
+  resolves the odd ID until the caller forgets it.
+- A root returned by `Write` stays live, and its ID resolvable, until the
+  caller passes that ID to `Forget`.
+- Two IDs name no block. `IDNull` (0) is the empty file. `IDInval` (2)
+  is never a file: an entry may hold it, and every call that takes a
+  root refuses it.
+
+### Entry leaves
+
+Data that holds the IDs of other files is written as entries. The
+application never sees how its data is cut into blocks, and the store
+needs no code of the application's to find the IDs.
+
+- A leaf of the type `BTEntry1` + N − 1, for N from 1 to 64, holds
+  entries of 16×N bytes. `EntryType(size)` gives the type for a size.
+- The first 8 bytes of an entry are an ID, as an index node writes it:
+  the root of a file, `IDNull` or `IDInval`. The rest of the entry is
+  the application's.
+- A leaf of entries holds whole entries. The store rounds the leaf limit
+  down to a multiple of the entry size, and `Write` refuses data that
+  is not whole entries, an entry whose ID can name nothing, and a
+  splice that would cut a leaf of entries inside an entry.
+- The mark follows the IDs of entries as it follows those of index
+  nodes. The commit replaces each uncommitted ID with the disk offset
+  of its file, in place; a read of such a leaf takes the block's lock.
+- A leaf that holds an uncommitted ID keeps the ID resolvable until the
+  leaf is committed, even after the application forgets the file.
+
+navafs writes two types: its directories (64-byte entries) and its
+super file (one 128-byte entry). Section 7 gives the layouts.
+
+### The block cache and commits
+
+- Uncommitted blocks sit in a list, in the order they were stored.
+  `Write` stores a file's leaves first and its root last, so a block
+  refers only to blocks earlier in the list.
+- Before each commit, a mark from the live roots drops uncommitted
+  blocks that nothing refers to. Versions superseded between two commits
+  never reach the disk. This is why few index nodes are written.
+- A commit takes blocks from the head of the list, assigns their disk
+  offsets, replaces the uncommitted IDs they hold with disk offsets,
+  writes them as one fragment and fsyncs. A commit starts when the uncommitted data exceeds
+  `Maxuncommitted` (64 MB), every `Committime` (30 s), or when `Sync` is
+  called.
+- `Sync(root)` returns when the root is durable. It flushes everything
+  that was dirty, not only that file.
+
+### The disk
+
+```
+disk:      | segment 0 | segment 1 | segment 2 | ... | segment N |
+                          sealed      active       unused
+
+segment:   | header 32 | fragment | fragment | ... | trailer 8 |  free  | trailer 8 |
+                                                     ^ end of log         ^ end of segment
+
+fragment:  | header 16 | block | block | ... | padding to 8 bytes |
+```
+
+- **Segment.** 16 MB by default. Its header holds its size, the
+  addresses of the previous and next segments, and the version of the
+  disk format (1). A disk of another version does not open. `navafmt` writes every
+  header when it formats the disk, so the chain is fixed. The trailer at
+  the end of the segment says whether it is sealed.
+- **Fragment.** What one commit writes: a header with the size and a
+  CRC-32C of the fragment, then blocks. A commit that does not fit in
+  the active segment writes what fits and continues in the next segment
+  with another fragment.
+- **One tip.** The log grows at `nextfrag` in the active segment. When
+  the next fragment does not fit, the store seals the segment and moves
+  to the next. The last segment is never sealed; the store returns
+  `ErrFull`.
+- **Mount.** The store walks the chain from segment 0 to the first
+  unsealed segment and scans its fragments. The log ends at the first
+  position that holds no valid fragment.
+- **No superblock.** `Find(type)` locates a file by scanning backward
+  from the tip for the latest block of that type. navafs finds its super
+  file this way.
+- **Offset order is time order.** A block at a higher offset was written
+  later. This
+  holds only while there is one tip and no space is reused.
+- **Segments are passive.** They carry no usage count, no age and no
+  state beyond the seal.
+
+### What a crash can and cannot do
+
+The store does not make a commit succeed or fail as a whole. It
+guarantees an order:
+
+- A fragment is all or nothing: its CRC covers it.
+- Fragments become durable in order: each is fsynced before the next
+  starts.
+- References point backward, so any durable prefix of the log is closed.
+  If a block is on disk, everything it refers to is on disk.
+- A commit that crosses a segment boundary is two fragments with an
+  fsync between them. A crash can keep the first and lose the second.
+
+An application that needs several changes to happen together does it
+through a root. navafs's super file names one consistent tree, and that
+root is a single block in a single fragment.
+
+### The tools
+
+| Tool | Purpose |
+|---|---|
+| `cmd/navafmt` | Format a disk |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`); block and disk cache statistics on `:6060` |
+| `cmd/navafsx` | Random-operation stress test against a model |
+| `cmd/navatest` | A small test of reads and writes |
+| `cmd/navadump` | Print a file's tree |
+
+## 3. Roadmap
 
 | Step | Subject | State |
 |---|---|---|
-| 1 | Crash safety, with a crash-replay test harness | Implemented |
+| 1 | Crash safety, with a crash-replay test harness | Done (6933fe1) |
 | 2 | Checkpoint record with named roots | Not started; prerequisite of step 3 |
-| 3 | Cleaner (space reclamation) | In design; this note |
-| 4 | `Store` handle in place of package globals | Implemented |
-| 5 | Splice between files, snapshots, diff, send and receive, child checksums | Not started |
+| 3 | Cleaner (space reclamation) | In design; sections 6–9 |
+| 4 | `Store` handle in place of package globals | Done (6933fe1) |
+| 5 | Splice between files, snapshots, diff, send and receive | Not started |
 | 6 | Front ends: S3 gateway, NBD, 9P or FUSE | Not started |
 
-At the time of writing, steps 1 and 4 are in the working tree and not
-yet committed.
+## 4. Constraints and decisions
 
-## Constraints
-
-Two constraints govern every design below.
+### Standing constraints
 
 - **A committed block's ID is its disk offset.** A read resolves a block
   with no map lookup. No design may put an ID-to-location table, on disk
-  or in memory, on the read path. This rules out the logical addresses
-  and remap tables that most log-structured systems use to move blocks.
+  or in memory, on the read path. Tag bits inside an ID are acceptable,
+  since masking them is not a lookup.
 - **Hot-path cost outweighs convenience.** Synchronization or lookups
-  added to reads and writes need a strong reason.
+  added to reads and writes need a strong reason. A proposal to make
+  certain word-sized reads atomic was rejected for its cost; the code's
+  invariants already make those reads safe.
+- **Decisions rest on realistic evidence.** Small synthetic tests show
+  which mechanisms exist. Thresholds, and the choice of how much
+  machinery to build, wait for realistic workloads, a real file system
+  above all.
 
-## Steps 1 and 4 as built
+### Decided
 
-**Step 4.** `Open` or `OpenDisk` returns a `*Store`; the package globals
-are gone. A `Disk` interface (`ReadAt`, `WriteAt`, `Sync`, `Close`) sits
-under the store, so a test can supply a disk that records writes.
+| Decision | Date |
+|---|---|
+| Block IDs stay disk offsets; no remap table or logical addresses | 2026-11-22 |
+| No separate regions for index blocks and leaf blocks | 2026-12-08 |
+| A fixed, configurable number of simultaneous logs, not a log or region per file | 2026-12-08 |
+| A "holds no references" flag in the low bits of the ID | 2026-12-08 |
+| ~~The block's length in the high bits of the ID~~ Withdrawn 2026-12-10: it capped the disk at 1 PiB | 2026-12-08 |
+| A table of moved blocks kept in memory for the duration of an evacuation pass is acceptable | 2026-12-08 |
+| Applications see their data, never blocks; the store finds, keeps and rewrites the IDs in it | 2026-12-09 |
+| Flash comes first; what only hard disks need (long write runs, evacuation for them) waits | 2026-12-09 |
+| navawi is for general-purpose desktop and server workloads | 2026-12-09 |
+| An extent is reused only when nothing can point to it, and the store enforces that; references carry no checksums, and child checksums leave the roadmap | 2026-12-09 |
+| The order of the next steps in section 10 | 2026-12-09 |
+| IDs lie only where the store itself can find them: in index nodes and in entry leaves, whose fixed-size entries each begin with an 8-byte ID. The cleaner needs no application code | 2026-12-10 |
+| The entry size follows from the block type: `BTEntryN`, N from 1 to 64, holds entries of 16×N bytes | 2026-12-10 |
+| Two reserved IDs that the store skips in an entry: `IDNull` (0), the empty file, and `IDInval` (2), which names no file | 2026-12-10 |
+| The store cuts entry leaves only between entries, and refuses a splice that would break an entry | 2026-12-10 |
+| Free space is a list in each segment: the segment header points to the first free block, and each free block to the next. No ID and no entry carries a block's length | 2026-12-10 |
+| The cleaner is the garbage collector: a mark from the roots. No reference counts | 2026-12-10 |
 
-**Step 1.** The durability protocol is:
+### Proposed and not yet confirmed
+
+- The design of the garbage collector (section 7), apart from what the
+  table above lists as decided.
+- The rule that assigns writes to logs (section 7).
+- A commit record for commits that span several logs (section 7).
+- The means by which only the store grants a hold on a root (section 7).
+
+## 5. Steps 1 and 4, and navafs, as built
+
+Steps 1 and 4 are commit 6933fe1; navafs and the change to data types
+are commit afc06d9.
+
+### Step 4: the `Store` handle
+
+- `navawi.Open(name, conf)` or `OpenDisk(disk, conf)` returns a `*Store`.
+  `Write`, `Read`, `Sync`, `Forget`, `Find`, `Size`, `Id`, `Dump` and
+  `Stats` are its methods. The package globals
+  and `Init` are gone.
+- `Config` replaces `Conf` and also holds the commit threshold and the
+  commit interval. `DefaultConfig` has the old values.
+- A `Disk` interface (`ReadAt`, `WriteAt`, `Sync`, `Close`) sits under
+  the store, so a test can supply a disk that records writes.
+- `Close` commits the live files and stops the commit goroutine. A
+  second call returns `ErrClosed`.
+- The statistics pages are no longer registered on the default HTTP mux;
+  a caller asks for them with `HandleStats`.
+- All five tools are converted. navafs closes the store on SIGINT and
+  SIGTERM.
+
+### Step 1: durability
 
 - Every fragment is fsynced, so `Sync` means durable.
-- Each fragment carries a CRC-32C, verified at mount. Each block carries
-  one in its header, verified when the block is read from disk.
+- Each fragment carries a CRC-32C (Castagnoli), verified at mount and by
+  `Find`. Each block carries one in its header, verified when the block
+  is read from disk.
 - The log ends at the first position that holds no valid fragment. The
   next write replaces a torn tail. `Open` never writes.
-- Fragments are aligned to 8 bytes, so a fragment's end marker cannot
-  overlap the segment's end trailer.
-- A segment is sealed in two synced steps, and counts as sealed only if
-  its end trailer is complete. The seal is durable before anything is
-  written to the next segment.
+- Fragments are aligned to 8 bytes, so the trailer that follows the last
+  fragment cannot overlap the trailer at the end of the segment.
+- A segment counts as sealed only if its end trailer is the complete
+  seal value. The seal is written in two steps with an fsync between
+  them: a marker after the last fragment, then the end trailer. The seal
+  is durable before anything is written to the next segment.
+- A bad ID and a broken reference return errors where the old code
+  panicked. A commit that cannot resolve an ID fails; it does not write
+  that ID to disk.
 
-`TestCrash` runs random splices against a model on a recording disk and
-reopens the store from every state a crash could leave: writes cut
-short, torn by sector, and every lost, torn or complete combination of
-unsynced writes. Each recovered store is then written to and crashed
-again.
+### Bugs found and fixed on the way
 
-Limits left for later steps:
+All were in the original code.
 
-- The on-disk format changed and carries no version number. Disks
-  written before step 1 are unreadable. The version belongs in the
-  checkpoint of step 2.
+- A fragment that ended 2–6 bytes before a segment's end trailer wrote
+  its end marker over the trailer.
+- A torn seal trailer made a segment look both sealed and damaged.
+- `Find` always scanned segment 0, and it stopped at the first segment
+  that lacked the block.
+- After a commit error the commit goroutine exited, and every later
+  `Sync` blocked forever.
+- `Sync` on a forgotten root looped forever.
+- `Sync` on an already renumbered root returned before the write
+  finished.
+- The 30-second timer never committed anything below the 64 MB
+  threshold. It now forces a commit.
+- A read racing with a write could leave stale data in the disk cache.
+- A full disk could not be reopened, because the last segment was
+  sealed.
+- navafs lost everything on exit.
+
+### How it was verified
+
+- `TestCrash` (`crash_test.go`) runs 500 random splices against a model
+  on a memory disk that records writes and sync points. It reopens the
+  store from every state a crash could leave: earlier writes complete;
+  the write cut short or torn by sector; and every lost, torn or
+  complete combination of unsynced writes. Each recovered store must
+  hold a generation no older than the last one `Sync` acknowledged, with
+  the model's content. It then takes new writes across a segment
+  boundary and is crashed again. That is about 1,400 first-level crashes
+  in 4 s. `-crashseed` selects the workload; seeds 1–60 passed.
+- Mutation checks: each of eleven safeguards was removed in a scratch
+  copy, and a test failed for each. Two were caught only by rare timing
+  and have deterministic tests of their own (`TestTornSeal`,
+  `TestDiskCacheDiscard`). `TestChecksum` covers the block checksum.
+- The whole suite passed twice under the race detector.
+- On a real 2 GB file: `navafsx` ran 20,000 operations with 1 and with 4
+  threads, and `navatest` passed. A 300 KB file written through navafs
+  survived SIGTERM and restart byte for byte.
+
+### Limits left for later steps
+
+- Disks written before the format had a version number are refused as
+  version 0.
 - A damaged fragment in the active segment looks like a torn tail and
   silently ends the log there. A checkpoint that records the log end
   would close the gap.
 - Mount walks every segment to find the active one.
-- `mkdir` through navafs fails with "permission denied". The fault
-  predates this work and is not yet diagnosed.
+- A write error poisons the store, reads included.
+- The crash test runs one writer. Concurrent writers are tested without
+  crashes.
+- The cost of an fsync per commit is unmeasured under a sync-heavy load.
+  On macOS, Go's `Sync` is a full flush (`F_FULLFSYNC`); on Linux it is
+  `fsync`. The numbers will differ.
+- The old source files are not gofmt-formatted and keep their style. New
+  files are gofmt-clean.
 
-## The cleaner
+### navafs: ninep and 9P2000.L
+
+- navafs uses ninep and speaks 9P2000, 9P2000.u and 9P2000.L. Under
+  9P2000.L it refuses hard links (EPERM) and extended attributes
+  (EOPNOTSUPP). It keeps what a 9P2000.u stat holds and no more: one
+  time, the mtime, which stands for the atime and the ctime; no sticky
+  bit. Record locks live in memory and go with the owner's connection.
+- A client's sync (Tfsync, or the 9P2000.u Twstat that changes nothing)
+  commits the store and returns when the commit is durable.
+- Locking: one lock over the tree's metadata, shared by lookups and
+  stats and taken alone by changes; a lock per file, so that a data write
+  splices the file's tree outside the first; and a hold on the root a
+  read uses, so that a concurrent write cannot have the store drop it.
+  A file stays in memory until it is removed, and keeps its uncommitted
+  root live.
+- The `mkdir` fault of the earlier note was in ninep's example client
+  `cl`, which creates a directory open for writing; the server package
+  refuses that. navafs's mkdir worked.
+- Faults fixed, all in the code before this work: a directory listing
+  larger than one read crashed the server; a lookup misread entries
+  longer than 140 bytes; a rename lost entries; a non-empty directory
+  could be removed; a file reopened after the commits that followed its
+  last close could not be read; the super and directory blocks misread a
+  root ID that held a `0xFF` byte, which would fail a commit; reading a
+  directory block raced with the commit's rewrite of it; truncating opens
+  did not truncate; writes left the mtime alone; a chmod changed the
+  group; walks leaked references; and `UpdateSuper` dropped its errors.
+- The store changes. Under the old contract a data type saw one leaf at
+  a time, and the store cut leaves wherever the size limit fell. A
+  directory larger than a leaf split its entries across leaves, which
+  made the commit fail and stopped the store. Data types now see only
+  their data (section 2), and a directory has no limit. Also,
+  `Store.Read` holds a leaf's read lock while it copies a leaf of an
+  application's type, which a commit rewrites in place; plain data
+  blocks take no lock.
+- Entry leaves have since replaced that contract and the format of the
+  next item (see "Entry leaves, as built" below).
+- The format: an entry holds its root ID in ten bytes of seven bits,
+  where it held eight raw bytes, so navafs disks written before do not
+  open. (The old code also wrote the super's root ID raw into an
+  encoded entry, and read the entry without decoding it.)
+- Verified by the tests in `cmd/navafs/navafs_test.go`, most in both
+  dialects, and by `refs_test.go` for the store, all of which pass under
+  the race detector. Each of 20 safeguards in navafs and 8 in the store
+  was removed in a scratch copy, and a test failed for each. `TestCrash`
+  gained a table file whose IDs lie across leaves; seeds 1–40 pass, 1,600
+  crash states for seed 1. A copy of Go's source tree (10,703 files in
+  1,219 directories, the largest of 868 entries) read back intact after
+  a restart, and again after a directory was moved and another tree of
+  4,796 names removed as `rm -rf` does. The Linux kernel's client has
+  not mounted navafs: that needs root.
+- Limits: navafs keeps every file it has looked up in memory until it is
+  removed or the server restarts; it checks no permissions, which the
+  Linux client's default `access=client` checks itself; its statfs
+  reports no sizes.
+
+### Entry leaves, as built
+
+Commit e7a593e. Section 7 has the design and the layouts.
+
+- The store: the entry types, `IDNull` and `IDInval`, and the rule
+  that a leaf of entries is cut only between entries (section 2).
+  `RegisterDataType`, the `DataType` interface and the record of ID
+  parts in each uncommitted leaf are gone. The block format is
+  unchanged but for the new type numbers; the types that applications
+  registered no longer exist.
+- navafs: the 64-byte entry with continuations, the binary search over
+  entry numbers, and the 128-byte super. An entry keeps the owner and
+  the group by number; a 9P2000 stat takes their names from the user
+  table and gives the owner as the last to change the file. An
+  extension is kept only for a symbolic link or a device. navafs disks
+  written before do not open, and the format still has no version
+  number.
+- Faults fixed, both in the original code and both reachable only in a
+  file that mixes types. `Write` merged the new data with a small
+  neighbouring leaf of its type across a fragment of another type,
+  which put the fragment before the neighbour and gave it the
+  neighbour's type. `Read` at an offset where one leaf ends and the
+  next begins reported the type of the leaf that ends, and read on
+  across the next change of type.
+- The block format: the ID of section 7, blocks aligned to 8 bytes
+  where they were aligned to 2, and the format version in the four
+  bytes of the segment header that were reserved first. No disk
+  written before opens.
+- Built and then removed on 2026-12-10, on the author's objections: the
+  block's length in the ID, which capped the disk at 1 PiB, and then
+  the size of the file beside the ID in each entry. Neither is in the
+  code.
+- Not built: a commit number in the block header (section 10).
+- Not done: the struct `BTEntry` and the constant `BTEntrySize`, which
+  describe an index node's entry, keep their names beside the new
+  `BTEntry1` to `BTEntry64`. `gcmap_test.go` uses the constant.
+- Verified by `entries_test.go`, by the tests of navafs, and by
+  `TestCrash`, whose table file is now four leaves of 48-byte entries
+  that all name the data file; seeds 1–40 pass, 1,535 crash states for
+  seed 1. `format_test.go` covers the ID, the alignment and the
+  version. All pass under the race detector. Each of 26 safeguards in
+  the store and 29 in navafs was removed in a scratch copy, and a test
+  failed for each. The copy of Go's source tree passed as before, with
+  the same counts, also under the race detector.
+
+## 6. The cleaner
 
 ### The question
 
@@ -91,16 +479,15 @@ cleaner must rewrite every parent that points to the block; a parent is
 immutable, so the rewrite copies the path to a root; and a block shared
 with a retained snapshot has several such paths.
 
-In the current code, subtrees are shared only among versions of one
-file and through application blocks that hold root IDs. Step 5's splice
+In the current code, subtrees are shared only among versions of one file
+and through application blocks that hold root IDs. Step 5's splice
 between files would add a third kind of sharing.
 
 ### What was measured
 
-**Liveness maps of the real store.** The store ran with default settings
-(16 MB segments, 8 KB index nodes, 57 KB leaves) on a 1 GB memory disk.
-The log was written once to the end. A trace from the live roots then
-classified every block on disk.
+**Liveness maps of the real store** (`gcmap_test.go`). The store ran with
+default settings on a 1 GB memory disk. The log was written once to the
+end. A trace from the live roots then classified every block on disk.
 
 | Workload | Segments wholly dead | Segments at most 10% live | Dead bytes in runs of 1 MB or more |
 |---|---|---|---|
@@ -114,29 +501,32 @@ classified every block on disk.
 
 Findings:
 
-- The intuition holds for adjacency. Most dead bytes lie in runs of
-  1 MB or more, and at most 5% lie in runs under 64 KB.
+- The intuition holds for adjacency. Most dead bytes lie in runs of 1 MB
+  or more, and at most 5% lie in runs under 64 KB.
 - It fails at the segment grain. A residue of live leaves, 1–10% of a
   segment, pins most old segments. Freeing only whole segments recovers
   41% of them at best and none in three workloads.
+- The survivors are scattered. In the append workload, 97% of live bytes
+  sit in runs of a single leaf.
 - Index nodes are a small share of what is written: 0.6% of bytes when
-  commits are batched, 7.8% when every write is synced. The fan-out is
-  512, and blocks superseded before a commit never reach the disk. The
-  block cache is the store's nursery.
+  commits are batched, 7.8% when every write is synced. The test file
+  was 128 MB, so its root was a few entries. A much larger file synced
+  on every write rewrites two full nodes per write, which by arithmetic
+  roughly doubles the share.
 - The live index of a 128 MB file is 0.04 MB, about 1/3500 of the data.
 - Leaf rewriting dominates some workloads. Appending 2 KB records
   rewrote the 57 KB tail leaf at every sync: 881 MB written for 92 MB of
   data.
 
-**Steady-state simulation.** One pass of the log flatters the result,
-because no space has yet been reused. A block-level simulator modelled a
-2 GB disk with the same block sizes, warmed it with three capacities of
-writes, and measured three more. It compared two mechanisms. *Cleaning*
-evacuates the live blocks of a victim segment, as Sprite LFS does.
-*Threading* writes new fragments into existing holes of at least a given
-size and moves nothing. Each cell gives write amplification, then
-megabytes per second of user writes on a hard disk (150 MB/s, 8 ms per
-seek).
+**Steady-state simulation** (`experiments/gcsim`). One pass of the log
+flatters the result, because no space has yet been reused. A block-level
+simulator modelled a 2 GB disk with the same block sizes, warmed it with
+three capacities of writes, and measured three more. It compared two
+mechanisms. *Cleaning* evacuates the live blocks of a victim segment, as
+Sprite LFS does. *Threading* writes new fragments into existing holes of
+at least a given size and moves nothing. Each cell gives write
+amplification, then megabytes per second of user writes on a hard disk
+(150 MB/s, 8 ms per seek).
 
 | Workload, policy | 50% full | 70% | 80% | 90% |
 |---|---|---|---|---|
@@ -164,9 +554,10 @@ Findings:
 **Limits of this evidence.** The workloads are synthetic. The liveness
 maps come from one pass over a 1 GB store. The steady-state figures come
 from a simulator, not from navawi's code, and the simulator ignores the
-cost of finding and rewriting parents when a block moves. Its greedy
-figures agree with the analytic values of Lomet and Luo (1.9, 2.7 and
-5.3 at 70, 80 and 90% full), which lends it some credit and no more.
+cost of finding and rewriting parents when a block moves. It models one
+log, and no workload has concurrent writers. Its greedy figures agree
+with the analytic values of Lomet and Luo (1.9, 2.7 and 5.3 at 70, 80
+and 90% full), which lends it some credit and no more.
 
 ### What other systems do
 
@@ -197,14 +588,11 @@ unless it keeps a reverse map or an indirection.**
 deaths as they happen; ask a block's owner whether it still points to
 the block; and consult an indirection table. Two matter here.
 
-- The trace is cheap in navawi, because an index entry holds the child's
-  ID and the size of its data. A mark reads index nodes only and never a
-  leaf.
+- The trace is cheap in navawi, because a mark reads index nodes only.
 - ZFS accounts for deaths by birth time. A superseded block born after
   the latest snapshot is free at once; an older one goes on a dead list
-  for the snapshot's deletion. While navawi's log is append-only, a
-  block's offset is its birth time. The rule requires a linear history
-  of versions; arbitrary sharing defeats it in every system surveyed.
+  for the snapshot's deletion. The rule requires a linear history of
+  versions; arbitrary sharing defeats it in every system surveyed.
 
 **Policy.**
 
@@ -213,16 +601,23 @@ the block; and consult an indirection table. Two matter here.
   leaves cold segments to hold free space captive.
 - The Sprite cost-benefit formula as published could not be reproduced
   by Rumble. Using the age of the segment, (1−u)·segmentAge/(1+u),
-  repairs it. The simulator above used the published form.
+  repairs it. The simulator used the published form.
 - Placement matters more than selection. On the Alibaba block traces,
   separating blocks rewritten by the cleaner from new writes captured
-  most of what the elaborate lifetime predictors achieve (SepBIT).
+  most of what the elaborate lifetime predictors achieve (SepBIT). The
+  best predictor of a block's lifetime was the lifetime of the block it
+  replaced.
+- F2FS with only two logs left more than 75% of dirty segments over half
+  valid; six logs were needed before empty and full segments became
+  common. Published schemes use two to eight streams.
 - Matthews et al. found cleaning cheaper than hole-plugging up to about
   85% full for random updates, and the reverse beyond. F2FS writes into
   holes only when fewer than 5% of its sections are free, and reuses
   freed space only after the next checkpoint.
 - The systems surveyed reserve space for the cleaner: 5% in F2FS, 8% in
   bcachefs.
+- Blackwell et al. found that a two-second idle rule put about 97% of
+  cleaning in the background on NFS servers.
 
 **In-memory collectors.**
 
@@ -240,85 +635,542 @@ the block; and consult an indirection table. Two matter here.
   be collected exactly with no remembered set. The youngest segments
   are the fullest; the garbage that pins segments is old.
 
-### Proposed design
+## 7. The design so far
 
-The proposal is a cleaner that moves almost nothing.
+The cleaner moves almost nothing. Each part below is marked as decided
+or proposed.
 
-1. **Liveness by marking.** Trace from the named roots of the step 2
-   checkpoint, reading index nodes only. Blocks are immutable, so a mark
-   of a frozen root set needs no barrier; blocks born after the freeze
-   count as live. The result is a map of free extents, stored with the
-   checkpoint. Lists of superseded IDs, written at commit, can later
-   tell the cleaner where to look; the mark remains the authority.
-2. **Reuse holes in place.** Write new fragments into free extents above
-   a size threshold, emptiest region first. Nothing moves, IDs stay
-   offsets, and snapshots cost nothing. The unit of reclamation is the
-   dead extent, not the segment.
-3. **Evacuate rarely, by copy-on-write.** Evacuate a region only where
-   that is cheap (at most about 10% live) or where a hard disk under
-   random overwrites needs long runs. Walk down from the roots and
-   rewrite each victim block and its ancestors as an ordinary commit
-   does. A table from old IDs to new lets a shared block move once. The
-   table exists in memory for the duration of the pass; it never reaches
-   the disk and no read consults it. Survivors go to a region apart from
-   new writes. The victim's space is free once the commit that replaced
-   the roots is durable.
-4. **Choose by cost.** For each candidate region, compare the seeks that
-   threading would cost with the copying that evacuation would cost, and
-   take the cheaper, as Matthews's adaptive method does.
+### Block IDs (decided; built, section 5)
 
-A reverse map in the manner of Backlog remains possible. It is hard to
-justify while a full mark reads so little.
+A committed block's ID is its disk offset. Blocks are aligned to 8
+bytes, and the three bits that leaves free are tags.
 
-### Open problems
+| Bits | Meaning |
+|---|---|
+| 63–3 | Disk offset, with bits 2–0 taken as zero |
+| 2 | Spare; zero |
+| 1 | The block holds no references |
+| 0 | Uncommitted; the other bits are then a counter |
 
-- **Recovery of a threaded log.** A fragment written into a hole is not
-  at the next offset, and the hole may hold old fragments with valid
-  checksums. Each fragment needs a sequence number and the location of
-  its successor, and recovery must follow that chain from the
-  checkpoint. A hole may be reused only after the checkpoint that
-  records it is durable. This replaces the torn-tail rule of step 1 and
-  belongs with step 2.
-- **Offsets cease to be birth times** once holes are reused. Any rule
-  that reads an ID as an age needs a commit number from elsewhere; the
-  block header has four spare bytes.
-- **Many small files.** A root reached from an application block must be
-  read to learn whether it is a leaf. Ten million small files mean ten
-  million reads per mark. A leaf flag in the low bits of the ID, which
-  alignment leaves free, would remove them. The case is unmeasured.
+- ID 0 still means a hole. Offset 0 is a segment header, never a block.
+- The flag means "holds no references", not "level 0". A navafs
+  directory block is a leaf of its file's tree, but it holds root IDs.
+  Plain data blocks have the flag set; index nodes and entry leaves
+  (below) have it clear.
+- The flag follows from the block's type, so a block still has exactly
+  one ID. The store builds the ID at commit. Everything that hands out
+  a committed ID returns the full one: `Id`, `Sync`, `Find`, and the
+  map from odd IDs. Applications treat IDs as opaque, as they do now.
+- The ID becomes a disk offset in one place, `readBlock`, which checks
+  the header against the ID: the magic, the type against the flag, and
+  the checksum.
+- Purpose of the flag: a pointer tells the marker whether to read the
+  block.
+- The length of the block was in bits 63–50 from 2026-12-08 until
+  2026-12-10, and was built so. Its purpose was to let the marker work
+  out the free extents from the ends of the live blocks. It capped the
+  disk at 1 PiB, which the author rejected. The free list (below, in
+  the garbage collector)
+  removes the need: free blocks point to one another, and no length of
+  a live block is ever wanted.
+
+### Entry leaves (decided)
+
+The author's design of 2026-12-10, since built (section 5). It replaced
+the `DataType` contract, under which the store could not find the IDs
+in a committed leaf.
+
+- An entry leaf holds fixed-size entries. The first 8 bytes of each
+  entry are an ID, stored as the store stores it in an index node; the
+  rest belongs to the application. An index node already has this
+  shape, with 16-byte entries.
+- The block type gives the entry size: `BTEntryN`, for N from 1 to 64,
+  holds entries of 16×N bytes. The header does not change. An
+  application no longer has a type number of its own.
+- The mark, the commit and the cleaner find every ID from the block
+  alone. `RegisterDataType` and the `DataType` interface go.
+- Two ID values are reserved, and the mark skips both. `IDNull` (0) is
+  the empty file, as it is throughout the store's interface: a `Write`
+  on it makes a file. A hole reads as zeros, so a hole in a file of
+  entries is a run of entries that name the empty file. `IDInval` (2)
+  can never be a valid ID: an entry may hold it, and every call that
+  takes a root refuses it. What an entry with `IDInval` signifies is
+  the application's affair. Both have a zero offset field, which no
+  block can have; `Write` refuses any other such value.
+- The store cuts entry leaves only between entries. It rounds the leaf
+  limit down to a multiple of the entry size, and refuses a splice
+  whose start, end or length is not a multiple. No ID then lies across
+  two leaves, the commit patches an entry leaf as it patches an index
+  node, and the bookkeeping of ID parts in `Write` goes (`blockRef`,
+  `placeRefs`, `copyFrom`, `clipRefs`). Without the rule the mark could still join neighbouring
+  leaves, since it knows each leaf's offset in its file, but the commit
+  walks a list of blocks and would need that bookkeeping.
+- navafs: a directory stays one file of entries sorted by name, found
+  by binary search over entry numbers. The 0xFF marker, the fixup bits
+  and the seven-bit root go.
+- The navafs entry is 64 bytes (`BTEntry4`). Measured on 2.5 million
+  names (a Go tree, `/usr`, a home directory): median 13 to 14 bytes,
+  65 to 81% of files in one entry, 76 to 87 bytes per file against 79
+  to 84 in the old format.
+
+  | Offset | Head entry | Bytes |
+  |---|---|---|
+  | 0 | Root, or `IDNull` for an empty file | 8 |
+  | 8 | Qid path | 8 |
+  | 16 | Length | 8 |
+  | 24 | Mode | 4 |
+  | 28 | Mtime | 4 |
+  | 32 | Qid version | 4 |
+  | 36 | Uid number | 4 |
+  | 40 | Gid number | 4 |
+  | 44 | Name length | 2 |
+  | 46 | First 18 bytes of the tail | 18 |
+
+  A continuation entry is `IDInval` and the next 56 bytes of the tail.
+  The tail is the name; for a symlink or a device, a 2-byte length and
+  the target or device string follow it. Zeros pad the last entry. A
+  file's entries are its head and every entry after it that carries
+  `IDInval`; a search that lands on a continuation steps back to the
+  head.
+- Dropped from the navafs entry: the Qid type (the mode gives it), the
+  uid and gid names (the user table gives them from the numbers), and
+  the muid. A 9P2000 stat reports the owner as the last modifier.
+- The super is one 128-byte entry (`BTEntry8`): the root directory's
+  fields and the next path number. Until the checkpoint's root table
+  replaces `Find`, the different size tells it from a directory.
+- Cost: the mark reads whole directory leaves to use an eighth of them.
+
+### The garbage collector (design for review, 2026-12-10)
+
+This part replaces the earlier outlines of the mark, the free list and
+the reuse of holes. It is written to be corrected. What the author has
+decided is marked so; everything else is proposed.
+
+Decided, and taken as given:
+
+- The cleaner is a garbage collector: a mark from the roots. Nothing
+  counts references.
+- Live blocks stay where they are. An ID is a disk offset.
+- Free space is a list in each segment. The segment header points to
+  the first free block, and each free block to the next.
+- No ID and no entry carries a block's length.
+- An extent is reused only when nothing can point to it.
+
+The collector has three parts. The **mark** finds the live blocks. The
+**sweep** turns the space between them into free blocks on the lists.
+The **allocator** writes new fragments into free blocks. A fourth part,
+the **commit chain**, is what lets a commit write into scattered free
+blocks and still survive a crash; it is also the checkpoint of step 4.
+
+Terms. The *body* of a segment is the segment without its header. A
+*gap* is a maximal run of bytes in a body that no live block covers. A
+*free block* is a gap that is on its segment's list.
+
+#### 1. The roots
+
+- **Durable roots.** The store keeps one file of entries, the root
+  table, which names every root an application wants kept. Each commit
+  records the root table's ID (below). The mark starts from the root
+  table of the last durable commit and of the last checkpoint.
+- **Roots in memory.** Every root that a program holds: one returned by
+  `Write` and not yet forgotten, or one taken from a held file under the
+  rule of "No pointer to a reused extent".
+- **The freeze.** The mark begins by fixing its root set under the block
+  cache's lock, in one pass over the uncommitted blocks like the pass
+  that precedes every commit. It collects each held root that is
+  committed, and each committed ID that an uncommitted block reachable
+  from a held root refers to. The lock is held for that pass only.
+- **Why this is enough.** A committed block never changes. A new block
+  can refer only to blocks that a held root reaches or to blocks born
+  after the freeze. So a block that the frozen set does not reach, and
+  that was on the disk at the freeze, is garbage for good, whatever
+  programs do while the mark runs and whatever a crash undoes.
+- Until the root table exists, the mark takes its durable roots from
+  its caller. navafs would pass its super.
+
+#### 2. The mark
+
+- It walks down from the frozen roots. For each ID it meets, it records
+  where the block starts. If the ID's flag says the block holds IDs and
+  the block has not been visited, it reads the block, checks its
+  checksum, and follows the IDs in it: the entries of an index node, or
+  the entries of an entry leaf, skipping `IDNull` and `IDInval`.
+- It reads no plain data. It reads through its own buffer, not the
+  block cache, and takes no lock while it reads.
+- If it cannot read a block that it must follow, the pass ends and frees
+  nothing.
+- **What it keeps.** For each segment, the list of the offsets in it at
+  which live blocks start, four bytes each, and so also their count.
+  Besides that, a set of the blocks it has read, so that a subtree
+  shared by two versions is walked once.
+- **Memory.** Four bytes for each live block. A terabyte of large files
+  is 18 million leaves: 72 MB. A hundred million small files: 400 MB.
+  If a configured limit is reached, the mark drops the lists of the
+  segments with the most live blocks, which are the ones least worth
+  sweeping, and keeps only their counts.
+- **Reads.** The index nodes and the directories. A terabyte of large
+  files has about 35,000 nodes, 280 MB. A hundred million files have 8
+  to 13 GB of directories.
+
+#### 3. The sweep
+
+The sweep works on one segment at a time and needs no walk through the
+dead blocks.
+
+- **Which segments.** Only a segment that has not been written to since
+  the freeze: every block in it was on the disk at the freeze, so the
+  mark's list for it is complete. Among those, the segments with the
+  fewest live blocks come first. A segment with n live blocks has at
+  least its body less n blocks of the largest size in garbage, so the
+  count alone gives a safe estimate.
+- **The gaps.** The sweep reads the 16-byte header of each live block in
+  the segment for its length. That is the only place a block's length
+  comes from: its own header. The gaps are the body less the live
+  blocks. In a segment worth sweeping the live blocks are few, and in a
+  segment with none the sweep reads nothing.
+- **Which gaps are listed.** Those at least as large as the largest
+  block, 65,552 bytes, so that any block fits any free block. In the
+  maps of section 6 at most 5% of dead bytes lay in runs under 64 KB.
+  A smaller gap is left alone; it grows when its neighbours die.
+- **The caches.** Before a gap is listed, the block cache, the disk
+  cache and the map from uncommitted IDs give up whatever they hold of
+  it.
+- **Writing the list.** The sweep writes a free header at the start of
+  each listed gap: a magic number, the gap's length, the offset of the
+  next free block in the segment, and a checksum, 16 bytes. The list
+  runs in order of address. It syncs, writes the segment header with
+  the offset of the first free block and the total free, and syncs
+  again. These are the author's two steps, done once for a segment.
+  Many segments share the two syncs.
+- **Why address order.** If a crash keeps the new free headers and the
+  old segment header, a walk from the old head passes from old free
+  blocks onto new ones. Both lists ascend, so the walk never meets the
+  same bytes twice. The space below the old head is unlisted until the
+  next sweep, and nothing is damaged.
+- **When it stops.** When the lists hold the amount of free space asked
+  for, or when no remaining segment promises a listed gap.
+
+#### 4. The allocator
+
+- A disk that was just formatted has every body on its segment's list
+  as one free block. There is then one way of writing, into free
+  blocks, and no separate log tip.
+- **Taking a segment.** The allocator takes the segment with the most
+  listed space. It writes the segment header with an empty list and
+  syncs, before it writes anything into the free blocks. Otherwise a
+  crash could leave on the list a block that now holds live data. It
+  then follows the list, one small read for each free block, stopping
+  at a header whose checksum fails, and holds the free blocks in
+  memory, in order of address.
+- **Writing.** A commit puts a fragment at the start of what is left of
+  the current free block: the blocks that fit, in the order of the
+  uncommitted list. When the next block does not fit, the commit goes
+  on in the next free block with another fragment. What was left over
+  is unlisted until the next sweep.
+- **A segment in use** is marked as written to since the freeze, so the
+  sweep of the pass in progress leaves it alone.
+- **Close** writes the free blocks it still holds back to their
+  segment's list, by the sweep's two steps.
+- **Running low.** When the listed space falls below a mark, a pass
+  starts. When none is left, writers wait for the pass. A reserve that
+  only the collector's own writes may use keeps that from deadlock.
+
+#### 5. Commits and recovery
+
+A commit that writes into several free blocks cannot rely on one
+fragment with one checksum, and the log no longer ends at one place
+that a scan can find.
+
+- **The chain.** Each fragment's header holds the fragment's number,
+  one more than the last; the address where the next fragment will go;
+  and the ID of the root table as of that fragment. The allocator knows
+  the next address because it holds the free blocks in memory, and it
+  takes the next segment before it fills the last free block of the
+  current one.
+- **A commit** writes its fragments and then syncs once. Blocks refer
+  only to blocks earlier in the uncommitted list, so any leading part
+  of the chain is a consistent state, as it is today.
+- **The checkpoint** is a small record in one of two fixed places at
+  the start of the disk, written by turns: a fragment number, the root
+  table's ID, and the address of the next fragment. It is written at
+  intervals, so that recovery has a bounded chain to follow, and at
+  `Close`.
+- **Recovery** takes the newer valid checkpoint and follows the chain.
+  It accepts a fragment whose checksum holds and whose number is the
+  next. The last one accepted gives the root table. The free blocks
+  the allocator held are not known after a crash, so recovery takes a
+  new segment and writes a checkpoint that names the new place.
+- **What goes.** `Find`, the segment trailers and their sealed mark,
+  and the walk that mount makes to find the active segment. Mount
+  reads the checkpoint and the segment headers.
+- The fragment number is also the birth time that offsets cease to be.
+
+#### 6. What a crash leaves
+
+| Crash during | State after recovery |
+|---|---|
+| The mark | Nothing was written |
+| The free headers of a sweep | The old list, which may run onto new free blocks; all of it is free |
+| The segment header of a sweep | The old header or the new, by the atomic write of one sector |
+| Taking a segment, before the sync | The list as it was; nothing was written into it |
+| Taking a segment, after the sync | The segment's free space is unlisted until the next sweep |
+| A commit's fragments | The chain ends at the last whole fragment; later ones are garbage in space that is unlisted |
+| A checkpoint | The other place holds the one before |
+
+Nothing in the table damages a live block. The worst is space that
+stays unlisted until the next pass. The design assumes that a device
+never leaves a sector half written: a free header or a segment header
+shares its sector with live bytes of a neighbour.
+
+#### 7. Beside normal work
+
+- The mark runs while programs read and write. It needs the block
+  cache's lock only for the freeze.
+- The allocator writes only into free blocks, which no root has reached
+  since before they were listed, so it cannot disturb the mark.
+- The sweep and the allocator never work on the same segment: the
+  sweep skips a segment written to since the freeze, and the allocator
+  does not take a segment that the sweep is writing.
+- Reads are untouched. A commit differs from today's only in where its
+  fragments go.
+
+#### 8. Cost
+
+| Work | Reads | Writes | Memory |
+|---|---|---|---|
+| Mark | Index nodes and directories, once each | None | 4 bytes for each live block, and the set of blocks read |
+| Sweep of a segment | 16 bytes for each live block in it | 16 bytes for each listed gap, and the header | The segment's gaps |
+| Taking a segment | 16 bytes for each free block | The header | The segment's free blocks |
+| A commit | None | Its fragments, as today | As today |
+
+No block is copied, so the collector adds nothing to the bytes written
+for each byte of data. What it does not cure is space in gaps smaller
+than a block, and the scattering of a file's blocks; evacuation (below)
+remains the remedy if measurements call for one.
+
+#### What this changes on the disk
+
+A new format version, with:
+
+- the segment header: the offset of the first free block, the total
+  free, and a checksum; the trailers go;
+- the free header, 16 bytes, at the start of each free block;
+- the fragment header: the number, the next address, the root table;
+- the checkpoint record, in two places at the start of the disk.
+
+The block header and the ID do not change.
+
+#### What is not settled
+
+- **The smallest listed gap.** One largest block is simple and fits the
+  maps of section 6. A store of small files may strand more space in
+  smaller gaps. The file-system workloads must be measured for it.
+- **The mark's memory limit**, and what a pass costs on a hundred
+  million files, which is arithmetic so far.
+- **The interval between checkpoints**, which bounds the chain that
+  recovery follows.
+- **Reading every segment header at mount**: 65,536 small reads for a
+  terabyte. The checkpoint could hold the totals.
+- **Several logs.** Each would hold its own segment and its own chain,
+  as "Commits across several logs" describes. The design above is for
+  one.
+
+#### The order of building
+
+1. The mark, read-only, with roots from its caller. It needs nothing
+   else, checks a disk, and gives the pass's cost in reads and memory.
+2. The root table, the chain, the checkpoint and the hold rule.
+3. The free list, the sweep and the allocator.
+
+### No pointer to a reused extent (decided; the means are proposed)
+
+Decided: the store reuses an extent only when nothing can point to it.
+It does not guard against such pointers after the fact: references
+carry no checksums. A pointer can sit in four places, and each is
+closed by construction.
+
+- **On disk, in a block that a root reaches.** The mark frees an extent
+  only if no root in the frozen set reaches it, and a block that no
+  root reaches is never read again.
+- **In an uncommitted block.** The frozen set includes the roots held
+  in memory, and the mark follows them through uncommitted blocks into
+  committed ones. Entry leaves (above) give it every ID in a leaf,
+  committed or not.
+- **In the caches.** The entries of the block cache, the disk cache and
+  the map from uncommitted IDs that fall in a freed extent are dropped
+  before the extent is reused.
+- **In an application's hands.** A root is usable only while it is held,
+  and only the store grants a hold: `Write` for the root it returns; the
+  root table of the checkpoint for a named root; and a call that takes
+  the ID at a given offset in the data of a held file, which the store
+  reads itself. Each held root thus derives from a held root, so the
+  frozen set reaches it or holds it. `Read`, `Write`, `Size` and `Sync`
+  refuse a root that is not held. The check is made once a call, on the
+  root, under the lock that the root's lookup takes already; no block
+  below the root is checked. An application cannot make a root from a
+  number it kept or decoded.
+
+`Find` goes away with the root table. navafs today takes roots from
+directory entries by decoding them; it must take them through the call
+above, from the directory's held root.
+
+What this does not cover is a device that reports a write durable and
+drops it. That is not a pointer to a reused extent, and nothing here
+detects it.
+
+### Several logs (decided in outline; the assignment rule is proposed)
+
+Decided: a fixed, configurable number N of simultaneous logs. A log or
+region per file is too fine: it leaves too many segments half empty.
+There is no separate log for index blocks; an index node travels with
+its file's leaves.
+
+N bounds the costs: at most N partly filled segments (128 MB for N = 8),
+and at most N seeks per commit on a hard disk. N must be configurable
+down to 1.
+
+Proposed assignment rule:
+
+1. A write goes to the log that holds the block it supersedes. A file
+   then stays in its log with no file identity; the lookup is one index
+   into a per-segment table.
+2. A new file goes to the log with the fewest files currently being
+   written. That keeps concurrent writers apart.
+3. One log is reserved for cleaner survivors, once evacuation exists.
+4. Within a fragment, blocks are ordered by file. A fragment is all or
+   nothing, so the order within it does not affect crash safety.
+
+What balancing by load alone would and would not give: it reduces
+interleaving among concurrent writers, and it narrows the cleaner's
+search to the files of one log. It does not separate lifetimes, since a
+random share of the files has the same mix of hot and cold as the whole.
+Nor does it keep a rewrite close to the rest of its file once a log
+holds many files; that needs holes near the file's blocks to be reused.
+
+A later refinement is to move a block to a hotter or colder log by the
+lifetime of the block it replaced (SepBIT's predictor). It handles skew
+inside one file, and it pulls a file's blocks apart. It waits for
+traces.
+
+### Commits across several logs (proposed)
+
+Write order alone cannot keep references pointing at durable blocks once
+a commit writes to several logs. A directory block in one log can name a
+file root in a second, while a directory in the second names a root in
+the first; neither fragment can safely go first.
+
+So a commit needs a record. Each fragment of a commit carries the
+commit's number and the count of its fragments. One fsync follows them
+all. Recovery discards the last commit if any of its fragments is
+missing or damaged. Only the unsynced tail needs the check.
+
+The checkpoint records each log's tip. Each fragment names where its
+log's next fragment goes, and recovery follows those chains from the
+checkpoint. This replaces the rule that the log ends at the first
+invalid fragment.
+
+A later possibility: `Sync(root)` could write only the blocks that root
+needs. Nothing requires it now.
+
+### Evacuation (the table is decided; the rest is proposed)
+
+- Evacuate a region only where that is cheap (at most about 10% live),
+  or where a hard disk under random overwrites needs long runs.
+- Walk down from the roots and rewrite each victim block and its
+  ancestors as an ordinary commit does.
+- A table from old IDs to new lets a shared block move once. It exists
+  in memory for the duration of the pass, never reaches the disk, and no
+  read consults it. This is accepted.
+- Survivors go to their own log.
+- The victim's space is free once the commit that replaced the roots is
+  durable.
+- For each candidate region, compare the seeks that threading would cost
+  with the copying that evacuation would cost, and take the cheaper
+  (Matthews's adaptive method).
+
+### Running beside normal work (proposed)
+
+- **The mark** runs fully in parallel, for the reasons given above.
+- **Hole reuse** is the commit path itself and adds no concurrency.
+- **Evacuation** never makes a read wait: the old copy of a moved block
+  stays valid until its region is released. Writes are the difficulty,
+  because the application holds the root, not the store. If the cleaner
+  and the application both derive a new root from the old one, one is
+  lost. A relocation must therefore be serialized with the owner's
+  writes to that file. Two forms:
+  - *Through the owner.* The cleaner tells the owner that a byte range
+    of a file should move, and the owner rewrites it in its own write
+    path, as F2FS marks pages dirty and lets writeback move them. For a
+    hierarchy such as navafs, the data type must map a reference in a
+    directory block back to the file it names.
+  - *Through the root table.* Where a root is a named root with no other
+    holder, the cleaner rewrites the path and replaces the name's root
+    by compare-and-swap, retrying if a writer got there first. Retained
+    snapshots are the easy case.
+- **Holding roots.** The frozen root set must include roots that
+  programs hold in memory. Today only a root returned by `Write` stays
+  live until `Forget`, and navafs uses roots it decoded from directory
+  entries; if such a file were removed while open, the cleaner could
+  free its blocks under the reader. The part "No pointer to a reused
+  extent" above gives the rule that closes this.
+- **Contention.** The cleaner must be throttled. A mark that reads
+  through the block cache would evict hot blocks and contend for the
+  cache's lock; it should read through its own small buffer. When free
+  space runs low, writers must wait for the cleaner, and a reserve that
+  only the cleaner may use keeps that from becoming a deadlock.
+
+### Not pursued
+
+- Separate regions for index and leaf blocks (dropped, 2026-12-08). The
+  costs of dropping them are recorded above: the mark reads scattered
+  nodes, and the index fragment cannot serve as the commit record.
+- A log or region per file (rejected, 2026-12-08).
+- A reverse map in the manner of Backlog. It remains possible and is
+  hard to justify while a full mark reads so little.
+- Any ID-to-location map.
+- Reference counts, or birth times with lists of dead blocks. The
+  cleaner is a garbage collector, so that nothing has to count
+  (2026-12-10).
+- A block's length in its ID, or a file's size beside the ID in an
+  entry (both built and removed, 2026-12-10).
+
+## 8. Open questions
+
+- **What flash first implies** (decided, section 4). The mark and hole
+  reuse are nearly the whole cleaner; the figure of merit is write
+  amplification, not seeks; evacuation and several logs wait for
+  measurements. The store should tell the device which extents are
+  free (discard), which the `Disk` interface cannot yet do.
+- **The mark on many small files.** The mark reads every leaf that
+  holds IDs. For 100 million files at about 80 bytes an entry that is
+  8 GB of directories. The estimate in section 7 covers large files
+  only.
+- **May the cleaner give a retained snapshot a new root ID,** the name
+  in the root table staying fixed? If not, blocks pinned by snapshots
+  stay where they are, as in ZFS.
+- **Confirmation of the proposals** in section 7: the mark, hole reuse,
+  the assignment rule, the commit record, the call to hold a root.
 - **Leaf rewriting.** No cleaner removes the cost of rewriting a 57 KB
   leaf for a small change. Reducing it would lower the cleaner's load
   more than any policy.
-- **Read locality** under threading, on hard disks above all.
-- **The free-extent map** must coalesce neighbours at once and must not
-  be a flat list: bbolt's puts took up to 8 seconds with a million free
-  entries in an array.
+- **Read locality** under hole reuse, on hard disks above all.
+- **The checkpoint** of step 2 is undesigned. It must hold the format
+  version, the named roots, each log's tip, the commit number and the
+  free-extent map.
+- **Step 5's splice between files** would let files share subtrees. It
+  would weaken the rule that a file stays in one log, and any rule that
+  assumes one parent per block.
 
-### Decisions pending
+## 9. Evidence required before deciding
 
-1. Is the transient in-memory table of point 3 acceptable under the
-   constraint on IDs? Without it, evacuation cannot handle shared
-   blocks, and the cleaner is points 1 and 2 alone.
-2. Which medium comes first? On flash, points 1 and 2 are nearly the
-   whole cleaner. Hard disks under database-style load need point 3.
-3. May the cleaner give a retained snapshot a new root ID, the name in
-   the root table staying fixed? If not, blocks pinned by snapshots stay
-   where they are, as in ZFS.
-
-## Evidence required before deciding
-
-The small tests show which mechanisms exist and roughly where they cross
-over. They are not a sound basis for thresholds, or for deciding how
-much of the evacuation machinery to build. Those decisions wait for
-realistic workloads, a real file system above all.
-
-Candidate sources, most realistic first:
+Candidate workloads, most realistic first:
 
 1. **A real file system on navawi.** Either navafs over 9P driven by
    real programs (unpack and build a source tree, git operations,
-   SQLite), which first needs the `mkdir` fault fixed; or navawi as a
-   block device under ext4 or XFS, which needs the NBD front end of
-   step 6 and a Linux machine.
+   SQLite); or navawi as a block device under ext4 or XFS, which needs
+   the NBD front end of step 6. Both are practical on Linux: the
+   kernel's 9P client can mount navafs over 9P2000.L. No such mount has
+   been tried.
 2. **Git-history replay.** Checking out successive commits of a large
    repository reproduces years of real create, rewrite and delete
    activity; Conway et al. aged file systems this way. A harness can
@@ -331,21 +1183,86 @@ Candidate sources, most realistic first:
    a page store. This is the case where threading and cleaning diverge
    most.
 
+Workloads from the systems navawi is meant for outrank any public trace.
+Those are general-purpose desktop and server workloads (decided,
+section 4): many small files, source trees, package installs, SQLite
+and other databases with frequent syncs, and several writers at once.
+Candidate 1 is the nearest to them.
+
 Two methods of measurement:
 
 - **Record and replay.** Run the real store on a large disk under a real
   workload, log each block's birth, size and death, and feed the log to
-  the policy simulator in place of its synthetic generators. This tests
+  the simulator in place of its synthetic generators. This tests
   policies against real block lifetimes before any cleaner code exists.
-- **Build points 1 and 2, then measure the real code** at steady state.
-  This is slower, and it also measures mark cost and recovery.
+- **Build the mark and hole reuse, then measure the real code** at
+  steady state. This is slower, and it also measures mark cost and
+  recovery.
 
-The proposed order is record and replay first, with git-history replay
-and one block trace, and the mounted file system once a front end works.
-The choice of workloads is not settled. Workloads from the systems
-navawi is meant for outrank any public trace.
+Numbers to compare: write amplification, mean write run, mean file
+extent, segments that die whole, tips per commit, the index share of
+bytes written, and the time of a mark.
 
-## Sources
+The workloads so far cannot test the several-logs design. They have one
+large file, or files written whole and one at a time. That design needs
+traces with concurrent writers.
+
+## 10. Next steps
+
+The order, revised after a review of this note and confirmed by the
+author on 2026-12-09.
+
+1. Mount navafs with the Linux kernel's client and drive it with real
+   programs. Run each workload at several leaf sizes
+   (`Maxdatablocksz`): rewriting a 57 KB leaf for a small change may
+   cost more than any cleaner (section 6).
+2. Design the format in one piece, since each change breaks old disks:
+   the ID format of section 7, 8-byte block alignment, the entry leaves
+   of section 7, a commit number in the block header, and a format
+   version. The version fits in the segment
+   header's reserved bytes and need not wait for the checkpoint.
+   **Done, but for the commit number.** Nothing needs it until extents
+   are reused and offsets cease to be birth times (step 5), and a
+   number for each fragment may serve as well as one for each block.
+   With a version in the format, adding it later is a change of
+   version, not a silent break.
+3. Build that format and a read-only mark. **The format is built
+   (section 5); the mark, the births and deaths, and the replay in the
+   simulator are not.** The mark records when blocks
+   die, which nothing else in the store can tell; with births from the
+   commit, the simulator can replay real lifetimes. The mark also
+   checks a disk's consistency and gives its own cost.
+4. Design and build the checkpoint of step 2: the named roots, the
+   commit record, the chained fragments, and the rule that a root is
+   usable only while held (section 7), with a crash test that covers
+   them. It depends on
+   no workload evidence, and hole reuse needs it even with one log.
+5. Build hole reuse with one log. Measure at steady state on flash.
+6. Decide, from those measurements, whether to build several logs and
+   how much of evacuation.
+
+## 11. Files and sources
+
+### In this tree
+
+| Path | Content |
+|---|---|
+| `crash_test.go`, `disk_test.go`, `navawi_test.go` | The tests of steps 1 and 4 |
+| `entries_test.go` | The tests of entry leaves |
+| `format_test.go` | The tests of the block ID, the alignment and the format version |
+| `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
+| `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
+| `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |
+| `reports/Navawi cleaner design research.md` | The full research report, with links to every source |
+| `research_notes/Navawi cleaner design research/` | The notes behind the report, one file per subject; `navawi_measurements.md` and `experiments/` hold the raw output of the two experiments |
+| `paper/`, `slides/` | The original paper and talk on the prototype |
+
+The report was written before the decisions of 2026-12-08. Where it and
+this note differ, this note is current. In particular the report does not consider several
+logs, and one of its research notes estimated the index share at 20–30%
+of bytes, which the measurements above refute.
+
+### Papers and code
 
 - Rosenblum and Ousterhout, "The Design and Implementation of a
   Log-Structured File System", 1992.
@@ -353,6 +1270,8 @@ navawi is meant for outrank any public trace.
   Storage", FAST 2014; Rumble's thesis, 2014.
 - Matthews et al., "Improving the Performance of Log-Structured File
   Systems with Adaptive Methods", SOSP 1997.
+- Blackwell, Harris and Seltzer, "Heuristic Cleaning Algorithms in
+  Log-Structured File Systems", 1995.
 - Lee et al., "F2FS: A New File System for Flash Storage", FAST 2015.
 - Wang et al., "Separating Data via Block Invalidation Time Inference
   for Write Amplification Reduction in Log-Structured Storage" (SepBIT),
