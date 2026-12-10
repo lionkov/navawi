@@ -46,7 +46,6 @@ type File struct {
 
 // An owner is the user and group that a new file is given.
 type owner struct {
-	uid, gid       string
 	uidnum, gidnum uint32
 }
 
@@ -251,7 +250,7 @@ func (f *File) storeEntries() error {
 // follow them. The caller holds treeLock exclusively.
 func (dir *File) splice(off, oldsize uint64, entry []byte) error {
 	delta := int64(len(entry)) - int64(oldsize)
-	root, err := store.Write(dir.Root, off, off+oldsize, len(entry), entry, BTDirEntry)
+	root, err := store.Write(dir.Root, off, off+oldsize, len(entry), entry, btDir)
 	if err != nil {
 		return err
 	}
@@ -272,20 +271,16 @@ func (dir *File) splice(off, oldsize uint64, entry []byte) error {
 // insert adds the entry of f, which no directory holds, to dir. The
 // caller holds treeLock exclusively.
 func (dir *File) insert(f *File) error {
-	off, entry, err := bsearchEntry(dir.Root, f.Name)
+	off, fi, err := bsearchEntry(dir.Root, f.Name)
 	if err != nil {
 		return err
 	}
 
-	if entry != nil {
+	if fi != nil {
 		return syscall.EEXIST
 	}
 
-	data, err := encodeFileInfo(&f.FileInfo, nil)
-	if err != nil {
-		return err
-	}
-
+	data := encodeFileInfo(&f.FileInfo)
 	if err := dir.splice(off, 0, data); err != nil {
 		return err
 	}
@@ -316,11 +311,7 @@ func (dir *File) unlink(f *File) error {
 // rewrite stores the FileInfo of f in its entry in dir. The caller holds
 // treeLock exclusively.
 func (dir *File) rewrite(f *File) error {
-	data, err := encodeFileInfo(&f.FileInfo, nil)
-	if err != nil {
-		return err
-	}
-
+	data := encodeFileInfo(&f.FileInfo)
 	if err := dir.splice(f.entryOffset, f.entrySize, data); err != nil {
 		return err
 	}
@@ -355,9 +346,10 @@ func (dir *File) create(name string, mode uint32, ext string, o owner) (*File, e
 	f.Mode = mode
 	f.Mtime = uint32(time.Now().Unix())
 	f.Name = name
-	f.Uid, f.Gid, f.Muid = o.uid, o.gid, o.uid
-	f.Uidnum, f.Gidnum, f.Muidnum = o.uidnum, o.gidnum, o.uidnum
-	f.Ext = ext
+	f.Uidnum, f.Gidnum = o.uidnum, o.gidnum
+	if mode&extModes != 0 {
+		f.Ext = ext
+	}
 	if mode&ninep.DMSYMLINK != 0 {
 		f.Length = uint64(len(ext))
 	}
@@ -502,8 +494,8 @@ func (f *File) canReplace(target *File) error {
 // without any lock. The caller holds treeLock exclusively.
 func (f *File) setInfo(fi *FileInfo) error {
 	f.Mode, f.Mtime = fi.Mode, fi.Mtime
-	f.Uid, f.Uidnum = fi.Uid, fi.Uidnum
-	f.Gid, f.Gidnum = fi.Gid, fi.Gidnum
+	f.Uidnum = fi.Uidnum
+	f.Gidnum = fi.Gidnum
 	return f.propagate()
 }
 

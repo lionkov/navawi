@@ -46,11 +46,7 @@ func (*Fs) Lopen(req *srv.Req) {
 func makeFile(req *srv.Req, name string, mode uint32, ext string, gid uint32) (*File, ninep.Qid, error) {
 	dir := fileOf(req.Fid)
 	user := req.Fid.User
-	o := owner{uid: user.Name(), uidnum: uint32(user.Id()), gidnum: gid}
-	if g := req.Conn.Srv.Upool.Gid2Group(int(gid)); g != nil {
-		o.gid = g.Name()
-	}
-
+	o := owner{uidnum: uint32(user.Id()), gidnum: gid}
 	treeLock.Lock()
 	defer treeLock.Unlock()
 	f, err := dir.create(name, mode, ext, o)
@@ -196,17 +192,15 @@ func (*Fs) Readlink(req *srv.Req) {
 // Getattr gives the basic attributes, whichever the request asks for.
 func (*Fs) Getattr(req *srv.Req) {
 	f := fileOf(req.Fid)
-	upool := req.Conn.Srv.Upool
 	treeLock.RLock()
-	a := attr(&f.Dir, upool)
+	a := attr(&f.Dir)
 	treeLock.RUnlock()
 	req.RespondRgetattr(a)
 }
 
 // attr returns the attributes of a file whose stat is d as Rgetattr
-// carries them. An owner or group that d names but does not number is
-// looked up in upool; one still not known is unknownID.
-func attr(d *ninep.Dir, upool ninep.Users) *ninep.Attr {
+// carries them. An owner or group that has no number is unknownID.
+func attr(d *ninep.Dir) *ninep.Attr {
 	t := ninep.Timespec{Sec: uint64(d.Mtime)}
 	a := &ninep.Attr{
 		Valid:   ninep.GABASIC,
@@ -225,16 +219,10 @@ func attr(d *ninep.Dir, upool ninep.Users) *ninep.Attr {
 
 	if a.Uid == ninep.NOUID {
 		a.Uid = unknownID
-		if u := upool.Uname2User(d.Uid); u != nil {
-			a.Uid = uint32(u.Id())
-		}
 	}
 
 	if a.Gid == ninep.NOUID {
 		a.Gid = unknownID
-		if g := upool.Gname2Group(d.Gid); g != nil {
-			a.Gid = uint32(g.Id())
-		}
 	}
 
 	if d.Mode&ninep.DMDEVICE != 0 {
@@ -254,7 +242,6 @@ func attr(d *ninep.Dir, upool ninep.Users) *ninep.Attr {
 func (*Fs) Setattr(req *srv.Req) {
 	f := fileOf(req.Fid)
 	sa := &req.Tc.SetAttr
-	upool := req.Conn.Srv.Upool
 	if sa.Valid&ninep.SASIZE != 0 {
 		if err := f.setSize(sa.Size); err != nil {
 			req.RespondError(err)
@@ -275,17 +262,11 @@ func (*Fs) Setattr(req *srv.Req) {
 	}
 
 	if sa.Valid&ninep.SAUID != 0 {
-		fi.Uid, fi.Uidnum = "", sa.Uid
-		if u := upool.Uid2User(int(sa.Uid)); u != nil {
-			fi.Uid = u.Name()
-		}
+		fi.Uidnum = sa.Uid
 	}
 
 	if sa.Valid&ninep.SAGID != 0 {
-		fi.Gid, fi.Gidnum = "", sa.Gid
-		if g := upool.Gid2Group(int(sa.Gid)); g != nil {
-			fi.Gid = g.Name()
-		}
+		fi.Gidnum = sa.Gid
 	}
 
 	if sa.Valid&ninep.SAMTIME != 0 {

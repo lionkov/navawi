@@ -1,0 +1,181 @@
+package navawi
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+// An ID gives back the offset it was made from and says whether the block
+// holds IDs.
+func TestBlockID(t *testing.T) {
+	for _, offset := range []uint64{minBlockOffset, 1 << 20, 1 << 50, 1<<64 - blockAlign} {
+		for _, c := range []struct {
+			blktype uint16
+			ids     bool
+		}{
+			{BTData, false}, {BTData | BTRoot, false},
+			{BTNode1, true}, {BTNode7 | BTRoot, true},
+			{BTEntry1, true}, {BTEntry64 | BTRoot, true},
+		} {
+			id := blockID(offset, c.blktype)
+			switch {
+			case id%2 != 0 || !validID(id):
+				t.Fatalf("ID %#x is not that of a committed block", id)
+			case idOffset(id) != offset:
+				t.Fatalf("ID %#x: offset %d, want %d", id, idOffset(id), offset)
+			case (id&idNoIDs == 0) != c.ids:
+				t.Fatalf("ID %#x of a block of type %#x: holds IDs %v", id, c.blktype, id&idNoIDs == 0)
+			}
+		}
+	}
+
+	for _, id := range []uint64{IDNull, IDInval, blockAlign, blockID(blockAlign, BTData), minBlockOffset - blockAlign, blockID(1<<20, BTData) | idSpare} {
+		if validID(id) {
+			t.Errorf("ID %#x is taken for that of a committed block", id)
+		}
+	}
+}
+
+// The space of a block on the disk is a multiple of blockAlign that holds
+// the header and the data.
+func TestBlockSpace(t *testing.T) {
+	for _, length := range []uint16{0, 1, 7, 8, 9, 4095, 4096, 65535} {
+		space := blockSpace(length)
+		if space%blockAlign != 0 || space < uint32(length)+BTHeaderSize || space >= uint32(length)+BTHeaderSize+blockAlign {
+			t.Errorf("%d bytes on disk for %d bytes of data", space, length)
+		}
+	}
+}
+
+// Blocks lie on the disk at multiples of blockAlign, whatever their
+// lengths, and a root's ID names the offset of its block.
+func TestBlockAlignment(t *testing.T) {
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+
+	for n := 1; n <= 2*blockAlign+1; n++ {
+		data := bytes.Repeat([]byte{byte(n)}, n)
+		root, err := st.Write(0, 0, 0, n, data, BTData)
+		if err == nil {
+			root, err = st.Sync(root)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		offset := idOffset(root)
+		if offset%blockAlign != 0 || root != offset|idNoIDs {
+			t.Fatalf("%d bytes: ID %#x, offset %d", n, root, offset)
+		}
+		if magic, _ := gint32(d.data[offset:]); magic != BTMagic {
+			t.Fatalf("%d bytes: no block at offset %d", n, offset)
+		}
+		if !bytes.Equal(d.data[offset+BTHeaderSize:offset+BTHeaderSize+uint64(n)], data) {
+			t.Fatalf("%d bytes: the block at offset %d holds other data", n, offset)
+		}
+	}
+}
+
+// Find gives the ID of a block as a commit gives it, with its tags.
+func TestFindID(t *testing.T) {
+	st, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+
+	for _, bt := range []uint16{BTData, BTEntry1} {
+		root, err := st.Write(0, 0, 0, EntryUnit, make([]byte, EntryUnit), bt)
+		if err == nil {
+			root, err = st.Sync(root)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, err := st.Find(bt); err != nil || id != root {
+			t.Errorf("Find of type %#x: ID %#x, error %v; want %#x", bt, id, err, root)
+		}
+	}
+}
+
+// A read fails for an ID that does not agree with the block at its
+// offset, and for one that names no block's start.
+func TestReadChecksID(t *testing.T) {
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	data := bytes.Repeat([]byte{7}, 100)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err == nil {
+		root, err = st.Sync(root)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range []struct {
+		what string
+		id   uint64
+	}{
+		{"that says the block holds IDs", root &^ idNoIDs},
+		{"with the spare bit", root | idSpare},
+		{"of an offset inside the block", root + blockAlign},
+		{"of an offset in a segment header", blockAlign | idNoIDs},
+	} {
+		// a store that has not read the block
+		st, err = OpenDisk(d, testConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readFile(st, c.id); err == nil {
+			t.Errorf("read of an ID %s succeeded", c.what)
+		}
+		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+			t.Errorf("after the ID %s: read %d bytes, error %v", c.what, len(got), err)
+		}
+		if err = st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A disk whose segment headers hold another format version is refused.
+func TestFormatVersion(t *testing.T) {
+	const versionAt = 24 // in a segment header
+
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := gint32(d.data[versionAt:]); v != FormatVersion {
+		t.Fatalf("the first segment header holds version %d", v)
+	}
+
+	for _, v := range []uint32{0, FormatVersion + 1} {
+		pint32(v, d.data[versionAt:])
+		if st, err := OpenDisk(d, testConfig); err == nil {
+			st.Close()
+			t.Errorf("a disk of format version %d opened", v)
+		} else if !strings.Contains(err.Error(), "version") {
+			t.Errorf("a disk of format version %d: %v", v, err)
+		}
+	}
+
+	// The second segment's header is read when the log reaches it.
+	pint32(FormatVersion, d.data[versionAt:])
+	pint32(FormatVersion+1, d.data[uint64(testConfig.Segmentsz)+versionAt:])
+	st, err := OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill := make([]byte, 8192)
+	for i := 0; i < 16 && err == nil; i++ {
+		var r uint64
+		if r, err = st.Write(0, 0, 0, len(fill), fill, BTData); err == nil {
+			_, err = st.Sync(r)
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), "version") {
+		t.Errorf("writing into a segment of another format version: %v", err)
+	}
+	st.Close()
+}

@@ -65,14 +65,6 @@ func setup(d navawi.Disk, conf navawi.Config) error {
 		return err
 	}
 
-	if ok:=store.RegisterDataType(btsuper); !ok {
-		return errors.New("can't register super type")
-	}
-
-	if ok:=store.RegisterDataType(btdirentry); !ok {
-		return errors.New("can't register directory entry type")
-	}
-
 	fs = new(Fs)
 	fs.Dotu = true
 	fs.Dotl = true

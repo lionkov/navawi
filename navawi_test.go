@@ -191,15 +191,15 @@ func TestChecksum(t *testing.T) {
 		}
 	}
 
-	if root >= uint64(testConfig.Segmentsz) || st.sm.seg.offset == 0 {
-		t.Fatalf("root %d is not in a sealed segment", root)
+	if idOffset(root) >= uint64(testConfig.Segmentsz) || st.sm.seg.offset == 0 {
+		t.Fatalf("root %#x is not in a sealed segment", root)
 	}
 
 	if err = st.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	d.data[root+BTHeaderSize+50] ^= 1
+	d.data[idOffset(root)+BTHeaderSize+50] ^= 1
 	st, err = OpenDisk(d, testConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -212,38 +212,12 @@ func TestChecksum(t *testing.T) {
 	}
 }
 
-// btTestRefs is the type of data that holds IDs, eight bytes each, one
-// after another.
-const btTestRefs = 0x4321
-
-type testRefs struct{}
-
-func (testRefs) Id() uint16                     { return btTestRefs }
-func (testRefs) IDLen() int                     { return 8 }
-func (testRefs) EncodeID(id uint64, buf []byte) { pint64(id, buf) }
-
-func (testRefs) Refs(data []byte) []int {
-	offs := make([]int, len(data)/8)
-	for i := range offs {
-		offs[i] = 8 * i
-	}
-	return offs
-}
-
-func (testRefs) DecodeID(buf []byte) uint64 {
-	id, _ := gint64(buf)
-	return id
-}
-
 // A read of a block whose IDs its commit rewrites sees the block as it
 // was before the rewrite or after it, never part way. Run it with -race
 // as well.
 func TestReadDuringCommit(t *testing.T) {
 	st, _ := newTestStore(t, 64<<20, DefaultConfig)
 	defer st.Close()
-	if !st.RegisterDataType(testRefs{}) {
-		t.Fatal("can't register the type")
-	}
 
 	var refs atomic.Uint64
 	stop := make(chan bool)
@@ -252,7 +226,7 @@ func TestReadDuringCommit(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 64*8)
+		buf := make([]byte, 64*EntryUnit)
 		for {
 			select {
 			case <-stop:
@@ -271,8 +245,8 @@ func TestReadDuringCommit(t *testing.T) {
 				return
 			}
 
-			for p := buf[8:]; len(p) > 0; p = p[8:] {
-				if !bytes.Equal(p[:8], buf[:8]) {
+			for p := buf[EntryUnit:]; len(p) > 0; p = p[EntryUnit:] {
+				if !bytes.Equal(p[:IDSize], buf[:IDSize]) {
 					torn <- "the copies differ"
 					return
 				}
@@ -287,12 +261,12 @@ func TestReadDuringCommit(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		block := make([]byte, 64*8)
-		for p := block; len(p) > 0; p = p[8:] {
+		block := make([]byte, 64*EntryUnit)
+		for p := block; len(p) > 0; p = p[EntryUnit:] {
 			pint64(data, p)
 		}
 
-		root, err := st.Write(0, 0, 0, len(block), block, btTestRefs)
+		root, err := st.Write(0, 0, 0, len(block), block, BTEntry1)
 		if err != nil {
 			t.Fatal(err)
 		}

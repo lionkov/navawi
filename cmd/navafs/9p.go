@@ -155,7 +155,7 @@ func (*Fs) Create(req *srv.Req) {
 	user := req.Fid.User
 
 	treeLock.Lock()
-	o := owner{uid: user.Name(), uidnum: uint32(user.Id()), gid: dir.Gid, gidnum: dir.Gidnum}
+	o := owner{uidnum: uint32(user.Id()), gidnum: dir.Gidnum}
 	f, err := dir.create(tc.Name, tc.Perm, tc.Ext, o)
 	var qid ninep.Qid
 	if err == nil {
@@ -187,7 +187,7 @@ func (*Fs) Read(req *srv.Req) {
 	}
 
 	if f.isDir() {
-		count, err = fid.readStats(f, tc.Offset, rc.Data, req.Conn.Dotu)
+		count, err = fid.readStats(f, tc.Offset, rc.Data, req.Conn.Dotu, req.Conn.Srv.Upool)
 	} else {
 		count, err = f.Read(tc.Offset, rc.Data)
 	}
@@ -204,7 +204,7 @@ func (*Fs) Read(req *srv.Req) {
 // readStats serves a Tread of the directory f at offset into buf: the
 // stats of as many whole entries as fit, from the listing that the read
 // at offset 0 made. A read must continue where the last one ended.
-func (fid *Fid) readStats(f *File, offset uint64, buf []byte, dotu bool) (int, error) {
+func (fid *Fid) readStats(f *File, offset uint64, buf []byte, dotu bool, upool ninep.Users) (int, error) {
 	fid.Lock()
 	defer fid.Unlock()
 
@@ -216,9 +216,8 @@ func (fid *Fid) readStats(f *File, offset uint64, buf []byte, dotu bool) (int, e
 
 		fid.stats = nil
 		for i := range fis {
-			d := &fis[i].Dir
-			d.Atime = d.Mtime
-			fid.stats = append(fid.stats, ninep.PackDir(d, dotu)...)
+			d := statOf(&fis[i].Dir, upool)
+			fid.stats = append(fid.stats, ninep.PackDir(&d, dotu)...)
 		}
 		fid.statpos = 0
 	} else if offset != fid.statpos || fid.stats == nil {
@@ -243,6 +242,27 @@ func (fid *Fid) readStats(f *File, offset uint64, buf []byte, dotu bool) (int, e
 
 	fid.statpos += uint64(n)
 	return n, nil
+}
+
+// statOf returns the stat of a file as 9P2000 carries it, given the file's
+// stat as navafs keeps it. navafs keeps the owner and the group by number:
+// their names come from upool, and are empty for a number it does not
+// know. navafs keeps neither the time of the last access, which is given
+// as that of the last change, nor the last user to change the file, who
+// is given as the owner.
+func statOf(fd *ninep.Dir, upool ninep.Users) ninep.Dir {
+	d := *fd
+	d.Atime = d.Mtime
+	if u := upool.Uid2User(int(d.Uidnum)); u != nil {
+		d.Uid = u.Name()
+	}
+
+	if g := upool.Gid2Group(int(d.Gidnum)); g != nil {
+		d.Gid = g.Name()
+	}
+
+	d.Muid, d.Muidnum = d.Uid, d.Uidnum
+	return d
 }
 
 // listDir returns the entries of the directory dir.
@@ -282,10 +302,9 @@ func (*Fs) Remove(req *srv.Req) {
 func (*Fs) Stat(req *srv.Req) {
 	f := fileOf(req.Fid)
 	treeLock.RLock()
-	d := f.Dir
+	d := statOf(&f.Dir, req.Conn.Srv.Upool)
 	treeLock.RUnlock()
 
-	d.Atime = d.Mtime
 	req.RespondRstat(&d)
 }
 
@@ -323,35 +342,28 @@ func (*Fs) Wstat(req *srv.Req) {
 	// The owner and group go by number, if the stat gives one, and
 	// otherwise by name.
 	upool := req.Conn.Srv.Upool
-	var uid, gid string
 	var uidnum, gidnum uint32
 	chown, chgrp := false, false
 	if dotu && d.Uidnum != ninep.NOUID {
 		uidnum, chown = d.Uidnum, true
-		if u := upool.Uid2User(int(d.Uidnum)); u != nil {
-			uid = u.Name()
-		}
 	} else if d.Uid != "" {
 		u := upool.Uname2User(d.Uid)
 		if u == nil {
 			req.RespondError(srv.Enouser)
 			return
 		}
-		uid, uidnum, chown = u.Name(), uint32(u.Id()), true
+		uidnum, chown = uint32(u.Id()), true
 	}
 
 	if dotu && d.Gidnum != ninep.NOUID {
 		gidnum, chgrp = d.Gidnum, true
-		if g := upool.Gid2Group(int(d.Gidnum)); g != nil {
-			gid = g.Name()
-		}
 	} else if d.Gid != "" {
 		g := upool.Gname2Group(d.Gid)
 		if g == nil {
 			req.RespondError(srv.Enouser)
 			return
 		}
-		gid, gidnum, chgrp = g.Name(), uint32(g.Id()), true
+		gidnum, chgrp = uint32(g.Id()), true
 	}
 
 	rename := false
@@ -392,10 +404,10 @@ func (*Fs) Wstat(req *srv.Req) {
 			fi.Mtime = d.Mtime
 		}
 		if chown {
-			fi.Uid, fi.Uidnum = uid, uidnum
+			fi.Uidnum = uidnum
 		}
 		if chgrp {
-			fi.Gid, fi.Gidnum = gid, gidnum
+			fi.Gidnum = gidnum
 		}
 		err = f.setInfo(&fi)
 	}

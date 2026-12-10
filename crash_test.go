@@ -2,7 +2,6 @@ package navawi
 
 import (
 	"bytes"
-	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -10,76 +9,42 @@ import (
 	"testing"
 )
 
-const (
-	btTestSuper = 0x5678
-	btTestTable = 0x5679
-)
+// The super file is one entry that names the current version of a table
+// file: table[8] generation[8]. It is what an application finds after a
+// crash.
+const btTestSuper = BTEntry1
 
 var crashSeed = flag.Int64("crashseed", 1, "seed for the workload of TestCrash")
 
-// testSuper is the type of a one-block file that names the current
-// version of a table file: generation[8] table[8]. It is what an
-// application finds after a crash.
-type testSuper struct{}
+// The table file names the data file in each of its entries. The file is
+// four leaves long, so that a crash can find some of its leaves on the
+// disk and not the others.
+const (
+	tableEntry = 48
+	tableLen   = 1536
+)
 
-func (testSuper) Id() uint16                     { return btTestSuper }
-func (testSuper) Refs(data []byte) []int         { return []int{8} }
-func (testSuper) IDLen() int                     { return 8 }
-func (testSuper) EncodeID(id uint64, buf []byte) { pint64(id, buf) }
-
-func (testSuper) DecodeID(buf []byte) uint64 {
-	id, _ := gint64(buf)
-	return id
-}
-
-// testTable is the type of a file that names the data file in copies at
-// tableRefs, each in ten bytes of seven bits. The file is three leaves
-// long, and two of the copies lie across the boundaries of its leaves, so
-// that a commit can make one part of an ID durable and not the other.
-type testTable struct{}
-
-var tableRefs = []int{0, 505, 1020, 1526}
-
-const tableLen = 1536
-
-func (testTable) Id() uint16             { return btTestTable }
-func (testTable) Refs(data []byte) []int { return tableRefs }
-func (testTable) IDLen() int             { return 10 }
-
-func (testTable) EncodeID(id uint64, buf []byte) {
-	for i := range buf {
-		buf[i] = byte(id & 0x7f)
-		id >>= 7
-	}
-}
-
-func (testTable) DecodeID(buf []byte) uint64 {
-	var id uint64
-	for i := len(buf) - 1; i >= 0; i-- {
-		id = id<<7 | uint64(buf[i]&0x7f)
-	}
-	return id
-}
+var btTestTable = EntryType(tableEntry)
 
 // tableData returns the content of a table file that names root.
 func tableData(root uint64) []byte {
 	buf := bytes.Repeat([]byte{0xee}, tableLen)
-	for _, off := range tableRefs {
-		testTable{}.EncodeID(root, buf[off:off+10])
+	for off := 0; off < tableLen; off += tableEntry {
+		pint64(root, buf[off:])
 	}
 	return buf
 }
 
 // tableRoot returns the data file that the table file content names, or
-// an error if its copies differ.
+// an error if its entries differ.
 func tableRoot(content []byte) (uint64, error) {
 	if len(content) != tableLen {
 		return 0, fmt.Errorf("table file of %d bytes", len(content))
 	}
 
-	root := testTable{}.DecodeID(content[0:10])
-	for _, off := range tableRefs {
-		if id := (testTable{}).DecodeID(content[off : off+10]); id != root {
+	root, _ := gint64(content)
+	for off := 0; off < tableLen; off += tableEntry {
+		if id, _ := gint64(content[off:]); id != root {
 			return 0, fmt.Errorf("table file names %d at 0 and %d at %d", root, id, off)
 		}
 	}
@@ -142,8 +107,8 @@ func (f *crashFile) update(start, end uint64, count int, data []byte) error {
 	}
 
 	f.gen++
-	p := pint64(f.gen, buf[:])
-	pint64(table, p)
+	p := pint64(table, buf[:])
+	pint64(f.gen, p)
 	super, err := st.Write(f.super, 0, f.supersz, len(buf), buf[:], btTestSuper)
 	if err != nil {
 		return err
@@ -196,10 +161,6 @@ func openCrashFile(st *Store) (*crashFile, error) {
 	var buf [16]byte
 
 	f := &crashFile{st: st}
-	if !st.RegisterDataType(testSuper{}) || !st.RegisterDataType(testTable{}) {
-		return nil, errors.New("can't register the test types")
-	}
-
 	super, err := st.Find(btTestSuper)
 	if err == syscall.ENOENT {
 		return f, nil
@@ -214,8 +175,8 @@ func openCrashFile(st *Store) (*crashFile, error) {
 
 	f.super = super
 	f.supersz = uint64(len(buf))
-	f.gen, _ = gint64(buf[:])
-	f.table, _ = gint64(buf[8:])
+	f.table, _ = gint64(buf[:])
+	f.gen, _ = gint64(buf[8:])
 	table, err := readFile(st, f.table)
 	if err != nil {
 		return nil, fmt.Errorf("generation %d, table file %d: %v", f.gen, f.table, err)

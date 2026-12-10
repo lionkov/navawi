@@ -114,10 +114,6 @@ func (s *Store) HandleStats(mux *http.ServeMux) {
 	mux.Handle("/navawi/dcache", s.dc)
 }
 
-func (s *Store) RegisterDataType(bt DataType) bool {
-	return s.bc.RegisterDataType(bt)
-}
-
 func (s *Store) Stats() string {
 	return s.bc.Stats()
 }

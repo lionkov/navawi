@@ -471,14 +471,15 @@ func TestListLarge(t *testing.T) {
 	})
 }
 
-// Lookups find files whose entries are longer than the directory reads
-// a lookup makes. The names differ in length, so that a binary search's
-// midpoints fall anywhere in an entry.
+// Lookups find files that take more entries than the directory reads a
+// lookup makes hold. The names differ in length, up to 255 bytes, so that
+// a binary search's midpoints fall on heads and on continuations, near
+// and far from their heads.
 func TestLongNames(t *testing.T) {
 	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
 		var names []string
 		for i := 0; i < 40; i++ {
-			n := fmt.Sprintf("%03d-%s", i, strings.Repeat("x", 10+i*37%200))
+			n := fmt.Sprintf("%03d-%s", i, strings.Repeat("x", 10+i*37%242))
 			writeFile(t, c, "/"+n, []byte(n[:3]))
 			names = append(names, n)
 		}
@@ -601,13 +602,20 @@ func TestSyncSurvivesCrash(t *testing.T) {
 	})
 }
 
-// A Twstat that changes only the mode leaves the owner and group alone;
-// one that changes the owner sets the owner, not the group.
+// A stat names the owner and the group, which navafs keeps by number, and
+// gives the owner as the last to change the file. A Twstat that changes
+// only the mode leaves the owner and group alone; one that changes the
+// owner sets the owner, not the group.
 func TestWstatOwner(t *testing.T) {
 	tf := newTestFs(t, "9P2000.u")
 	c := tf.mount()
 	writeFile(t, c, "/a", nil)
 	d0 := stat(t, c, "/a")
+	user := ninep.OsUsers.Uid2User(os.Geteuid())
+	group := ninep.OsUsers.Gid2Group(os.Getegid())
+	if d0.Uid != user.Name() || d0.Uidnum != uint32(user.Id()) || d0.Gid != group.Name() || d0.Gidnum != uint32(group.Id()) || d0.Muid != d0.Uid || d0.Muidnum != d0.Uidnum {
+		t.Fatalf("stat of a new file: %+v", d0)
+	}
 
 	fid := mustWalk(t, c, "/a")
 	d := ninep.NewWstatDir()
@@ -628,6 +636,33 @@ func TestWstatOwner(t *testing.T) {
 	d2 := stat(t, c, "/a")
 	if d2.Uid != d0.Uid || d2.Uidnum != d0.Uidnum || d2.Gidnum != d0.Gidnum {
 		t.Fatalf("chown: before %+v, after %+v", d0, d2)
+	}
+
+	c = tf.restart()
+	d3 := stat(t, c, "/a")
+	if d3.Uid != d0.Uid || d3.Gid != d0.Gid || d3.Muid != d0.Muid || d3.Uidnum != d0.Uidnum || d3.Gidnum != d0.Gidnum {
+		t.Fatalf("after a restart: before %+v, after %+v", d0, d3)
+	}
+}
+
+// A file made after a restart has a Qid path that no earlier file has.
+func TestPathsAfterRestart(t *testing.T) {
+	tf := newTestFs(t, "9P2000.u")
+	c := tf.mount()
+	paths := map[uint64]string{stat(t, c, "/").Qid.Path: "/"}
+	for _, n := range []string{"/a", "/b", "/c"} {
+		writeFile(t, c, n, nil)
+		paths[stat(t, c, n).Qid.Path] = n
+	}
+
+	c = tf.restart()
+	for _, n := range []string{"/d", "/e", "/f", "/g", "/h", "/i"} {
+		writeFile(t, c, n, nil)
+		p := stat(t, c, n).Qid.Path
+		if old, ok := paths[p]; ok {
+			t.Fatalf("%s has the Qid path of %s", n, old)
+		}
+		paths[p] = n
 	}
 }
 
@@ -1145,85 +1180,120 @@ func TestConcurrentSameFile(t *testing.T) {
 	}
 }
 
-// An entry decodes to what was encoded, whatever bytes its fields hold.
+// A file's entries decode to what was encoded, whatever bytes its fields
+// hold and however long its name and extension are. The head begins with
+// the root and each continuation with navawi.IDInval, which is where the
+// store looks for IDs.
 func TestEntryEncoding(t *testing.T) {
+	for _, c := range []struct {
+		name, ext string
+		mode      uint32
+		entries   int
+	}{
+		{"", "", ninep.DMDIR | 0755, 1},
+		{"n", "", 0644, 1},
+		{strings.Repeat("n", headTail), "", 0644, 1},
+		{strings.Repeat("n", headTail+1), "", 0644, 2},
+		{strings.Repeat("n", headTail+contTail), "", 0644, 2},
+		{strings.Repeat("n", headTail+contTail+1), "", 0644, 3},
+		{strings.Repeat("\xff", 255), "", 0644, 6},
+		{"link", "", ninep.DMSYMLINK | 0777, 1},
+		{"link", strings.Repeat("t", headTail-6), ninep.DMSYMLINK | 0777, 1},
+		{"link", strings.Repeat("t", headTail-5), ninep.DMSYMLINK | 0777, 2},
+		{strings.Repeat("n", headTail-1), "", ninep.DMSYMLINK | 0777, 2}, // the length of the extension lies across two entries
+		{"link", strings.Repeat("t", 4095), ninep.DMSYMLINK | 0777, 1 + (6+4095-headTail+contTail-1)/contTail},
+		{"null", "c 1 3", ninep.DMDEVICE | 0666, 1},
+		{"plain", "an extension that a plain file does not keep", 0644, 1},
+	} {
+		var fi FileInfo
+		fi.Mode = c.mode
+		fi.Qid = ninep.Qid{Type: uint8(c.mode >> 24), Version: 0xFFFFFFFF, Path: 0xFFFEFFFFFFFFFFFE}
+		fi.Mtime = 0xFFFFFFFE
+		fi.Length = 0xFEFFFFFFFFFFFFFF
+		fi.Name, fi.Ext = c.name, c.ext
+		fi.Uidnum, fi.Gidnum = 0xFFFFFFFE, 0xFFFFFFFF
+		fi.Root = 0xFFFE01FF
+
+		entries := encodeFileInfo(&fi)
+		if len(entries) != c.entries*DirEntrySize {
+			t.Fatalf("%q: %d bytes of entries, want %d entries", c.name, len(entries), c.entries)
+		}
+		for off := 0; off < len(entries); off += DirEntrySize {
+			want := uint64(navawi.IDInval)
+			if off == 0 {
+				want = fi.Root
+			}
+			if id, _ := gint64(entries[off:]); id != want {
+				t.Fatalf("%q: the entry at %d begins with the ID %#x, want %#x", c.name, off, id, want)
+			}
+		}
+
+		// The entries of the next file follow, as in a directory.
+		var got FileInfo
+		n, err := decodeFileInfo(append(append([]byte(nil), entries...), entries...), &got)
+		if err != nil || n != len(entries) {
+			t.Fatalf("%q: decoded %d bytes of %d, error %v", c.name, n, len(entries), err)
+		}
+		want := fi
+		if c.mode&extModes == 0 {
+			want.Ext = ""
+		}
+		if got.Dir != want.Dir || got.Root != want.Root {
+			t.Fatalf("decoded %+v, encoded %+v", got, want)
+		}
+
+		// A file's entries are neither fewer nor more than it needs.
+		if _, err := decodeFileInfo(append(append([]byte(nil), entries...), entries[len(entries)-DirEntrySize:]...), &got); c.entries > 1 && err != errBadEntry {
+			t.Fatalf("%q: decoding with a continuation too many: %v", c.name, err)
+		}
+		if _, err := decodeFileInfo(entries[:len(entries)-DirEntrySize], &got); err != errBadEntry {
+			t.Fatalf("%q: decoding with an entry too few: %v", c.name, err)
+		}
+		if c.entries > 1 {
+			if _, err := decodeFileInfo(entries[DirEntrySize:], &got); err != errBadEntry {
+				t.Fatalf("%q: decoding from a continuation: %v", c.name, err)
+			}
+		}
+	}
+
+	// A continuation after a file that needs none.
 	var fi FileInfo
-	fi.Qid = ninep.Qid{Type: 0, Version: 1, Path: 7}
-	fi.Mode = 0644
-	fi.Mtime = 0x60000000
-	fi.Name, fi.Uid, fi.Gid, fi.Muid = "name", "u", "g", "u"
-	fi.Uidnum, fi.Gidnum, fi.Muidnum = 0xFFFFFFFE, 0xFFFFFFFF, 1000
-	fi.Root = 0x10
-
-	entry, err := encodeFileInfo(&fi, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if i := bytes.IndexByte(entry[1:], 0xFF); i >= 0 {
-		t.Fatalf("encoded entry holds a start marker at %d: %x", i+1, entry)
-	}
-
-	// A root ID with 0xFF bytes changes no byte of the entry but its own.
-	fi2 := fi
-	fi2.Root = 0xFFFE01FF
-	entry2, err := encodeFileInfo(&fi2, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tail := len(entry) - idLen
-	if !bytes.Equal(entry2[:tail], entry[:tail]) || bytes.ContainsAny(entry2[tail:], "\xfe\xff") {
-		t.Fatalf("entries for roots %#x and %#x: %x, %x", fi.Root, fi2.Root, entry, entry2)
-	}
-	decodeEntry(entry)
-	var got FileInfo
-	decodeFileInfo(entry, &got)
-	if got.Dir != fi.Dir || got.Root != fi.Root {
-		t.Fatalf("decoded %+v, encoded %+v", got, fi)
-	}
-
-	// Eight 0xFF bytes in a row would make a bits byte a start marker.
-	fi.Uidnum, fi.Gidnum = 0xFFFFFFFF, 0xFFFFFFFF
-	if _, err := encodeFileInfo(&fi, nil); err != errNoEncoding {
-		t.Fatalf("encoding an entry the encoding cannot hold: %v", err)
+	fi.Name = "name"
+	cont := make([]byte, DirEntrySize)
+	pint64(navawi.IDInval, cont)
+	if _, err := decodeFileInfo(append(encodeFileInfo(&fi), cont...), &fi); err != errBadEntry {
+		t.Fatalf("decoding with a continuation that nothing needs: %v", err)
 	}
 }
 
-// The data types report where the root IDs lie in the data navafs writes,
-// and decode them to what was encoded.
-func TestRefs(t *testing.T) {
-	var data []byte
-	var roots []uint64
-	for i := 0; i < 5; i++ {
-		var fi FileInfo
-		fi.Name = strings.Repeat("n", i*20+1)
-		fi.Mtime = 0x60FFFE00
-		fi.Root = uint64(0x1FF) << (8 * i)
-		entry, err := encodeFileInfo(&fi, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data = append(data, entry...)
-		roots = append(roots, fi.Root)
-	}
-
-	offs := btdirentry.Refs(data)
-	if len(offs) != len(roots) {
-		t.Fatalf("Refs gave %d offsets for %d entries", len(offs), len(roots))
-	}
-	for i, off := range offs {
-		if id := btdirentry.DecodeID(data[off : off+idLen]); id != roots[i] {
-			t.Fatalf("entry %d names %#x, want %#x", i, id, roots[i])
-		}
-	}
-
+// A directory that does not start with a head entry, or is not whole
+// entries long, is refused, not misread.
+func TestBadDirectory(t *testing.T) {
+	newTestFs(t, "9P2000.L")
 	var fi FileInfo
-	fi.Qid = ninep.Qid{Type: ninep.QTDIR, Version: 1, Path: 1}
-	fi.Mode = ninep.DMDIR | 0755
-	fi.Root = 0x1FF
-	entry, _ := encodeFileInfo(&fi, nil)
-	super := append(entry, make([]byte, 8)...)
-	offs = btsuper.Refs(super)
-	if len(offs) != 1 || btsuper.DecodeID(super[offs[0]:offs[0]+idLen]) != fi.Root {
-		t.Fatalf("super refers to %v", offs)
+	fi.Name = strings.Repeat("n", 100)
+	entries := encodeFileInfo(&fi)
+	dir, err := store.Write(0, 0, 0, len(entries)-DirEntrySize, entries[DirEntrySize:], btDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Forget(dir)
+	if _, err := FindEntry(dir, fi.Name); err != errBadEntry {
+		t.Errorf("lookup in a directory of continuations: %v", err)
+	}
+	if _, err := readDir(dir); err != errBadEntry {
+		t.Errorf("listing of a directory of continuations: %v", err)
+	}
+
+	plain, err := store.Write(0, 0, 0, 10, make([]byte, 10), navawi.BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Forget(plain)
+	if _, err := FindEntry(plain, fi.Name); err != errBadEntry {
+		t.Errorf("lookup in a directory of 10 bytes: %v", err)
+	}
+	if _, err := readDir(plain); err != errBadEntry {
+		t.Errorf("listing of a directory of 10 bytes: %v", err)
 	}
 }

@@ -8,9 +8,15 @@ import (
 	"time"
 )
 
+// The super file is one entry of superSize bytes, which the store knows
+// as a leaf of the type btSuper: the root directory's head entry, as in a
+// directory, then nextpath[8], then zeros. Its size tells it from a
+// directory, so that Find finds it.
+const superSize = 2 * DirEntrySize
+
+var btSuper = navawi.EntryType(superSize)
+
 type Super struct {
-	// block layout: the root directory's entry, encoded as in a
-	// directory, then nextpath[8]
 	sync.Mutex
 	id       uint64 // id of the super file
 	root     *File
@@ -18,9 +24,6 @@ type Super struct {
 	blocksz  uint64
 }
 
-type btSuper int
-
-var btsuper btSuper
 var super Super
 
 func NextPath() uint64 {
@@ -32,7 +35,7 @@ func NextPath() uint64 {
 func ReadSuper() error {
 	var err error
 
-	super.id, err = store.Find(BTSuper | navawi.BTRoot)
+	super.id, err = store.Find(btSuper)
 	if err != nil {
 		return err
 	}
@@ -42,26 +45,23 @@ func ReadSuper() error {
 		return err
 	}
 
-	buf := make([]byte, super.blocksz)
+	if super.blocksz != superSize {
+		return errBadEntry
+	}
+
+	buf := make([]byte, superSize)
 	_, err, _ = store.Read(super.id, 0, buf, false)
 	if err != nil {
 		return err
 	}
 
-	if len(buf) < 8 {
-		return errBadEntry
-	}
-
-	entry := buf[0 : len(buf)-8]
-	decodeEntry(entry)
-	if err := checkEntry(entry); err != nil {
+	super.root = new(File)
+	if _, err := decodeFileInfo(buf[:DirEntrySize], &super.root.FileInfo); err != nil {
 		return err
 	}
 
-	super.root = new(File)
-	decodeFileInfo(entry, &super.root.FileInfo)
 	super.root.Ref()
-	super.nextpath, _ = gint64(buf[len(buf)-8:])
+	super.nextpath, _ = gint64(buf[DirEntrySize:])
 	return nil
 }
 
@@ -71,15 +71,11 @@ func UpdateSuper() error {
 	super.Lock()
 	defer super.Unlock()
 
-	entry, err := encodeFileInfo(&super.root.FileInfo, nil)
-	if err != nil {
-		return err
-	}
-
-	data := make([]byte, len(entry)+8)
-	copy(data, entry)
-	pint64(atomic.LoadUint64(&super.nextpath), data[len(entry):])
-	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, BTSuper)
+	// The root directory has no name, so its entry is a head alone.
+	data := make([]byte, superSize)
+	copy(data, encodeFileInfo(&super.root.FileInfo))
+	pint64(atomic.LoadUint64(&super.nextpath), data[DirEntrySize:])
+	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, btSuper)
 	if err != nil {
 		return err
 	}
@@ -98,11 +94,7 @@ func CreateSuper() error {
 	root.Mode = ninep.DMDIR | 0777
 	root.Qid.Type = ninep.QTDIR
 	root.Qid.Path = NextPath()
-	root.Uid = fs.user.Name()
 	root.Uidnum = uint32(fs.user.Id())
-	root.Muid = root.Uid
-	root.Muidnum = root.Uidnum
-	root.Gid = fs.group.Name()
 	root.Gidnum = uint32(fs.group.Id())
 	root.Name = ""
 	//	root.Ctime = time.Seconds()
@@ -113,17 +105,3 @@ func CreateSuper() error {
 
 	return UpdateSuper()
 }
-
-func (btSuper) Id() uint16 {
-	return BTSuper
-}
-
-// The super file holds the root directory's entry, then nextpath; the
-// entry's root ID ends idLen bytes before nextpath.
-func (btSuper) Refs(data []byte) []int {
-	return []int{len(data) - 8 - idLen}
-}
-
-func (btSuper) IDLen() int                     { return idLen }
-func (btSuper) EncodeID(id uint64, buf []byte) { encodeID(id, buf) }
-func (btSuper) DecodeID(buf []byte) uint64     { return decodeID(buf) }

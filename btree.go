@@ -685,19 +685,17 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 	bc := s.bc
 
-	// The uncommitted IDs in data of an application's type. Each new
-	// leaf keeps the parts of them that it holds, until its commit
-	// replaces them.
-	var dt DataType
-	var drefs []blockRef
+	// The oldest uncommitted ID in the entries of data, if there is one.
+	// The new leaves keep it resolvable until they are committed.
+	var keep uint64
+	esize := EntrySize(ctype)
 	if ctype!=BTData {
-		dt = bc.dataType(ctype)
-		if dt==nil {
-			return 0, errors.New(fmt.Sprintf("type %x is not registered", ctype))
+		if esize==0 {
+			return 0, errors.New(fmt.Sprintf("type %x is not a type of data", ctype))
 		}
 
 		var err error
-		drefs, err = dataRefs(data, dt)
+		keep, err = checkEntries(data, esize)
 		if err!=nil {
 			return 0, err
 		}
@@ -715,6 +713,13 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 		sbp.Release()
 		ebp.Release()
 		return 0, err
+	}
+
+	// A leaf of entries is cut only between entries.
+	if !sbp.entries[0].onEntry() || !ebp.entries[0].onEntry() {
+		sbp.Release()
+		ebp.Release()
+		return 0, errors.New("write cuts an entry")
 	}
 
 //	debug("** sbp %v\n", sbp)
@@ -761,6 +766,14 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 //	debug("second lholesz %v rholesz %v\n", lholesz, rholesz)
 	maxblksz := s.conf.Maxdatablocksz
+	if esize!=0 {
+		// a leaf of entries holds whole entries, and at least one
+		maxblksz -= maxblksz%esize
+		if maxblksz==0 {
+			maxblksz = esize
+		}
+	}
+
 	for l = 0; l < BTMaxLevels; l++ {
 //		debug("Level %d -----------\n", l)
 //		debug("sbp %v\n", sbp)
@@ -807,20 +820,17 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 		rb := (*Block)(nil)
 		rbuf := []byte(nil)
-		rpos := 0	// where rbuf starts in rb
 		if ee.Block != nil {
 //			debug("partially overwritten at the end: len(e.Data) %d e.start %v e.end %v end %v pos %v\n", len(ee.Data), ee.start, ee.end, end, ee.pos)
 			rb = ee.Block
 			if l==0 {
 				if ee.pos < uint64(len(ee.Data)) {
 					rbuf = ee.Data[ee.pos:]
-					rpos = int(ee.pos)
 				}
 			} else {
 				pos := (ee.pos + 1) * BTEntrySize
 				if pos < uint64(len(ee.Data)) {
 					rbuf = ee.Data[pos:]
-					rpos = int(pos)
 				}
 			}
 		}
@@ -840,7 +850,9 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 			datasz += len(ds[3])
 		}
 
-		if lholesz==0 {
+		// A fragment of another type, if one is left, lies between the
+		// data and the neighbour: the neighbour does not adjoin the data.
+		if lholesz==0 && lbuf==nil {
 			ssz, err := sbp.prevSize(l)
 			if err!=nil {
 				return 0, err
@@ -863,7 +875,7 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 			}
 		}
 
-		if rholesz==0 {
+		if rholesz==0 && rbuf==nil {
 			esz, err := ebp.nextSize(l)
 			if err!=nil {
 				return 0, err
@@ -886,33 +898,21 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 			}
 		}
 
-		// Take the parts of IDs that the old leaves hold before their
-		// bytes: a commit in between patches the bytes, and the new leaf
-		// would only patch them again with the same ID.
-		var prefs [][]blockRef
-		if l==0 && dt!=nil {
-			prefs = [][]blockRef{
-				bs[0].refsIn(0, len(ds[0])),
-				bs[1].refsIn(0, len(ds[1])),
-				drefs,
-				bs[3].refsIn(rpos, len(ds[3])),
-				bs[4].refsIn(0, len(ds[4])),
-			}
-		}
-
 //		debug("Write: ds %v\n", ds)
 		blks := bc.copyToBlocks(ds, bs, datasz, ctype, maxblksz)
-		if prefs!=nil {
-			placeRefs(blks, ds, prefs, maxblksz, dt)
+		if l==0 && keep!=0 {
+			for _, b := range blks {
+				keepID(b, keep)
+			}
 		}
 
 		bnum := len(blks)
 		lblk := (*Block)(nil)
 		if lbuf!=nil {
-			lblk = bc.NewBlock(se.Type(), false, uint16(len(lbuf)))
+			lblk = bc.NewBlock(lb.Type(), false, uint16(len(lbuf)))
 			lb.RLock()
 			copy(lblk.Data, lbuf)
-			copyFrom(lblk, lb, 0)
+			keepIDs(lblk, lb)
 			lb.RUnlock()
 			bnum++
 //			debug("lblk %p\n", lblk)
@@ -928,10 +928,10 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 		rblk := (*Block)(nil)
 		if rbuf!=nil {
-			rblk = bc.NewBlock(ee.Type(), false, uint16(len(rbuf)))
+			rblk = bc.NewBlock(rb.Type(), false, uint16(len(rbuf)))
 			rb.RLock()
 			copy(rblk.Data, rbuf)
-			copyFrom(rblk, rb, rpos)
+			keepIDs(rblk, rb)
 			rb.RUnlock()
 			bnum++
 //			debug("rblk %p %v\n", rblk, rblk.Data)
@@ -1039,10 +1039,10 @@ func (s *Store) Read(root, offset uint64, data []byte, any bool) (int, error, ui
 					return 0, errors.New(fmt.Sprintf("short block offset %d pos %d n %d len %d start %d\n", e.Offset, e.pos, n, len(e.Data), e.start)), BTHole
 				}
 
-				// A block of a registered data type changes in
-				// place when its Commit callback runs, which
-				// holds the block's lock. A plain data block never
-				// changes once made, and needs no lock.
+				// A leaf of entries changes in place when its
+				// commit, which holds the block's lock, replaces
+				// the uncommitted IDs in it. A plain data block
+				// never changes once made, and needs no lock.
 				if e.Type()!=BTData {
 					e.RLock()
 					copy(data, e.Data[e.pos:e.pos+uint64(n)])
@@ -1067,6 +1067,13 @@ func (s *Store) Read(root, offset uint64, data []byte, any bool) (int, error, ui
 
 		if !moved {
 			break
+		}
+
+		if count==0 {
+			// The offset led to the end of a block, and the data
+			// starts in this one: its type is the type of the data.
+			ctype = e.Type()
+			continue
 		}
 
 		if n==0 {
@@ -1167,43 +1174,62 @@ func nodeFiles(data []byte) []uint64 {
 	return blks
 }
 
-// placeRefs gives the leaves that copyToBlocks made from the pieces ds the
-// parts of IDs that prefs holds, prefs[i] relative to the start of ds[i].
-// Every leaf but the last is maxblksz bytes long.
-func placeRefs(blks []*Block, ds [][]byte, prefs [][]blockRef, maxblksz int, dt DataType) {
-	base := 0
-	for i := range ds {
-		for _, r := range prefs[i] {
-			for pos, skip, n := base+r.off, r.skip, r.n; n > 0; {
-				b := blks[pos/maxblksz]
-				off := pos%maxblksz
-				m := n
-				if m > maxblksz-off {
-					m = maxblksz-off
-				}
-
-				b.refs = append(b.refs, blockRef{off, skip, m, r.target})
-				b.dt = dt
-				keepID(b, r.target)
-				pos += m
-				skip += m
-				n -= m
-			}
+// entryFiles returns the uncommitted IDs that the entries of data, each
+// esize bytes long, begin with. The result is not nil.
+func entryFiles(data []byte, esize int) []uint64 {
+	ids := make([]uint64, 0)
+	for ; len(data) >= esize; data = data[esize:] {
+		if id, _ := gint64(data); id%2 == 1 {
+			ids = append(ids, id)
 		}
-
-		base += len(ds[i])
 	}
+
+	return ids
 }
 
-// copyFrom records that the block nb holds a copy of the bytes of b from
-// off on: nb takes the parts of IDs that b holds there, if b is a leaf, and
-// keeps the IDs that b may hold resolvable while nb is uncommitted, as
-// copyToBlocks does. The caller holds b's lock.
-func copyFrom(nb, b *Block, off int) {
-	if nb.refs = clipRefs(b.refs, off, len(nb.Data)); nb.refs!=nil {
-		nb.dt = b.dt
+// checkEntries checks data that is to be written as entries of esize
+// bytes: its length, and the ID that each entry begins with. It returns
+// the oldest uncommitted ID among them, or zero if there is none.
+func checkEntries(data []byte, esize int) (uint64, error) {
+	if len(data)%esize != 0 {
+		return 0, errors.New(fmt.Sprintf("data of %d bytes is not a whole number of %d-byte entries", len(data), esize))
 	}
 
+	keep := uint64(0)
+	for off := 0; off < len(data); off += esize {
+		id, _ := gint64(data[off:])
+		switch {
+		case id%2 == 1:
+			if keep==0 || id<keep {
+				keep = id
+			}
+
+		case id!=IDNull && id!=IDInval && !validID(id):
+			return 0, errors.New(fmt.Sprintf("entry at %d holds the invalid ID %d", off, id))
+		}
+	}
+
+	return keep, nil
+}
+
+// onEntry reports whether the position of e in its block is one where the
+// block may be cut: any position, unless the block is a leaf of entries,
+// which is cut only between entries. A position past the end of the
+// block, which a path to an offset past the end of the file has, cuts
+// nothing.
+func (e *BPathEntry) onEntry() bool {
+	if e.Block==nil || e.pos>=uint64(len(e.Data)) {
+		return true
+	}
+
+	esize := EntrySize(e.Type())
+	return esize==0 || e.pos%uint64(esize)==0
+}
+
+// keepIDs records that the block nb holds a copy of bytes of b: it keeps
+// the IDs that b may hold resolvable while nb is uncommitted, as
+// copyToBlocks does. The caller holds b's lock.
+func keepIDs(nb, b *Block) {
 	if b.coffset!=0 {
 		keepID(nb, b.coffset)
 	}
@@ -1218,26 +1244,6 @@ func keepID(b *Block, id uint64) {
 			break
 		}
 	}
-}
-
-// dataRefs returns the uncommitted IDs in data, which the application
-// passes to a Write of the type dt, as parts of the data.
-func dataRefs(data []byte, dt DataType) ([]blockRef, error) {
-	var refs []blockRef
-
-	n := dt.IDLen()
-	for _, off := range dt.Refs(data) {
-		if off < 0 || off+n > len(data) {
-			return nil, errors.New("reference outside the data")
-		}
-
-		id := dt.DecodeID(data[off:off+n])
-		if id%2 == 1 {
-			refs = append(refs, blockRef{off, 0, n, id})
-		}
-	}
-
-	return refs, nil
 }
 
 func (bp *BTPath) String() string {

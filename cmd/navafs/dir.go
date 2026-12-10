@@ -1,419 +1,287 @@
 package main
 
 import (
-	"bytes"
 	"errors"
-	"fmt"
+	"github.com/lionkov/navawi"
 	"github.com/lionkov/ninep"
-	"io"
 	"syscall"
 )
 
+// A directory is a file of entries of DirEntrySize bytes, which the store
+// knows as leaves of the type btDir: each entry begins with an ID. A file
+// takes a head entry and as many continuation entries as its tail needs.
+// The files of a directory are in the order of their names.
+//
+// Head entry
+//
+//	Root[8]		the file's root, or navawi.IDNull if the file is empty
+//	Path[8]		Qid path
+//	Length[8]
+//	Mode[4]		the Qid type is its high byte
+//	Mtime[4]
+//	Version[4]	Qid version
+//	Uidnum[4]
+//	Gidnum[4]
+//	Namelen[2]
+//	the first headTail bytes of the tail
+//
+// Continuation entry
+//
+//	navawi.IDInval[8]
+//	the next contTail bytes of the tail
+//
+// The tail is the name. For a file whose mode says it has an extension, a
+// symbolic link or a device, Extlen[2] and the extension follow the name.
+// Zeros fill the last entry.
 const (
-	DirEntrySize = 70
-	BTDirEntry   = 0x1234
-	BTSuper      = 0x5678
+	DirEntrySize = 64
+	headSize     = 46
+	headTail     = DirEntrySize - headSize
+	contTail     = DirEntrySize - navawi.IDSize
+
+	// the modes of the files that have an extension
+	extModes = ninep.DMSYMLINK | ninep.DMDEVICE
 )
+
+var btDir = navawi.EntryType(DirEntrySize)
 
 type FileInfo struct {
 	ninep.Dir
 
 	Root        uint64 // id of the file
 	entryOffset uint64 // offset in the parent file
-	entrySize   uint64 // size of the entry
+	entrySize   uint64 // size of the file's entries
 }
-
-// Directory Entry Layout
-//	0xFF
-//	Fxbits[3]
-//	Qid[13]
-//	Mode[4]
-//	Mtime[4]
-//	Length[8]
-//	Name[n]
-//	Uid[n]
-//	Gid[n]
-//	Muid[n]
-//	Ext[n]
-//	Uidnum[4]
-//	Gidnum[4]
-//	Muidnum[4]
-//	Root[10], seven bits a byte
-
-var startMarker = []byte{0xFF}
 
 var errBadEntry = errors.New("bad directory entry")
-var errNoEncoding = errors.New("file attributes cannot be encoded")
 
-// read forward starting from the specified offset until we reach the start marker
-// of the next entry
-func readUntilStart(dir, offset uint64, buf []byte) ([]byte, error) {
-	var pos int
-
-	for {
-		if buf == nil {
-			buf = make([]byte, DirEntrySize*2)
-			pos = 0
-		} else {
-			tbuf := make([]byte, len(buf)+DirEntrySize*2)
-			pos = copy(tbuf, buf)
-			buf = tbuf
-		}
-
-		n, err, _ := store.Read(dir, offset+uint64(pos), buf[pos:], false)
-		if err != nil {
-			return nil, err
-		}
-
-		if n == 0 {
-			return nil, io.EOF
-		}
-
-		buf = buf[0 : pos+n]
-		if m := bytes.Index(buf[pos:], startMarker); m >= 0 {
-			return buf[0 : m+4], nil
-		}
-	}
+// isCont reports whether the entry is a continuation entry.
+func isCont(entry []byte) bool {
+	id, _ := gint64(entry)
+	return id == navawi.IDInval
 }
 
-func readBackUntilStart(dir, offset uint64, buf []byte) (uint64, []byte, error) {
-	for {
-		size := DirEntrySize * 2
-		if offset-uint64(size) < 0 {
-			size = int(offset)
-		}
-
-		if buf == nil {
-			buf = make([]byte, size)
-		} else {
-			tbuf := make([]byte, len(buf)+size)
-			copy(tbuf[size:], buf)
-		}
-
-		n, err, _ := store.Read(dir, offset-uint64(size), buf[0:size], false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		if n != size {
-			fmt.Printf("short read expected %d got %d\n", size, n)
-			return 0, nil, errors.New("short read")
-		}
-
-		offset -= uint64(size)
-		if m := bytes.LastIndex(buf[0:size], startMarker); m >= 0 {
-			return offset + uint64(m), buf[m:], nil
-		}
-	}
-}
-
-// Find DirEntry at the specified offset. The offset doesn't need to point to
-// the beginning of the entry, the function will find and return the offset
-// of the beginning, as well as the content of the entry.
-func findEntry(dir, offset uint64) (uint64, []byte, error) {
-	var pos int
-	var buf []byte
-
-	// read forward until we find 0xFF
-	for {
-		if buf == nil {
-			buf = make([]byte, DirEntrySize*2)
-			pos = 0
-		} else {
-			tbuf := make([]byte, len(buf)+DirEntrySize*2)
-			pos = copy(tbuf, buf)
-			buf = tbuf
-		}
-
-		n, err, _ := store.Read(dir, offset+uint64(pos), buf[pos:], false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		buf = buf[0 : pos+n]
-		if n == 0 {
-			break
-			//			return 0, nil, os.EOF
-		}
-
-		if m := bytes.IndexByte(buf[pos:], 0xFF); m >= 0 {
-			buf = buf[0 : pos+m]
-			break
-		}
+// encodeFileInfo returns the entries of fi: a head and its continuations.
+// It keeps the owner and the group by number only, and the extension only
+// of a file whose mode says it has one.
+func encodeFileInfo(fi *FileInfo) []byte {
+	tail := []byte(fi.Name)
+	if fi.Mode&extModes != 0 {
+		var extlen [2]byte
+		pint16(uint16(len(fi.Ext)), extlen[:])
+		tail = append(append(tail, extlen[:]...), fi.Ext...)
 	}
 
-	// read backward until we find 0xFF
-L:
-	for {
-		size := DirEntrySize * 2
-		if int64(offset)-int64(size) < 0 {
-			size = int(offset)
-		}
-
-		if size == 0 {
-			return 0, nil, errBadEntry
-		}
-
-		tbuf := make([]byte, len(buf)+size)
-		copy(tbuf[size:], buf)
-		buf = tbuf
-		n, err, _ := store.Read(dir, offset-uint64(size), buf[0:size], false)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		if n != size {
-			fmt.Printf("short read expected %d got %d\n", size, n)
-			return 0, nil, errors.New("short read")
-		}
-
-		for i := size - 1; i >= 0; i-- {
-			offset--
-			if buf[i] == 0xFF {
-				buf = buf[i:]
-				break L
-			}
-		}
+	n := 1
+	if len(tail) > headTail {
+		n += (len(tail) - headTail + contTail - 1) / contTail
 	}
 
-	return offset, buf, nil
-}
-
-// Encode file entry by replacing all 0xFF and 0xFE bytes with 0xFE, remembering
-// the last bit for each occurance in the first four bytes of the array. First
-// byte is always 0xFF
-//
-// The three bytes hold at most 24 occurances, and none of them may be 0xFF,
-// which would read as the start of an entry. An entry that breaks either
-// rule cannot be encoded: encodeEntry returns errNoEncoding, and data is
-// left neither encoded nor as it was.
-func encodeEntry(data []byte) error {
-	bits := 0
-	nbits := 0
-	for i := len(data) - 1; i > 3; i-- {
-		switch data[i] {
-		case 0xFF:
-			data[i] = 0xFE
-			bits = (bits << 1) | 1
-			nbits++
-
-		case 0xFE:
-			bits = bits << 1
-			nbits++
-		}
-	}
-
-	if nbits > 24 {
-		return errNoEncoding
-	}
-
-	data[0] = 0xFF
-	data[1] = uint8(bits)
-	data[2] = uint8(bits >> 8)
-	data[3] = uint8(bits >> 16)
-	if data[1] == 0xFF || data[2] == 0xFF || data[3] == 0xFF {
-		return errNoEncoding
-	}
-
-	return nil
-}
-
-// Opposite of encodeEntry
-// Decode file entry by restoring the occurances of 0xFF and 0xFE, using the data
-// in the first four bytes of the array. First byte should always be 0xFF
-func decodeEntry(data []byte) {
-	bits := uint32(data[1]) | (uint32(data[2]) << 8) | (uint32(data[3]) << 16)
-	for i := 4; i < len(data); i++ {
-		if data[i] == 0xFE {
-			if bits&1 == 1 {
-				data[i] = 0xFF
-			}
-
-			bits = bits >> 1
-		}
-	}
-}
-
-func entryName(data []byte) string {
-	sz, _ := gint16(data[33:])
-	return string(data[35 : 35+sz])
-}
-
-// Does binary search in the directory file, looking for the specified name
-// If found, returns the offset of the entry as well as the content
-// If not found, returns the offset where the entry with that name should be
-// inserted and nil as entry content.
-func bsearchEntry(dir uint64, name string) (uint64, []byte, error) {
-	var b, t, n uint64
-	var offset uint64
-	var entry []byte
-
-	n = 0
-	b = 0
-	t, err := store.Size(dir)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	for b < t {
-		n = (b + t) / 2
-		offset, entry, err = findEntry(dir, n)
-		if err != nil {
-			return 0, nil, err
-		}
-
-		decodeEntry(entry)
-		if err := checkEntry(entry); err != nil {
-			return 0, nil, err
-		}
-
-		ename := entryName(entry)
-		if ename == name {
-			return offset, entry, nil
-		} else if ename < name {
-			b = offset + uint64(len(entry))
-			offset = b
-		} else {
-			t = offset
-		}
-	}
-
-	return offset, nil, nil
-}
-
-func pslice(slice, buf []byte) []byte {
-	p := pint16(uint16(len(slice)), buf)
-	copy(p, slice)
-
-	return p[len(slice):]
-}
-
-func sizeFileInfo(fi *FileInfo) uint32 {
-	name := []byte(fi.Name)
-	uid := []byte(fi.Uid)
-	gid := []byte(fi.Gid)
-	muid := []byte(fi.Muid)
-	ext := []byte(fi.Ext)
-	sz := 4 + // marker + Fxbits
-		13 + // Qid[13]
-		4 + // Mode[4]
-		4 + // Mtime[4]
-		8 + // Length[8]
-		2 + len(name) + // Name[n]
-		2 + len(uid) + // Uid[n]
-		2 + len(gid) + // Gid[n]
-		2 + len(muid) + // Muid[n]
-		2 + len(ext) + // Ext[n]
-		4 + // Uidnum[4]
-		4 + // Gidnum[4]
-		4 + // Muidnum[4]
-		idLen // Root[10]
-
-	return uint32(sz)
-}
-
-// encodeFileInfo returns fi encoded as a directory entry, in buf if it is
-// not nil, or errNoEncoding if fi's bytes defeat the encoding.
-func encodeFileInfo(fi *FileInfo, buf []byte) ([]byte, error) {
-	sz := sizeFileInfo(fi)
-	name := []byte(fi.Name)
-	uid := []byte(fi.Uid)
-	gid := []byte(fi.Gid)
-	muid := []byte(fi.Muid)
-	ext := []byte(fi.Ext)
-
-	if buf == nil {
-		buf = make([]byte, sz)
-	}
-
-	p := pint8(fi.Qid.Type, buf[4:])
-	p = pint32(fi.Version, p)
+	buf := make([]byte, n*DirEntrySize)
+	p := pint64(fi.Root, buf)
 	p = pint64(fi.Path, p)
+	p = pint64(fi.Length, p)
 	p = pint32(fi.Mode, p)
 	p = pint32(fi.Mtime, p)
-	p = pint64(fi.Length, p)
-	p = pslice(name, p)
-	p = pslice(uid, p)
-	p = pslice(gid, p)
-	p = pslice(muid, p)
-	p = pslice(ext, p)
+	p = pint32(fi.Version, p)
 	p = pint32(fi.Uidnum, p)
 	p = pint32(fi.Gidnum, p)
-	p = pint32(fi.Muidnum, p)
-	encodeID(fi.Root, p)
+	p = pint16(uint16(len(fi.Name)), p)
+	tail = tail[copy(p[:headTail], tail):]
+	for e := buf[DirEntrySize:]; len(e) > 0; e = e[DirEntrySize:] {
+		pint64(navawi.IDInval, e)
+		tail = tail[copy(e[navawi.IDSize:DirEntrySize], tail):]
+	}
 
-	buf = buf[0:sz]
-	if err := encodeEntry(buf); err != nil {
+	return buf
+}
+
+// decodeFileInfo decodes into fi the file whose entries start buf, which
+// holds whole entries: the file's and perhaps those of the files after
+// it. It returns the size of the file's entries, or errBadEntry if they
+// are not exactly the entries that the file's fields call for.
+func decodeFileInfo(buf []byte, fi *FileInfo) (int, error) {
+	if len(buf) < DirEntrySize || isCont(buf) {
+		return 0, errBadEntry
+	}
+
+	var namelen uint16
+	fi.Root, buf = gint64(buf)
+	fi.Path, buf = gint64(buf)
+	fi.Length, buf = gint64(buf)
+	fi.Mode, buf = gint32(buf)
+	fi.Mtime, buf = gint32(buf)
+	fi.Version, buf = gint32(buf)
+	fi.Uidnum, buf = gint32(buf)
+	fi.Gidnum, buf = gint32(buf)
+	namelen, buf = gint16(buf)
+	fi.Qid.Type = uint8(fi.Mode >> 24)
+
+	// the tail: what is left of the head, then the continuations
+	tail := append([]byte(nil), buf[:headTail]...)
+	n := DirEntrySize
+	for buf = buf[headTail:]; len(buf) >= DirEntrySize && isCont(buf); buf = buf[DirEntrySize:] {
+		tail = append(tail, buf[navawi.IDSize:DirEntrySize]...)
+		n += DirEntrySize
+	}
+
+	used := int(namelen)
+	if len(tail) < used {
+		return 0, errBadEntry
+	}
+
+	fi.Name = string(tail[:used])
+	fi.Ext = ""
+	if fi.Mode&extModes != 0 {
+		if len(tail) < used+2 {
+			return 0, errBadEntry
+		}
+
+		extlen, p := gint16(tail[used:])
+		used += 2 + int(extlen)
+		if len(tail) < used {
+			return 0, errBadEntry
+		}
+
+		fi.Ext = string(p[:extlen])
+	}
+
+	// no continuation that the tail does not need
+	if used <= headTail && n != DirEntrySize || used > headTail && len(tail)-used >= contTail {
+		return 0, errBadEntry
+	}
+
+	return n, nil
+}
+
+// readEntries reads the entries of the directory file dir, size bytes
+// long, from offset on: at most count bytes of them.
+func readEntries(dir, size, offset uint64, count int) ([]byte, error) {
+	if uint64(count) > size-offset {
+		count = int(size - offset)
+	}
+
+	buf := make([]byte, count)
+	n, err, _ := store.Read(dir, offset, buf, true)
+	if err != nil {
 		return nil, err
+	}
+
+	if n != count {
+		return nil, errors.New("short read")
 	}
 
 	return buf, nil
 }
 
-func gstr(buf []byte) (string, []byte) {
-	n, p := gint16(buf)
-	return string(p[0:n]), p[n:]
+// fileEntries returns the entries of the file that the entry at offset
+// in the directory file dir, size bytes long, belongs to, and the offset
+// of the first of them, the head.
+func fileEntries(dir, size, offset uint64) (uint64, []byte, error) {
+	const window = 4 * DirEntrySize
+
+	buf, err := readEntries(dir, size, offset, window)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	// back to the head
+	for isCont(buf) {
+		if offset == 0 {
+			return 0, nil, errBadEntry
+		}
+
+		back := uint64(window)
+		if back > offset {
+			back = offset
+		}
+
+		pre, err := readEntries(dir, size, offset-back, int(back))
+		if err != nil {
+			return 0, nil, err
+		}
+
+		i := int(back) - DirEntrySize
+		for i > 0 && isCont(pre[i:]) {
+			i -= DirEntrySize
+		}
+
+		buf = append(pre[i:], buf...)
+		offset -= back - uint64(i)
+	}
+
+	// on to the last continuation
+	end := DirEntrySize
+	for {
+		for end < len(buf) && isCont(buf[end:]) {
+			end += DirEntrySize
+		}
+
+		if end < len(buf) || offset+uint64(end) == size {
+			return offset, buf[:end], nil
+		}
+
+		more, err := readEntries(dir, size, offset+uint64(end), window)
+		if err != nil {
+			return 0, nil, err
+		}
+
+		buf = append(buf, more...)
+	}
 }
 
-func decodeFileInfo(entry []byte, fi *FileInfo) []byte {
-	var p []byte
+// bsearchEntry does a binary search in the directory file dir for the
+// file name. If it finds the file, it returns the file's FileInfo, with
+// the offset and the size of its entries. If not, it returns nil and the
+// offset where the file's entries should be inserted.
+func bsearchEntry(dir uint64, name string) (uint64, *FileInfo, error) {
+	size, err := store.Size(dir)
+	if err != nil {
+		return 0, nil, err
+	}
 
-	fi.Qid.Type, p = gint8(entry[4:])
-	fi.Version, p = gint32(p)
-	fi.Path, p = gint64(p)
-	fi.Mode, p = gint32(p)
-	fi.Mtime, p = gint32(p)
-	fi.Length, p = gint64(p)
-	fi.Name, p = gstr(p)
-	fi.Uid, p = gstr(p)
-	fi.Gid, p = gstr(p)
-	fi.Muid, p = gstr(p)
-	fi.Ext, p = gstr(p)
-	fi.Uidnum, p = gint32(p)
-	fi.Gidnum, p = gint32(p)
-	fi.Muidnum, p = gint32(p)
-	fi.Root = decodeID(p)
-	p = p[idLen:]
+	if size%DirEntrySize != 0 {
+		return 0, nil, errBadEntry
+	}
 
-	return p
+	// b and t are entry numbers
+	b, t := uint64(0), size/DirEntrySize
+	for b < t {
+		offset, entries, err := fileEntries(dir, size, (b+t)/2*DirEntrySize)
+		if err != nil {
+			return 0, nil, err
+		}
+
+		fi := new(FileInfo)
+		if _, err := decodeFileInfo(entries, fi); err != nil {
+			return 0, nil, err
+		}
+
+		if fi.Name == name {
+			fi.entryOffset = offset
+			fi.entrySize = uint64(len(entries))
+			return offset, fi, nil
+		} else if fi.Name < name {
+			b = (offset + uint64(len(entries))) / DirEntrySize
+		} else {
+			t = offset / DirEntrySize
+		}
+	}
+
+	return b * DirEntrySize, nil, nil
 }
 
-func FindEntry(dir uint64, name string) (fi *FileInfo, err error) {
-	offset, entry, err := bsearchEntry(dir, name)
+func FindEntry(dir uint64, name string) (*FileInfo, error) {
+	_, fi, err := bsearchEntry(dir, name)
 	if err != nil {
 		return nil, err
 	}
 
-	if entry == nil {
+	if fi == nil {
 		return nil, syscall.ENOENT
 	}
 
-	fi = new(FileInfo)
-	decodeFileInfo(entry, fi)
-	fi.entryOffset = offset
-	fi.entrySize = uint64(len(entry))
-
 	return fi, nil
-}
-
-// checkEntry returns errBadEntry unless the decoded entry is exactly as
-// long as its fields say, so that decoding it stays within it.
-func checkEntry(entry []byte) error {
-	n := 33 // marker and bits, Qid, Mode, Mtime, Length
-	for i := 0; i < 5; i++ { // Name, Uid, Gid, Muid, Ext
-		if len(entry) < n+2 {
-			return errBadEntry
-		}
-
-		sz, _ := gint16(entry[n:])
-		n += 2 + int(sz)
-	}
-
-	if len(entry) != n+12+idLen { // Uidnum, Gidnum, Muidnum, Root
-		return errBadEntry
-	}
-
-	return nil
 }
 
 // readDir returns the entries of the directory file dir, in order.
@@ -423,91 +291,29 @@ func readDir(dir uint64) ([]FileInfo, error) {
 		return nil, err
 	}
 
-	buf := make([]byte, size)
-	n, err, _ := store.Read(dir, 0, buf, true)
+	if size%DirEntrySize != 0 {
+		return nil, errBadEntry
+	}
+
+	buf, err := readEntries(dir, size, 0, int(size))
 	if err != nil {
 		return nil, err
 	}
 
-	if uint64(n) != size {
-		return nil, errors.New("short read")
-	}
-
 	var fis []FileInfo
 	for len(buf) > 0 {
-		n := bytes.IndexByte(buf[1:], 0xFF) + 1
-		if n == 0 {
-			n = len(buf)
-		}
-
-		entry := buf[0:n]
-		decodeEntry(entry)
-		if err := checkEntry(entry); err != nil {
+		var fi FileInfo
+		n, err := decodeFileInfo(buf, &fi)
+		if err != nil {
 			return nil, err
 		}
 
-		var fi FileInfo
-		decodeFileInfo(entry, &fi)
 		fis = append(fis, fi)
 		buf = buf[n:]
 	}
 
 	return fis, nil
 }
-
-// The root ID at the end of an entry takes idLen bytes of seven bits each,
-// low bits first. None of its bytes is 0xFE or 0xFF, so the encoding of
-// an entry leaves it alone, and the store can rewrite it in place, as it
-// does when it commits the entry.
-const idLen = 10
-
-func encodeID(id uint64, buf []byte) {
-	for i := 0; i < idLen; i++ {
-		buf[i] = byte(id & 0x7f)
-		id >>= 7
-	}
-}
-
-func decodeID(buf []byte) uint64 {
-	var id uint64
-	for i := idLen - 1; i >= 0; i-- {
-		id = id<<7 | uint64(buf[i]&0x7f)
-	}
-
-	return id
-}
-
-type btDirEntry int
-
-var btdirentry btDirEntry
-
-func (btDirEntry) Id() uint16 {
-	return BTDirEntry
-}
-
-// Refs returns the offsets of the root IDs in data, which holds whole
-// entries: an ID ends each entry.
-func (btDirEntry) Refs(data []byte) []int {
-	var offs []int
-
-	for start := 0; start < len(data); {
-		end := len(data)
-		if n := bytes.IndexByte(data[start+1:], 0xFF); n >= 0 {
-			end = start + 1 + n
-		}
-
-		offs = append(offs, end-idLen)
-		start = end
-	}
-
-	return offs
-}
-
-func (btDirEntry) IDLen() int                     { return idLen }
-func (btDirEntry) EncodeID(id uint64, buf []byte) { encodeID(id, buf) }
-func (btDirEntry) DecodeID(buf []byte) uint64     { return decodeID(buf) }
-
-func gint8(buf []byte) (uint8, []byte) { return buf[0], buf[1:len(buf)] }
 
 func gint16(buf []byte) (uint16, []byte) {
 	return uint16(buf[0]) | (uint16(buf[1]) << 8), buf[2:len(buf)]
@@ -524,11 +330,6 @@ func gint64(buf []byte) (uint64, []byte) {
 		(uint64(buf[3]) << 24) | (uint64(buf[4]) << 32) | (uint64(buf[5]) << 40) |
 		(uint64(buf[6]) << 48) | (uint64(buf[7]) << 56),
 		buf[8:len(buf)]
-}
-
-func pint8(val uint8, buf []byte) []byte {
-	buf[0] = val
-	return buf[1:len(buf)]
 }
 
 func pint16(val uint16, buf []byte) []byte {

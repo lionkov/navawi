@@ -17,6 +17,10 @@ const (
 	SGTMagic	= 0x59c1b98c
 
 	SGHeaderSize	= 32
+
+	// The version of the disk format, which every segment header holds.
+	// A disk of another version is refused.
+	FormatVersion	= 1
 	SGTrailerSize	= 8
 	SGSealed	= 0xd60e5e36
 	SGUnsealed	= 0x0cd81675
@@ -37,7 +41,8 @@ type Segment struct {
 	size		uint32
 	prev		uint64		// address of the previous segment on disk
 	next		uint64		// address of the next segment on disk
-	// reserved	uint64
+	// version	uint32		// FormatVersion
+	// reserved	uint32
 
 	// Trailer
 	// magic	uint32		// SGSealed or SGUnsealed
@@ -153,6 +158,16 @@ func FindActiveSegment(dc *DiskCache) (offset uint64, err error) {
 	return offset, nil		
 }
 
+// checkVersion checks the version of the disk format in a segment header,
+// of which p is the part from the version on.
+func checkVersion(p []byte) error {
+	if v, _ := gint32(p); v != FormatVersion {
+		return errors.New(fmt.Sprintf("disk format version %d, expected %d", v, FormatVersion))
+	}
+
+	return nil
+}
+
 func FormatSegment(disk Disk, offset uint64, size uint32, prev, next uint64) error {
 	b := make([]byte, SGHeaderSize + SGTrailerSize)
 
@@ -162,7 +177,8 @@ func FormatSegment(disk Disk, offset uint64, size uint32, prev, next uint64) err
 	p = pint32(size, p)
 	p = pint64(prev, p)
 	p = pint64(next, p)
-	p = pint64(0, p)	// reserved
+	p = pint32(FormatVersion, p)
+	p = pint32(0, p)	// reserved
 
 	// segment trailer
 	p = pint32(SGUnsealed, p)
@@ -221,6 +237,10 @@ func readSegmentHeader(dc *DiskCache, offset uint64) (*Segment, error) {
 	s.size, p = gint32(p)
 	s.prev, p = gint64(p)
 	s.next, p = gint64(p)
+	if err := checkVersion(p); err != nil {
+		return nil, err
+	}
+
 	if s.size%FGAlign != 0 || s.size < SGHeaderSize + SGTrailerSize {
 		return nil, errors.New(fmt.Sprintf("invalid segment size %d at offset %d", s.size, offset))
 	}
@@ -464,14 +484,18 @@ func fragmentFindBlock(btype uint16, buf []byte, offset uint64) (root uint64, er
 		sz, p := gint16(buf[4:])
 		bt, _ := gint16(p)
 		debug("fragmentFindBlock: offset %d sz %d type %x looking for %x\n", offset, sz, bt, btype)
-		if bt==btype {
-			root = offset
+		space := blockSpace(sz)
+		if uint32(len(buf)) < space {
+			err = errors.New(fmt.Sprintf("the block at offset %d runs past its fragment", offset))
+			return
 		}
 
-		sz += sz%2 + BTHeaderSize
-		
-		buf = buf[sz:]
-		offset += uint64(sz)
+		if bt==btype {
+			root = blockID(offset, bt)
+		}
+
+		buf = buf[space:]
+		offset += uint64(space)
 		debug("fragmentFindBlock: remaining %d\n", len(buf))
 	}
 

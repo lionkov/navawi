@@ -6,7 +6,7 @@ import (
 	"github.com/lionkov/navawi"
 )
 
-var root = flag.Int64("r", 0, "file id")
+var root = flag.Uint64("r", 0, "file id")
 
 func main() {
 	flag.Parse()
@@ -21,6 +21,6 @@ func main() {
 		return
 	}
 
-	s, err := store.Dump(uint64(*root), true)
+	s, err := store.Dump(*root, true)
 	fmt.Printf("%s", s)
 }

@@ -30,6 +30,50 @@ const (	// Predefined Block Types
 	BTNode5		= 0x28b5	// level 5
 	BTNode6		= 0x28b6	// level 6
 	BTNode7		= 0x28b7	// level 7
+
+	// leaves of entries: the type BTEntry1+N-1, for N from 1 to 64,
+	// holds entries of N*EntryUnit bytes
+	BTEntry1	= 0x4001
+	BTEntry64	= 0x4040
+)
+
+// The ID of a committed block is the disk offset of the block, a multiple
+// of blockAlign, with tags in the bits that the alignment leaves free:
+//
+//	bit 2	zero
+//	bit 1	the block holds no IDs: it is neither an index node nor a
+//		leaf of entries
+//	bit 0	zero
+//
+// The ID of a block that is not committed is odd: a counter. Only
+// readBlock takes an ID for a disk offset.
+const (
+	blockAlign	= 8
+	idOffsetMask	= ^uint64(blockAlign - 1)
+	idNoIDs		= 2
+	idSpare		= 4
+)
+
+const (	// IDs that name no block
+	IDNull		= 0	// the empty file
+	IDInval		= 2	// never a valid ID; an entry may hold it
+
+	// the lowest offset a block can have: the first segment's header
+	// and the header of its first fragment come before it
+	minBlockOffset	= SGHeaderSize + FGHeaderSize
+)
+
+// A leaf of one of the entry types holds a whole number of entries of one
+// size, a multiple of EntryUnit bytes. The first IDSize bytes of an entry
+// are an ID, as pint64 writes it: the ID of a file's root, IDNull or
+// IDInval. The rest of the entry is the application's. The store finds the
+// IDs in such leaves by itself: it keeps the files they name, and when it
+// commits a leaf it replaces each uncommitted ID with the ID the file
+// received on the disk. It never cuts a leaf inside an entry.
+const (
+	IDSize		= 8
+	EntryUnit	= 16
+	MaxEntrySize	= (BTEntry64 - BTEntry1 + 1) * EntryUnit
 )
 
 var ErrClosed = errors.New("store is closed")
@@ -41,7 +85,7 @@ const (
 
 type Block struct {
 	sync.RWMutex		// protects Data
-	Offset		uint64	// block offset, if odd not committed to disk
+	Offset		uint64	// the block's ID; if odd, the block is not committed to disk
 
 	// Data Layout on disk
 //	magic		uint32
@@ -55,9 +99,7 @@ type Block struct {
 	// uncommitted blocks only
 	ucprev, ucnext	*Block	// list of uncommitted blocks
 	coffset		uint64	// BlockCache.coffset at the time the block is stored
-	blkref		[]uint64// list of IDs of blocks referenced by an index node
-	refs		[]blockRef	// the uncommitted IDs in a block of an application's type; guarded by the block's lock
-	dt		DataType	// the type of the block, if it has refs
+	blkref		[]uint64// list of IDs of blocks referenced by an index node or a leaf of entries
 	color		int	// for garbage collection
 
 	// block cache stuff
@@ -74,7 +116,6 @@ type BlockCache struct {
 	cache		map[uint64] *Block
 	ucache		map[uint64] uint64	// mapping between uncommitted id that can still be used and the commited one
 	lru, mru	*Block
-	dtypes		map[uint16] DataType	// the applications' types
 	nullblk		*Block
 
 	// uncommitted blocks
@@ -98,79 +139,65 @@ type BlockCache struct {
 	ndrops		uint64
 }
 
-// A DataType describes the data of an application's files that hold the
-// IDs of other files. The store finds the IDs in the data an application
-// writes, keeps the files they name, and replaces each uncommitted ID with
-// the disk offset its file receives, when the data is committed. The
-// application never sees how its data is cut into blocks.
-type DataType interface {
-	// Id returns the type's number, which the application passes to
-	// Write. It must be below BTRoot and not one of the store's.
-	Id() uint16
-
-	// Refs returns the offsets, in data, of the IDs that data holds:
-	// data is what the application passes to one Write. Each ID must lie
-	// whole within the data of the Write that writes it, and an ID is
-	// replaced whole or not at all.
-	Refs(data []byte) []int
-
-	// IDLen returns the length of an ID as the type writes it. EncodeID
-	// writes id into buf, which is IDLen bytes long, and DecodeID reads
-	// it back. An ID's encoding depends on the ID alone, so that the
-	// store can rewrite it without touching the bytes around it.
-	IDLen() int
-	EncodeID(id uint64, buf []byte)
-	DecodeID(buf []byte) uint64
-}
-
-// A blockRef is a part of an uncommitted ID that a block of an
-// application's type holds: the bytes [off, off+n) of the block's data are
-// the bytes [skip, skip+n) of the encoded ID of target. An ID can lie
-// across two blocks; each block holds its part, and its commit replaces
-// that part with the same part of the target's disk offset.
-type blockRef struct {
-	off, skip, n	int
-	target		uint64
-}
-
-// refsIn returns the parts of the IDs that lie in the bytes [off, off+n) of
-// b's data, cut to that range and placed relative to off.
-func (b *Block) refsIn(off, n int) []blockRef {
-	if b==nil {
-		return nil
-	}
-
-	b.RLock()
-	defer b.RUnlock()
-	return clipRefs(b.refs, off, n)
-}
-
-// clipRefs returns the parts of refs that lie in [off, off+n), placed
-// relative to off.
-func clipRefs(refs []blockRef, off, n int) []blockRef {
-	var c []blockRef
-
-	for _, r := range refs {
-		start, end := r.off, r.off+r.n
-		if start < off {
-			start = off
-		}
-
-		if end > off+n {
-			end = off+n
-		}
-
-		if start < end {
-			c = append(c, blockRef{start-off, r.skip+start-r.off, end-start, r.target})
-		}
-	}
-
-	return c
-}
-
 // isNode reports whether blktype is that of an index node.
 func isNode(blktype uint16) bool {
 	return blktype>=BTNode1 && blktype<=BTNode7
+}
+
+// holdsIDs reports whether a block of type blktype holds IDs: whether it
+// is an index node or a leaf of entries.
+func holdsIDs(blktype uint16) bool {
+	blktype &^= BTRoot
+	return isNode(blktype) || EntrySize(blktype)!=0
+}
+
+// blockSpace returns the space on disk of a block with length bytes of
+// data: the header, the data, and the padding to blockAlign.
+func blockSpace(length uint16) uint32 {
+	return (uint32(length) + BTHeaderSize + blockAlign - 1) &^ (blockAlign - 1)
+}
+
+// blockID returns the ID of the committed block of the type blktype at
+// the disk offset.
+func blockID(offset uint64, blktype uint16) uint64 {
+	if !holdsIDs(blktype) {
+		offset |= idNoIDs
+	}
+
+	return offset
+}
+
+// idOffset returns the disk offset of the block that the committed ID
+// names.
+func idOffset(id uint64) uint64 {
+	return id & idOffsetMask
+}
+
+// validID reports whether the even ID id can be the ID of a committed
+// block. readBlock needs no such check: nothing that it finds at the
+// offset of an ID that fails this one is a block with that ID.
+func validID(id uint64) bool {
+	return id&idSpare==0 && idOffset(id)>=minBlockOffset
+}
+
+// EntryType returns the type of the leaves that hold entries of size
+// bytes, or BTUnknown if no type holds entries of that size.
+func EntryType(size int) uint16 {
+	if size<=0 || size>MaxEntrySize || size%EntryUnit!=0 {
+		return BTUnknown
+	}
+
+	return uint16(BTEntry1 + size/EntryUnit - 1)
+}
+
+// EntrySize returns the size of the entries that a leaf of type blktype
+// holds, or zero if blktype is not a type of entries.
+func EntrySize(blktype uint16) int {
+	if blktype<BTEntry1 || blktype>BTEntry64 {
+		return 0
+	}
+
+	return int(blktype - BTEntry1 + 1) * EntryUnit
 }
 
 func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache, error) {
@@ -189,7 +216,6 @@ func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache
 	bc.commitchan = make(chan chan error)
 	bc.done = make(chan bool)
 	bc.exited = make(chan bool)
-	bc.dtypes = make(map[uint16] DataType)
 
 	nblk := new(Block)
 	nblk.Offset = 0
@@ -264,40 +290,19 @@ func (bc *BlockCache) close() error {
 	return err
 }
 
-func (bc *BlockCache) RegisterDataType(dt DataType) bool {
-	id := dt.Id()
-	if id >= BTRoot || id==BTData || id==BTUnknown || id==BTHole || isNode(id) || dt.IDLen() <= 0 {
-		return false
-	}
-
-	bc.Lock()
-	defer bc.Unlock()
-	if bc.dtypes[id]!=nil {
-		return false
-	}
-
-	bc.dtypes[id] = dt
-	return true
-}
-
-// dataType returns the application's type numbered id, or nil if there is
-// none.
-func (bc *BlockCache) dataType(id uint16) DataType {
-	bc.Lock()
-	defer bc.Unlock()
-	return bc.dtypes[id]
-}
-
 // The checksum of a block, given its raw content: header and data.
 func blockChecksum(raw []byte) uint32 {
 	c := crc32.Update(0, crcTable, raw[0:8])
 	return crc32.Update(c, crcTable, raw[BTHeaderSize:])
 }
 
-// reads a block from the disk and parses the header
-func (bc *BlockCache) readBlock(offset uint64, b *Block) error {
-	debug("BlockCache.readBlock offset %d\n", offset)
-	b.Offset = offset
+// readBlock reads the committed block that id names and checks that what
+// the disk holds there is that block: its header agrees with the ID, and
+// its checksum with its content.
+func (bc *BlockCache) readBlock(id uint64, b *Block) error {
+	debug("BlockCache.readBlock id %x\n", id)
+	offset := idOffset(id)
+	b.Offset = id
 	hdr, err := bc.dc.ReadAll(offset, BTHeaderSize)
 	if err!=nil {
 		return err
@@ -314,6 +319,10 @@ func (bc *BlockCache) readBlock(offset uint64, b *Block) error {
 	b.Length, p = gint16(p)
 	b.blktype, p = gint16(p)
 	csum, _ := gint32(p)
+	if blockID(offset, b.blktype) != id {
+		return errors.New(fmt.Sprintf("the block at offset %d, of type %x, is not the block of ID %#x", offset, b.blktype, id))
+	}
+
 	b.raw, err = bc.dc.ReadAll(offset, uint32(b.Length) + BTHeaderSize)
 	if err!=nil {
 		return err
@@ -515,7 +524,7 @@ func (bc *BlockCache) store(b *Block, live bool, blkref []uint64) error {
 	}
 
 	bc.uclast = b
-	bc.ucsize += uint32(b.Length + b.Length%2) + BTHeaderSize
+	bc.ucsize += blockSpace(b.Length)
 	b.blkref = blkref
 	if live {
 		bc.liveblocks[b.Offset] = true
@@ -618,7 +627,7 @@ func (bc *BlockCache) gc() error {
 			// remove from the cache
 			delete(bc.cache, b.Offset)
 
-			bc.ucsize -= uint32(b.Length + b.Length%2 + BTHeaderSize)
+			bc.ucsize -= blockSpace(b.Length)
 		}
 
 		b.color = CBlack
@@ -635,25 +644,17 @@ func (bc *BlockCache) mark(b *Block) error {
 	}
 
 	b.color = CWhite
-	if isNode(b.Type()) {
-		if b.blkref==nil {
-			// it is safe to access the data without locking, mark is called in the same thread as commit
+	if b.blkref==nil {
+		// it is safe to access the data without locking, mark is called in the same thread as commit
+		if isNode(b.Type()) {
 			b.blkref = nodeFiles(b.Data)
+		} else if esize := EntrySize(b.Type()); esize!=0 {
+			b.blkref = entryFiles(b.Data, esize)
 		}
-
-		for _, id := range b.blkref {
-			if err := bc.markRef(b, id); err!=nil {
-				return err
-			}
-		}
-
-		return nil
 	}
 
-	// Only the commit, in this goroutine, changes refs once the block is
-	// stored.
-	for _, r := range b.refs {
-		if err := bc.markRef(b, r.target); err!=nil {
+	for _, id := range b.blkref {
+		if err := bc.markRef(b, id); err!=nil {
 			return err
 		}
 	}
@@ -680,39 +681,22 @@ func (bc *BlockCache) markRef(b *Block, id uint64) error {
 	return bc.mark(bb)
 }
 
-// commitNode replaces the uncommitted IDs in the index node data with
-// their disk offsets. It returns false if one has none.
-func (bc *BlockCache) commitNode(data []byte) bool {
-	n := len(data) / BTEntrySize
-	for i := 0; i < n; i++ {
-		ent := data[i*BTEntrySize:(i+1)*BTEntrySize]
-		bid, _ := gint64(ent)
+// commitIDs replaces the uncommitted IDs in data with the IDs that their
+// blocks received on the disk. The data is that of an index node or of a
+// leaf of entries, and esize is the size of its entries, each of which
+// begins with an ID. It returns false if a block has received none. The
+// caller holds the block's lock.
+func (bc *BlockCache) commitIDs(data []byte, esize int) bool {
+	for ; len(data) >= esize; data = data[esize:] {
+		bid, _ := gint64(data)
 		if (bid%2) == 1 {
 			cb, err := bc.Get(bid)
 			if err!=nil || !cb.IsCommitted() {
 				return false
 			}
 
-			pint64(cb.Offset, ent)
+			pint64(cb.Offset, data)
 		}
-	}
-
-	return true
-}
-
-// commitRefs replaces the parts of uncommitted IDs that b holds with the
-// same parts of their disk offsets. It returns false if one has none.
-// The caller holds b's lock.
-func (bc *BlockCache) commitRefs(b *Block) bool {
-	enc := make([]byte, b.dt.IDLen())
-	for _, r := range b.refs {
-		cb, err := bc.Get(r.target)
-		if err!=nil || !cb.IsCommitted() {
-			return false
-		}
-
-		b.dt.EncodeID(cb.Offset, enc)
-		copy(b.Data[r.off:r.off+r.n], enc[r.skip:r.skip+r.n])
 	}
 
 	return true
@@ -770,9 +754,7 @@ again:
 
 //	debug("BlockCache.commit ucsize %d ucfirst %p\n", bc.ucsize, bc.ucfirst)
 	// the fragment must have space for at least the first block
-	minsz := uint32(bc.ucfirst.Length)
-	minsz += minsz%2 + BTHeaderSize
-	frag, err := bc.sm.AllocFragment(minsz, bc.ucsize)
+	frag, err := bc.sm.AllocFragment(blockSpace(bc.ucfirst.Length), bc.ucsize)
 	if err!=nil {
 		bc.Unlock()
 		return err
@@ -785,9 +767,8 @@ again:
 	n := uint32(0)
 	sb := bc.ucfirst
 	for b = sb; b!=nil && n<count ; b = b.ucnext {
-		m := uint32(b.Length)
-		m += m%2
-		if n+m+BTHeaderSize > count {
+		m := blockSpace(b.Length)
+		if n+m > count {
 			break
 		}
 
@@ -796,12 +777,13 @@ again:
 		// A live mark stays on the uncommitted ID: that is the ID the
 		// caller holds, and the mark keeps removeUncommitted from dropping
 		// the ucache entry that resolves it.
-		bc.ucache[b.Offset] = offset
+		id := blockID(offset, b.blktype)
+		bc.ucache[b.Offset] = id
 		delete(bc.cache, b.Offset)
-		b.Offset = offset
+		b.Offset = id
 		bc.cache[b.Offset] = b
-		offset += uint64(m) + BTHeaderSize
-		n += m + BTHeaderSize
+		offset += uint64(m)
+		n += m
 		if c1 > b.coffset {
 			c1 = b.coffset
 		}
@@ -828,23 +810,20 @@ again:
 	bc.committing = true
 	bc.Unlock()
 
-	// now call the commit callbacks (if any) and copy the data
+	// now replace the uncommitted IDs in the blocks and copy the data
 	buf := frag.Data
 	p := buf
 	for bb:=sb; bb!=b; bb = bb.ucnext {
 		// the only place where the content of a block can change
 		ok := true
-		switch {
-		case isNode(bb.Type()):
-			bb.Lock()
-			ok = bc.commitNode(bb.Data)
-			bb.coffset = bc.coffset
-			bb.Unlock()
+		esize := EntrySize(bb.Type())
+		if isNode(bb.Type()) {
+			esize = BTEntrySize
+		}
 
-		case len(bb.refs) > 0:
+		if esize!=0 {
 			bb.Lock()
-			ok = bc.commitRefs(bb)
-			bb.refs = nil
+			ok = bc.commitIDs(bb.Data, esize)
 			bb.coffset = bc.coffset
 			bb.Unlock()
 		}
@@ -856,11 +835,9 @@ again:
 			return errors.New(fmt.Sprintf("block %d refers to an uncommitted block", bb.Offset))
 		}
 
-		m := bb.Length
-		m += m%2
-		copy(p, bb.raw[0:bb.Length + BTHeaderSize])
-		pint32(blockChecksum(p[0:bb.Length + BTHeaderSize]), p[8:])
-		p = p[m+BTHeaderSize:]
+		copy(p, bb.raw[0:uint32(bb.Length) + BTHeaderSize])
+		pint32(blockChecksum(p[0:uint32(bb.Length) + BTHeaderSize]), p[8:])
+		p = p[blockSpace(bb.Length):]
 	}
 
 	err = bc.sm.CommitFragment(frag, n)
@@ -913,7 +890,7 @@ again:
 }
 
 func (bc *BlockCache) NewBlock(blktype uint16, root bool, length uint16) *Block {
-	if blktype!=BTData && !isNode(blktype) && bc.dataType(blktype)==nil {
+	if blktype!=BTData && !isNode(blktype) && EntrySize(blktype)==0 {
 		return nil
 	}
 
