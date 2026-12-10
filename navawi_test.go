@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -208,5 +209,105 @@ func TestChecksum(t *testing.T) {
 	_, err = readFile(st, root)
 	if err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Errorf("read of a damaged block: error %v", err)
+	}
+}
+
+// btTestRefs is the type of data that holds IDs, eight bytes each, one
+// after another.
+const btTestRefs = 0x4321
+
+type testRefs struct{}
+
+func (testRefs) Id() uint16                     { return btTestRefs }
+func (testRefs) IDLen() int                     { return 8 }
+func (testRefs) EncodeID(id uint64, buf []byte) { pint64(id, buf) }
+
+func (testRefs) Refs(data []byte) []int {
+	offs := make([]int, len(data)/8)
+	for i := range offs {
+		offs[i] = 8 * i
+	}
+	return offs
+}
+
+func (testRefs) DecodeID(buf []byte) uint64 {
+	id, _ := gint64(buf)
+	return id
+}
+
+// A read of a block whose IDs its commit rewrites sees the block as it
+// was before the rewrite or after it, never part way. Run it with -race
+// as well.
+func TestReadDuringCommit(t *testing.T) {
+	st, _ := newTestStore(t, 64<<20, DefaultConfig)
+	defer st.Close()
+	if !st.RegisterDataType(testRefs{}) {
+		t.Fatal("can't register the type")
+	}
+
+	var refs atomic.Uint64
+	stop := make(chan bool)
+	torn := make(chan string, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64*8)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			root := refs.Load()
+			if root == 0 {
+				continue
+			}
+
+			n, err, _ := st.Read(root, 0, buf, true)
+			if err != nil || n != len(buf) {
+				torn <- "read failed"
+				return
+			}
+
+			for p := buf[8:]; len(p) > 0; p = p[8:] {
+				if !bytes.Equal(p[:8], buf[:8]) {
+					torn <- "the copies differ"
+					return
+				}
+			}
+		}
+	}()
+
+	// Every root stays live: the reader may use any of them.
+	for i := 0; i < 200; i++ {
+		data, err := st.Write(0, 0, 0, 16, bytes.Repeat([]byte{byte(i)}, 16), BTData)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		block := make([]byte, 64*8)
+		for p := block; len(p) > 0; p = p[8:] {
+			pint64(data, p)
+		}
+
+		root, err := st.Write(0, 0, 0, len(block), block, btTestRefs)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		refs.Store(root)
+		if _, err := st.Sync(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	select {
+	case msg := <-torn:
+		t.Fatal(msg)
+	default:
 	}
 }

@@ -10,35 +10,80 @@ import (
 	"testing"
 )
 
-const btTestSuper = 0x5678
+const (
+	btTestSuper = 0x5678
+	btTestTable = 0x5679
+)
 
 var crashSeed = flag.Int64("crashseed", 1, "seed for the workload of TestCrash")
 
 // testSuper is the type of a one-block file that names the current
-// version of a data file: generation[8] root[8]. It is what an application
-// finds after a crash.
-type testSuper struct {
-	st *Store
+// version of a table file: generation[8] table[8]. It is what an
+// application finds after a crash.
+type testSuper struct{}
+
+func (testSuper) Id() uint16                     { return btTestSuper }
+func (testSuper) Refs(data []byte) []int         { return []int{8} }
+func (testSuper) IDLen() int                     { return 8 }
+func (testSuper) EncodeID(id uint64, buf []byte) { pint64(id, buf) }
+
+func (testSuper) DecodeID(buf []byte) uint64 {
+	id, _ := gint64(buf)
+	return id
 }
 
-func (testSuper) Id() uint16 {
-	return btTestSuper
+// testTable is the type of a file that names the data file in copies at
+// tableRefs, each in ten bytes of seven bits. The file is three leaves
+// long, and two of the copies lie across the boundaries of its leaves, so
+// that a commit can make one part of an ID durable and not the other.
+type testTable struct{}
+
+var tableRefs = []int{0, 505, 1020, 1526}
+
+const tableLen = 1536
+
+func (testTable) Id() uint16             { return btTestTable }
+func (testTable) Refs(data []byte) []int { return tableRefs }
+func (testTable) IDLen() int             { return 10 }
+
+func (testTable) EncodeID(id uint64, buf []byte) {
+	for i := range buf {
+		buf[i] = byte(id & 0x7f)
+		id >>= 7
+	}
 }
 
-func (testSuper) Files(data []byte) []uint64 {
-	root, _ := gint64(data[8:])
-	return []uint64{root}
+func (testTable) DecodeID(buf []byte) uint64 {
+	var id uint64
+	for i := len(buf) - 1; i >= 0; i-- {
+		id = id<<7 | uint64(buf[i]&0x7f)
+	}
+	return id
 }
 
-func (ts testSuper) Commit(data []byte) bool {
-	root, _ := gint64(data[8:])
-	id, err := ts.st.Id(root)
-	if err != nil || id%2 != 0 {
-		return false
+// tableData returns the content of a table file that names root.
+func tableData(root uint64) []byte {
+	buf := bytes.Repeat([]byte{0xee}, tableLen)
+	for _, off := range tableRefs {
+		testTable{}.EncodeID(root, buf[off:off+10])
+	}
+	return buf
+}
+
+// tableRoot returns the data file that the table file content names, or
+// an error if its copies differ.
+func tableRoot(content []byte) (uint64, error) {
+	if len(content) != tableLen {
+		return 0, fmt.Errorf("table file of %d bytes", len(content))
 	}
 
-	pint64(id, data[8:])
-	return true
+	root := testTable{}.DecodeID(content[0:10])
+	for _, off := range tableRefs {
+		if id := (testTable{}).DecodeID(content[off : off+10]); id != root {
+			return 0, fmt.Errorf("table file names %d at 0 and %d at %d", root, id, off)
+		}
+	}
+	return root, nil
 }
 
 // splice is the model of Store.Write: it returns f with the bytes from
@@ -62,18 +107,20 @@ func splice(f []byte, start, end uint64, count int, data []byte) []byte {
 	return nf
 }
 
-// crashFile is a data file and the super file that names it.
+// crashFile is a data file, the table file that names it, and the super
+// file that names the table file.
 type crashFile struct {
 	st      *Store
 	gen     uint64
 	root    uint64 // data file
+	table   uint64 // table file
 	super   uint64 // super file
 	supersz uint64
 	content []byte
 }
 
-// update replaces a range of the data file and writes a super file for the
-// new generation.
+// update replaces a range of the data file and writes a table file and a
+// super file for the new generation.
 func (f *crashFile) update(start, end uint64, count int, data []byte) error {
 	var buf [16]byte
 
@@ -83,29 +130,38 @@ func (f *crashFile) update(start, end uint64, count int, data []byte) error {
 		return err
 	}
 
+	tablesz := uint64(0)
+	if f.table != 0 {
+		tablesz = tableLen
+	}
+
+	tbuf := tableData(root)
+	table, err := st.Write(f.table, 0, tablesz, len(tbuf), tbuf, btTestTable)
+	if err != nil {
+		return err
+	}
+
 	f.gen++
 	p := pint64(f.gen, buf[:])
-	pint64(root, p)
+	pint64(table, p)
 	super, err := st.Write(f.super, 0, f.supersz, len(buf), buf[:], btTestSuper)
 	if err != nil {
 		return err
 	}
 
-	// The new super file keeps the new data file. Each old file stays
-	// live until here, because its ID was in use.
-	if f.root != 0 {
-		if err = st.Forget(f.root); err != nil {
-			return err
-		}
-	}
-
-	if f.super != 0 {
-		if err = st.Forget(f.super); err != nil {
-			return err
+	// The new super file keeps the new table file, which keeps the new
+	// data file. Each old file stays live until here, because its ID was
+	// in use.
+	for _, old := range []uint64{f.root, f.table, f.super} {
+		if old != 0 {
+			if err = st.Forget(old); err != nil {
+				return err
+			}
 		}
 	}
 
 	f.root = root
+	f.table = table
 	f.super = super
 	f.supersz = uint64(len(buf))
 	f.content = splice(f.content, start, end, count, data)
@@ -140,8 +196,8 @@ func openCrashFile(st *Store) (*crashFile, error) {
 	var buf [16]byte
 
 	f := &crashFile{st: st}
-	if !st.RegisterDataType(testSuper{st}) {
-		return nil, errors.New("can't register the super type")
+	if !st.RegisterDataType(testSuper{}) || !st.RegisterDataType(testTable{}) {
+		return nil, errors.New("can't register the test types")
 	}
 
 	super, err := st.Find(btTestSuper)
@@ -159,7 +215,16 @@ func openCrashFile(st *Store) (*crashFile, error) {
 	f.super = super
 	f.supersz = uint64(len(buf))
 	f.gen, _ = gint64(buf[:])
-	f.root, _ = gint64(buf[8:])
+	f.table, _ = gint64(buf[8:])
+	table, err := readFile(st, f.table)
+	if err != nil {
+		return nil, fmt.Errorf("generation %d, table file %d: %v", f.gen, f.table, err)
+	}
+
+	if f.root, err = tableRoot(table); err != nil {
+		return nil, fmt.Errorf("generation %d: %v", f.gen, err)
+	}
+
 	f.content, err = readFile(st, f.root)
 	if err != nil {
 		return nil, fmt.Errorf("generation %d, data file %d: %v", f.gen, f.root, err)
@@ -167,6 +232,7 @@ func openCrashFile(st *Store) (*crashFile, error) {
 
 	// The store doesn't know that the files are in use.
 	st.bc.AddLiveBlock(f.super)
+	st.bc.AddLiveBlock(f.table)
 	st.bc.AddLiveBlock(f.root)
 	return f, nil
 }

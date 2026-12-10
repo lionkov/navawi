@@ -1,0 +1,1229 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lionkov/navawi"
+	"github.com/lionkov/ninep"
+	"github.com/lionkov/ninep/clnt"
+)
+
+// A testFs serves a fresh navawi disk, in a temporary directory, to the
+// clients a test mounts.
+//
+// A client must clunk every fid it walks before the test restarts the
+// server or ends: srv releases the fids of a closed connection with
+// nothing to wait on, and that would race with the next server.
+type testFs struct {
+	t       *testing.T
+	path    string
+	disk    *crashDisk
+	version string // the dialect that mount asks for
+	clients []*clnt.Clnt
+}
+
+// A crashDisk is a disk file whose writes, once it has crashed, are lost.
+type crashDisk struct {
+	*os.File
+	crashed atomic.Bool
+}
+
+func (d *crashDisk) WriteAt(p []byte, off int64) (int, error) {
+	if d.crashed.Load() {
+		return len(p), nil
+	}
+	return d.File.WriteAt(p, off)
+}
+
+func (d *crashDisk) Sync() error {
+	if d.crashed.Load() {
+		return nil
+	}
+	return d.File.Sync()
+}
+
+const testDiskSize = 64 << 20
+
+// The store commits only when a test syncs it or closes it.
+var testConfig = func() navawi.Config {
+	conf := navawi.DefaultConfig
+	conf.Committime = 24 * time.Hour
+	return conf
+}()
+
+var dialects = []string{"9P2000.u", "9P2000.L"}
+
+func newTestFs(t *testing.T, version string) *testFs {
+	t.Helper()
+	tf := &testFs{t: t, path: filepath.Join(t.TempDir(), "disk"), version: version}
+	f, err := os.Create(tf.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(testDiskSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := navawi.FormatDisk(f, testDiskSize, navawi.DefaultConfig.Segmentsz); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	tf.start()
+	t.Cleanup(tf.stop)
+	return tf
+}
+
+// eachDialect runs test on a fresh server once for each dialect.
+func eachDialect(t *testing.T, test func(t *testing.T, tf *testFs, c *clnt.Clnt)) {
+	for _, v := range dialects {
+		t.Run(v, func(t *testing.T) {
+			tf := newTestFs(t, v)
+			test(t, tf, tf.mount())
+		})
+	}
+}
+
+func (tf *testFs) start() {
+	tf.t.Helper()
+	f, err := os.OpenFile(tf.path, os.O_RDWR, 0)
+	if err != nil {
+		tf.t.Fatal(err)
+	}
+	tf.disk = &crashDisk{File: f}
+	if err := setup(tf.disk, testConfig); err != nil {
+		tf.t.Fatal(err)
+	}
+}
+
+func (tf *testFs) unmount() {
+	for _, c := range tf.clients {
+		c.Clunk(c.Root)
+		c.Unmount()
+	}
+	tf.clients = nil
+}
+
+// stop disconnects the clients and closes the store, which commits it.
+func (tf *testFs) stop() {
+	tf.unmount()
+	if store != nil {
+		if err := store.Close(); err != nil {
+			tf.t.Error(err)
+		}
+	}
+	tf.reset()
+}
+
+func (tf *testFs) reset() {
+	store = nil
+	fs = nil
+	super = Super{}
+}
+
+// restart stops the server and serves the disk again, as after an exit,
+// and mounts a client.
+func (tf *testFs) restart() *clnt.Clnt {
+	tf.t.Helper()
+	tf.stop()
+	tf.start()
+	return tf.mount()
+}
+
+// crash loses every write the disk has not yet been asked to make, and
+// serves the disk again, as after a crash, and mounts a client. The store
+// that crashed is left as it is; it commits nothing more on its own.
+func (tf *testFs) crash() *clnt.Clnt {
+	tf.t.Helper()
+	tf.disk.crashed.Store(true)
+	tf.unmount()
+	tf.reset()
+	tf.start()
+	return tf.mount()
+}
+
+// mount connects a client that asks for the testFs's dialect.
+func (tf *testFs) mount() *clnt.Clnt {
+	tf.t.Helper()
+	sc, cc := net.Pipe()
+	fs.NewConn(sc)
+	user := ninep.OsUsers.Uid2User(os.Geteuid())
+	c, err := clnt.MountConnVersion(cc, "", 8192, user, tf.version)
+	if err != nil {
+		tf.t.Fatal(err)
+	}
+	if c.Dotl != (tf.version == "9P2000.L") {
+		tf.t.Fatalf("asked for %s, got 9P2000.L %v", tf.version, c.Dotl)
+	}
+	tf.clients = append(tf.clients, c)
+	return c
+}
+
+// syncStore commits everything the store holds, twice: the second commit,
+// which has nothing to write, lets the store drop the uncommitted IDs
+// that nothing holds.
+func syncStore(t *testing.T) {
+	t.Helper()
+	for i := 0; i < 2; i++ {
+		if err := syncFs(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func errno(err error) uint32 {
+	var e *ninep.Error
+	if errors.As(err, &e) {
+		return e.Errornum
+	}
+	return 0
+}
+
+// writeFile creates the file path, or truncates it if it exists, and
+// writes data to it.
+func writeFile(t *testing.T, c *clnt.Clnt, path string, data []byte) {
+	t.Helper()
+	if err := tryWriteFile(c, path, data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func tryWriteFile(c *clnt.Clnt, path string, data []byte) error {
+	f, err := c.FCreate(path, 0644, ninep.OWRITE)
+	if errno(err) == ninep.EEXIST {
+		f, err = c.FOpen(path, ninep.OWRITE|ninep.OTRUNC)
+	}
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	if len(data) > 0 {
+		if _, err := f.Writen(data, 0); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func readFile(t *testing.T, c *clnt.Clnt, path string) []byte {
+	t.Helper()
+	data, err := tryReadFile(c, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func tryReadFile(c *clnt.Clnt, path string) ([]byte, error) {
+	f, err := c.FOpen(path, ninep.OREAD)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	var data []byte
+	buf := make([]byte, 8192)
+	for off := int64(0); ; {
+		n, err := f.ReadAt(buf, off)
+		data = append(data, buf[:n]...)
+		off += int64(n)
+		if err == io.EOF || (err == nil && n == 0) {
+			return data, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", path, err)
+		}
+	}
+}
+
+func mkdir(t *testing.T, c *clnt.Clnt, path string) {
+	t.Helper()
+	f, err := c.FCreate(path, ninep.DMDIR|0755, ninep.OREAD)
+	if err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	f.Close()
+}
+
+func stat(t *testing.T, c *clnt.Clnt, path string) *ninep.Dir {
+	t.Helper()
+	d, err := c.FStat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return d
+}
+
+// list returns the sorted names in the directory path.
+func list(t *testing.T, c *clnt.Clnt, path string) []string {
+	t.Helper()
+	names, err := tryList(c, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func tryList(c *clnt.Clnt, path string) ([]string, error) {
+	f, err := c.FOpen(path, ninep.OREAD)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	dirs, err := f.Readdir(0)
+	if err != nil && err != io.EOF {
+		return nil, fmt.Errorf("readdir %s: %w", path, err)
+	}
+	var names []string
+	for _, d := range dirs {
+		names = append(names, d.Name)
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// mustWalk walks to path; the fid is clunked when the test ends.
+func mustWalk(t *testing.T, c *clnt.Clnt, path string) *clnt.Fid {
+	t.Helper()
+	fid, err := c.FWalk(path)
+	if err != nil {
+		t.Fatalf("walk %s: %v", path, err)
+	}
+	t.Cleanup(func() { c.Clunk(fid) })
+	return fid
+}
+
+// mustOpen opens path, with 9P2000.L's flags or 9P2000's mode as the
+// client speaks; the file is closed when the test ends.
+func mustOpen(t *testing.T, c *clnt.Clnt, path string, mode uint8) *clnt.File {
+	t.Helper()
+	f, err := c.FOpen(path, mode)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+func TestOpenTrunc(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", []byte("hello world"))
+		writeFile(t, c, "/a", []byte("replaced"))
+		if got := readFile(t, c, "/a"); string(got) != "replaced" {
+			t.Fatalf("after truncating open: %q", got)
+		}
+		if n := stat(t, c, "/a").Length; n != 8 {
+			t.Fatalf("length %d, want 8", n)
+		}
+	})
+}
+
+// A walk whose newfid is its fid moves the fid's reference from the file
+// it starts at to the file it ends at.
+func TestWalkSameFid(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", nil)
+
+		before := atomic.LoadInt32(&super.root.ref)
+		fid := c.FidAlloc()
+		if _, err := c.Walk(c.Root, fid, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Walk(fid, fid, []string{"a"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Walk(fid, fid, []string{"nonexistent"}); err == nil {
+			t.Fatal("walk to a missing file succeeded")
+		}
+		c.Clunk(fid)
+		if after := atomic.LoadInt32(&super.root.ref); after != before {
+			t.Fatalf("root's references: %d before the walks, %d after", before, after)
+		}
+	})
+}
+
+// ".." walks to the parent, and stays at the root.
+func TestWalkDotDot(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		mkdir(t, c, "/d")
+		fid := mustWalk(t, c, "/")
+		root := stat(t, c, "/").Qid
+		for _, names := range [][]string{{".."}, {"d", ".."}, {"d", ".", "..", ".."}} {
+			nfid := c.FidAlloc()
+			qids, err := c.Walk(fid, nfid, names)
+			if err != nil {
+				t.Fatalf("walk %q: %v", names, err)
+			}
+			c.Clunk(nfid)
+			if q := qids[len(qids)-1]; q != root {
+				t.Fatalf("walk %q ends at %+v, not the root %+v", names, q, root)
+			}
+		}
+	})
+}
+
+func TestMkdir(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		mkdir(t, c, "/d")
+		writeFile(t, c, "/d/f", []byte("in d"))
+		mkdir(t, c, "/d/e")
+		if got := list(t, c, "/d"); strings.Join(got, " ") != "e f" {
+			t.Fatalf("/d holds %q", got)
+		}
+
+		c = tf.restart()
+		if got := readFile(t, c, "/d/f"); string(got) != "in d" {
+			t.Fatalf("after restart /d/f holds %q", got)
+		}
+		if d := stat(t, c, "/d/e"); d.Mode&ninep.DMDIR == 0 {
+			t.Fatalf("/d/e is not a directory: %+v", d)
+		}
+	})
+}
+
+func TestRmdirNotEmpty(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		mkdir(t, c, "/d")
+		writeFile(t, c, "/d/f", nil)
+		if err := c.FRemove("/d"); errno(err) != ninep.ENOTEMPTY {
+			t.Fatalf("removing a full directory: %v", err)
+		}
+		if got := list(t, c, "/d"); len(got) != 1 {
+			t.Fatalf("/d holds %q", got)
+		}
+		if err := c.FRemove("/d/f"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.FRemove("/d"); err != nil {
+			t.Fatalf("removing an empty directory: %v", err)
+		}
+		if got := list(t, c, "/"); len(got) != 0 {
+			t.Fatalf("/ holds %q", got)
+		}
+	})
+}
+
+// A file removed while open stays readable and writable through its fid.
+func TestRemoveOpen(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", []byte("before"))
+		f := mustOpen(t, c, "/a", ninep.ORDWR)
+		if err := c.FRemove("/a"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.FStat("/a"); errno(err) != ninep.ENOENT {
+			t.Fatalf("stat of a removed file: %v", err)
+		}
+		syncStore(t)
+		if _, err := f.Writen([]byte("after!"), 0); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 6)
+		if _, err := f.Readn(buf, 0); err != nil || string(buf) != "after!" {
+			t.Fatalf("read %q, %v", buf, err)
+		}
+	})
+}
+
+// A file stays readable and writable after the commits that follow its
+// last clunk.
+func TestReopenAfterCommit(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", []byte("first"))
+		syncStore(t)
+		if got := readFile(t, c, "/a"); string(got) != "first" {
+			t.Fatalf("read %q", got)
+		}
+		writeFile(t, c, "/a", []byte("second"))
+		syncStore(t)
+		if got := readFile(t, c, "/a"); string(got) != "second" {
+			t.Fatalf("read %q", got)
+		}
+		c = tf.restart()
+		if got := readFile(t, c, "/a"); string(got) != "second" {
+			t.Fatalf("after restart: %q", got)
+		}
+	})
+}
+
+// A listing larger than one read comes out whole.
+func TestListLarge(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		var want []string
+		for i := 0; i < 300; i++ {
+			n := fmt.Sprintf("file-%03d", i)
+			writeFile(t, c, "/"+n, nil)
+			want = append(want, n)
+		}
+		if got := list(t, c, "/"); strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Fatalf("listed %d names: %q", len(got), got)
+		}
+	})
+}
+
+// Lookups find files whose entries are longer than the directory reads
+// a lookup makes. The names differ in length, so that a binary search's
+// midpoints fall anywhere in an entry.
+func TestLongNames(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		var names []string
+		for i := 0; i < 40; i++ {
+			n := fmt.Sprintf("%03d-%s", i, strings.Repeat("x", 10+i*37%200))
+			writeFile(t, c, "/"+n, []byte(n[:3]))
+			names = append(names, n)
+		}
+		c = tf.restart()
+		for _, n := range names {
+			if got := readFile(t, c, "/"+n); string(got) != n[:3] {
+				t.Fatalf("%s holds %q", n[:3], got)
+			}
+		}
+		if got := list(t, c, "/"); len(got) != len(names) {
+			t.Fatalf("listed %d names, want %d", len(got), len(names))
+		}
+	})
+}
+
+// A write sets the mtime to the present.
+func TestWriteMtime(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", []byte("x"))
+		fid := mustWalk(t, c, "/a")
+		if c.Dotl {
+			sa := &ninep.SetAttr{Valid: ninep.SAMTIME | ninep.SAMTIMESET, Mtime: ninep.Timespec{Sec: 1000}}
+			if err := c.Setattr(fid, sa); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			d := ninep.NewWstatDir()
+			d.Mtime = 1000
+			if err := c.Wstat(fid, d); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if m := stat(t, c, "/a").Mtime; m != 1000 {
+			t.Fatalf("mtime %d, want 1000", m)
+		}
+
+		f := mustOpen(t, c, "/a", ninep.OWRITE)
+		if _, err := f.Writen([]byte("y"), 1); err != nil {
+			t.Fatal(err)
+		}
+		if m := stat(t, c, "/a").Mtime; m < uint32(time.Now().Unix()-60) {
+			t.Fatalf("mtime %d after a write", m)
+		}
+	})
+}
+
+// A write to a file opened to append goes to its end.
+func TestAppend(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		writeFile(t, c, "/a", []byte("abc"))
+		f := mustOpen(t, c, "/a", ninep.OWRITE|ninep.OAPPEND)
+		if _, err := f.Writen([]byte("def"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, c, "/a"); string(got) != "abcdef" {
+			t.Fatalf("read %q", got)
+		}
+	})
+}
+
+// A directory many leaves long keeps every entry across commits and a
+// restart.
+func TestBigDirectory(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		const n = 1500
+		mkdir(t, c, "/d")
+		for i := 0; i < n; i++ {
+			writeFile(t, c, fmt.Sprintf("/d/file-%04d", i), []byte{byte(i)})
+			if i%500 == 0 {
+				syncStore(t)
+			}
+		}
+		if size, err := store.Size(super.root.children["d"].Root); err != nil || size <= uint64(testConfig.Maxdatablocksz) {
+			t.Fatalf("directory of %d bytes, %v; want more than a leaf", size, err)
+		}
+
+		c = tf.restart()
+		if got := list(t, c, "/d"); len(got) != n {
+			t.Fatalf("listed %d names, want %d", len(got), n)
+		}
+		for _, i := range []int{0, 777, n - 1} {
+			if got := readFile(t, c, fmt.Sprintf("/d/file-%04d", i)); !bytes.Equal(got, []byte{byte(i)}) {
+				t.Fatalf("file-%04d holds %v", i, got)
+			}
+		}
+		if err := c.FRemove("/d/file-0777"); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, c, "/d/file-0777x", []byte("new"))
+		c = tf.restart()
+		if got := list(t, c, "/d"); len(got) != n {
+			t.Fatalf("listed %d names, want %d", len(got), n)
+		}
+	})
+}
+
+// After the client syncs a file, a crash loses nothing written before.
+func TestSyncSurvivesCrash(t *testing.T) {
+	eachDialect(t, func(t *testing.T, tf *testFs, c *clnt.Clnt) {
+		mkdir(t, c, "/d")
+		writeFile(t, c, "/d/a", []byte("synced"))
+		f, err := c.FOpen("/d/a", ninep.OREAD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.FSync(f.Fid()); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		writeFile(t, c, "/d/b", []byte("not synced"))
+
+		c = tf.crash()
+		if got := readFile(t, c, "/d/a"); string(got) != "synced" {
+			t.Fatalf("after the crash /d/a holds %q", got)
+		}
+		// Nothing commits without a sync here, so the crash is real.
+		if _, err := c.FStat("/d/b"); errno(err) != ninep.ENOENT {
+			t.Fatalf("after the crash /d/b: %v", err)
+		}
+	})
+}
+
+// A Twstat that changes only the mode leaves the owner and group alone;
+// one that changes the owner sets the owner, not the group.
+func TestWstatOwner(t *testing.T) {
+	tf := newTestFs(t, "9P2000.u")
+	c := tf.mount()
+	writeFile(t, c, "/a", nil)
+	d0 := stat(t, c, "/a")
+
+	fid := mustWalk(t, c, "/a")
+	d := ninep.NewWstatDir()
+	d.Mode = 0600
+	if err := c.Wstat(fid, d); err != nil {
+		t.Fatal(err)
+	}
+	d1 := stat(t, c, "/a")
+	if d1.Mode != 0600 || d1.Uid != d0.Uid || d1.Uidnum != d0.Uidnum || d1.Gid != d0.Gid || d1.Gidnum != d0.Gidnum {
+		t.Fatalf("chmod: before %+v, after %+v", d0, d1)
+	}
+
+	d = ninep.NewWstatDir()
+	d.Uidnum = d0.Uidnum
+	if err := c.Wstat(fid, d); err != nil {
+		t.Fatal(err)
+	}
+	d2 := stat(t, c, "/a")
+	if d2.Uid != d0.Uid || d2.Uidnum != d0.Uidnum || d2.Gidnum != d0.Gidnum {
+		t.Fatalf("chown: before %+v, after %+v", d0, d2)
+	}
+}
+
+// A Twstat rename moves an entry past its neighbours in the sorted
+// directory, and refuses a name the directory has.
+func TestRenameWstat(t *testing.T) {
+	tf := newTestFs(t, "9P2000.u")
+	c := tf.mount()
+	for _, n := range []string{"a", "c", "e"} {
+		writeFile(t, c, "/"+n, []byte(n))
+	}
+	if err := c.Rename(mustWalk(t, c, "/a"), "d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rename(mustWalk(t, c, "/e"), "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rename(mustWalk(t, c, "/b"), "c"); errno(err) != ninep.EEXIST {
+		t.Fatalf("rename onto an existing name: %v", err)
+	}
+	check := func() {
+		t.Helper()
+		if got := list(t, c, "/"); strings.Join(got, " ") != "b c d" {
+			t.Fatalf("/ holds %q", got)
+		}
+		for n, want := range map[string]string{"b": "e", "c": "c", "d": "a"} {
+			if got := readFile(t, c, "/"+n); string(got) != want {
+				t.Fatalf("/%s holds %q, want %q", n, got, want)
+			}
+		}
+	}
+	check()
+	c = tf.restart()
+	check()
+}
+
+// Getattr reports what the file is; Setattr changes it.
+func TestDotlAttr(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	writeFile(t, c, "/a", []byte("12345"))
+	mkdir(t, c, "/d")
+	uid := uint32(os.Geteuid())
+
+	a, err := c.Getattr(mustWalk(t, c, "/a"), ninep.GAALL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Mode != ninep.SIFREG|0644 || a.Size != 5 || a.Uid != uid || a.Nlink != 1 || a.Valid&ninep.GABASIC != ninep.GABASIC {
+		t.Fatalf("file: %+v", a)
+	}
+	a, err = c.Getattr(mustWalk(t, c, "/d"), ninep.GAALL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Mode != ninep.SIFDIR|0755 {
+		t.Fatalf("directory: %+v", a)
+	}
+
+	fid := mustWalk(t, c, "/a")
+	sa := &ninep.SetAttr{
+		Valid: ninep.SAMODE | ninep.SAUID | ninep.SAGID | ninep.SASIZE | ninep.SAMTIME | ninep.SAMTIMESET,
+		Mode:  ninep.SISUID | 0700, Uid: 1234, Gid: 5678, Size: 2,
+		Mtime: ninep.Timespec{Sec: 2000},
+	}
+	if err := c.Setattr(fid, sa); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		a, err := c.Getattr(mustWalk(t, c, "/a"), ninep.GAALL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Mode != ninep.SIFREG|ninep.SISUID|0700 || a.Uid != 1234 || a.Gid != 5678 || a.Size != 2 || a.Mtime.Sec != 2000 {
+			t.Fatalf("after setattr: %+v", a)
+		}
+		if got := readFile(t, c, "/a"); string(got) != "12" {
+			t.Fatalf("after truncation: %q", got)
+		}
+	}
+	check()
+	c = tf.restart()
+	check()
+}
+
+// Rename and Renameat move files between directories and replace what
+// rename(2) replaces.
+func TestDotlRename(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	for _, d := range []string{"/x", "/y", "/y/full", "/y/empty", "/x/sub"} {
+		mkdir(t, c, d)
+	}
+	for _, f := range []string{"/x/a", "/x/b", "/x/c", "/y/a", "/y/full/f"} {
+		writeFile(t, c, f, []byte(f))
+	}
+	x, y := mustWalk(t, c, "/x"), mustWalk(t, c, "/y")
+
+	// To another directory, replacing a file there.
+	if err := c.Renameat(x, "a", y, "a"); err != nil {
+		t.Fatal(err)
+	}
+	// Within a directory, past a neighbour.
+	if err := c.Lrename(mustWalk(t, c, "/x/b"), x, "d"); err != nil {
+		t.Fatal(err)
+	}
+	// A directory onto an empty directory.
+	if err := c.Renameat(x, "sub", y, "empty"); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []struct {
+		olddir *clnt.Fid
+		old    string
+		newdir *clnt.Fid
+		new    string
+		errno  uint32
+	}{
+		{x, "c", y, "full", ninep.EISDIR},
+		{y, "empty", y, "a", ninep.ENOTDIR},
+		{y, "empty", y, "full", ninep.ENOTEMPTY},
+		{c.Root, "y", y, "inside", ninep.EINVAL},
+		{x, "missing", y, "z", ninep.ENOENT},
+	} {
+		if err := c.Renameat(r.olddir, r.old, r.newdir, r.new); errno(err) != r.errno {
+			t.Fatalf("rename %s to %s: %v, want errno %d", r.old, r.new, err, r.errno)
+		}
+	}
+
+	check := func() {
+		t.Helper()
+		want := map[string]string{"/x": "c d", "/y": "a empty full", "/y/empty": "", "/y/full": "f"}
+		for d, names := range want {
+			if got := strings.Join(list(t, c, d), " "); got != names {
+				t.Fatalf("%s holds %q, want %q", d, got, names)
+			}
+		}
+		for f, data := range map[string]string{"/y/a": "/x/a", "/x/d": "/x/b", "/x/c": "/x/c", "/y/full/f": "/y/full/f"} {
+			if got := readFile(t, c, f); string(got) != data {
+				t.Fatalf("%s holds %q, want %q", f, got, data)
+			}
+		}
+	}
+	check()
+	c = tf.restart()
+	check()
+}
+
+func TestDotlUnlinkat(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	mkdir(t, c, "/d")
+	writeFile(t, c, "/f", nil)
+	root := c.Root
+	if err := c.Unlinkat(root, "d", 0); errno(err) != ninep.EISDIR {
+		t.Fatalf("unlink of a directory: %v", err)
+	}
+	if err := c.Unlinkat(root, "f", ninep.ATREMOVEDIR); errno(err) != ninep.ENOTDIR {
+		t.Fatalf("rmdir of a file: %v", err)
+	}
+	if err := c.Unlinkat(root, "d", ninep.ATREMOVEDIR); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Unlinkat(root, "f", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(t, c, "/"); len(got) != 0 {
+		t.Fatalf("/ holds %q", got)
+	}
+}
+
+func TestDotlSpecialFiles(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	if _, err := c.Symlink(c.Root, "link", "some/target", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Mknod(c.Root, "null", ninep.SIFCHR|0666, 1, 3, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Mknod(c.Root, "fifo", ninep.SIFIFO|0600, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Link(c.Root, mustWalk(t, c, "/fifo"), "hard"); errno(err) != ninep.EPERM {
+		t.Fatalf("link: %v", err)
+	}
+
+	check := func() {
+		t.Helper()
+		link := mustWalk(t, c, "/link")
+		if target, err := c.Readlink(link); err != nil || target != "some/target" {
+			t.Fatalf("readlink: %q, %v", target, err)
+		}
+		if a, err := c.Getattr(link, ninep.GAALL); err != nil || a.Mode != ninep.SIFLNK|0777 || a.Size != 11 {
+			t.Fatalf("symlink: %+v, %v", a, err)
+		}
+		if a, err := c.Getattr(mustWalk(t, c, "/null"), ninep.GAALL); err != nil || a.Mode != ninep.SIFCHR|0666 || a.Rdev != ninep.LinuxDev(1, 3) {
+			t.Fatalf("device: %+v, %v", a, err)
+		}
+		if a, err := c.Getattr(mustWalk(t, c, "/fifo"), ninep.GAALL); err != nil || a.Mode != ninep.SIFIFO|0600 {
+			t.Fatalf("fifo: %+v, %v", a, err)
+		}
+		if _, err := c.Readlink(mustWalk(t, c, "/fifo")); errno(err) != ninep.EINVAL {
+			t.Fatalf("readlink of a fifo: %v", err)
+		}
+	}
+	check()
+	c = tf.restart()
+	check()
+}
+
+// Treaddir gives ".", "..", and the files, and resumes from any entry's
+// offset.
+func TestDotlReaddir(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	mkdir(t, c, "/d")
+	for i := 0; i < 50; i++ {
+		writeFile(t, c, fmt.Sprintf("/d/f%02d", i), nil)
+	}
+	f := mustOpen(t, c, "/d", ninep.OREAD)
+	all, err := c.Readdir(f.Fid(), 0, 8192)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 52 || all[0].Name != "." || all[1].Name != ".." || all[2].Name != "f00" {
+		t.Fatalf("readdir gave %d entries, first %+v", len(all), all[:3])
+	}
+	if all[1].Qid != stat(t, c, "/").Qid || all[1].Type != ninep.DTDIR || all[2].Type != ninep.DTREG {
+		t.Fatalf("entries %+v", all[:3])
+	}
+
+	// Small reads, each resuming after an entry of the one before.
+	var names []string
+	for off := uint64(0); ; {
+		ents, err := c.Readdir(f.Fid(), off, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ents) == 0 {
+			break
+		}
+		names = append(names, ents[0].Name)
+		off = ents[0].Offset
+	}
+	if len(names) != len(all) {
+		t.Fatalf("resumed listing gave %d entries, want %d", len(names), len(all))
+	}
+}
+
+func TestDotlMisc(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	writeFile(t, c, "/a", nil)
+	st, err := c.Statfs(c.Root)
+	if err != nil || st.Type != v9fsMagic {
+		t.Fatalf("statfs: %+v, %v", st, err)
+	}
+	if _, err := c.Getxattr(mustWalk(t, c, "/a"), "user.x"); errno(err) != ninep.EOPNOTSUPP {
+		t.Fatalf("getxattr: %v", err)
+	}
+	if err := c.Setxattr(mustWalk(t, c, "/a"), "user.x", []byte("v"), 0); errno(err) != ninep.EOPNOTSUPP {
+		t.Fatalf("setxattr: %v", err)
+	}
+}
+
+// Record locks conflict between owners, not within one, and go with the
+// owner's connection.
+func TestDotlLocks(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c1 := tf.mount()
+	c2 := tf.mount()
+	writeFile(t, c1, "/a", nil)
+	f1, err := c1.FOpen("/a", ninep.ORDWR) // closed below, with its connection
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := mustOpen(t, c2, "/a", ninep.ORDWR)
+
+	lock := func(c *clnt.Clnt, f *clnt.File, typ uint8, start, length uint64, proc uint32, want uint8) {
+		t.Helper()
+		lk := &ninep.Lock{Type: typ, Start: start, Length: length, ProcID: proc, ClientID: "client"}
+		status, err := c.Llock(f.Fid(), lk)
+		if err != nil || status != want {
+			t.Fatalf("lock type %d [%d,+%d) by %d: status %d, %v; want %d", typ, start, length, proc, status, err, want)
+		}
+	}
+
+	lock(c1, f1, ninep.LTWRLCK, 0, 100, 1, ninep.LSSUCCESS)
+	lock(c2, f2, ninep.LTRDLCK, 50, 10, 2, ninep.LSBLOCKED)
+	lock(c2, f2, ninep.LTWRLCK, 100, 0, 2, ninep.LSSUCCESS) // [100, end)
+	lock(c1, f1, ninep.LTWRLCK, 10, 20, 1, ninep.LSSUCCESS) // its own
+
+	lk, err := c2.Getlock(f2.Fid(), &ninep.Lock{Type: ninep.LTWRLCK, Start: 0, Length: 0, ProcID: 2, ClientID: "client"})
+	if err != nil || lk.Type != ninep.LTWRLCK || lk.ProcID != 1 || lk.Start != 0 {
+		t.Fatalf("getlock: %+v, %v", lk, err)
+	}
+
+	// Releasing the middle of a lock keeps its ends.
+	lock(c1, f1, ninep.LTUNLCK, 40, 20, 1, ninep.LSSUCCESS)
+	lock(c2, f2, ninep.LTRDLCK, 45, 10, 2, ninep.LSSUCCESS)
+	lock(c2, f2, ninep.LTRDLCK, 30, 1, 2, ninep.LSBLOCKED)
+
+	// A read lock is shared.
+	lock(c1, f1, ninep.LTRDLCK, 45, 5, 1, ninep.LSSUCCESS)
+
+	// The first client's locks go when its connection does.
+	f1.Close()
+	c1.Clunk(c1.Root)
+	c1.Unmount()
+	tf.clients = tf.clients[1:]
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lk := &ninep.Lock{Type: ninep.LTWRLCK, Start: 0, Length: 40, ProcID: 2, ClientID: "client"}
+		status, err := c2.Llock(f2.Fid(), lk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status == ninep.LSSUCCESS {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the locks of a closed connection stay")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A root that a read holds stays readable when a write replaces it and
+// the store commits, until the read releases it.
+func TestReadHoldsRoot(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	writeFile(t, c, "/a", []byte("old"))
+	treeLock.RLock()
+	f := super.root.children["a"]
+	old := f.Root
+	treeLock.RUnlock()
+
+	hold(old) // as Read does
+	writeFile(t, c, "/a", []byte("new"))
+	syncStore(t)
+	buf := make([]byte, 3)
+	if _, err, _ := store.Read(old, 0, buf, true); err != nil || string(buf) != "old" {
+		t.Fatalf("held root: %q, %v", buf, err)
+	}
+
+	release(old)
+	syncStore(t)
+	if _, err, _ := store.Read(old, 0, buf, true); err == nil {
+		t.Fatal("a released root is still kept")
+	}
+}
+
+// Clients of both dialects work on the tree at once, while the store
+// commits. Run it with -race.
+func TestConcurrent(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	mkdir(t, tf.mount(), "/shared")
+	const workers, rounds = 4, 30
+
+	var wg sync.WaitGroup
+	stop, stopped := make(chan bool), make(chan bool)
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if err := syncFs(); err != nil {
+					t.Error(err)
+					return
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	for w := 0; w < workers; w++ {
+		tf.version = dialects[w%2]
+		c := tf.mount()
+		wg.Add(1)
+		go func(w int, c *clnt.Clnt) {
+			defer wg.Done()
+			dir := fmt.Sprintf("/w%d", w)
+			f, err := c.FCreate(dir, ninep.DMDIR|0755, ninep.OREAD)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			f.Close()
+			for i := 0; i < rounds; i++ {
+				name := fmt.Sprintf("%s/f%d", dir, i)
+				data := []byte(strings.Repeat(name, 100))
+				if err := tryWriteFile(c, name, data); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := tryReadFile(c, name); err != nil || !bytes.Equal(got, data) {
+					t.Errorf("%s: read %d bytes, %v", name, len(got), err)
+					return
+				}
+				if _, err := tryList(c, "/shared"); err != nil {
+					t.Error(err)
+					return
+				}
+				if i%2 == 0 {
+					if err := renameFile(c, dir, fmt.Sprintf("f%d", i), fmt.Sprintf("g%d", i)); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if i%3 == 0 {
+					if err := tryWriteFile(c, fmt.Sprintf("/shared/w%d-%d", w, i), data); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+		}(w, c)
+	}
+	wg.Wait()
+	close(stop)
+	<-stopped
+	if t.Failed() {
+		return
+	}
+
+	tf.version = "9P2000.L"
+	c := tf.restart()
+	for w := 0; w < workers; w++ {
+		got := list(t, c, fmt.Sprintf("/w%d", w))
+		if len(got) != rounds {
+			t.Fatalf("/w%d holds %d files: %q", w, len(got), got)
+		}
+	}
+	if got := list(t, c, "/shared"); len(got) != workers*((rounds+2)/3) {
+		t.Fatalf("/shared holds %d files", len(got))
+	}
+}
+
+// renameFile renames the file old in the directory dir to new, as the
+// client's dialect does.
+func renameFile(c *clnt.Clnt, dir, old, new string) error {
+	fid, err := c.FWalk(dir + "/" + old)
+	if err != nil {
+		return err
+	}
+	defer c.Clunk(fid)
+	if !c.Dotl {
+		return c.Rename(fid, new)
+	}
+
+	dfid, err := c.FWalk(dir)
+	if err != nil {
+		return err
+	}
+	defer c.Clunk(dfid)
+	return c.Lrename(fid, dfid, new)
+}
+
+// Writes, reads and changes of the mode of one file run at once. Run it
+// with -race.
+func TestConcurrentSameFile(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	cw, cr, cm := tf.mount(), tf.mount(), tf.mount()
+	writeFile(t, cw, "/a", nil)
+	const rounds = 100
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		f, err := cw.FOpen("/a", ninep.OWRITE|ninep.OAPPEND)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		for i := 0; i < rounds; i++ {
+			if _, err := f.Writen([]byte("x"), 0); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < rounds; i++ {
+			if _, err := tryReadFile(cr, "/a"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		fid, err := cm.FWalk("/a")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer cm.Clunk(fid)
+		for i := 0; i < rounds; i++ {
+			if err := cm.Setattr(fid, &ninep.SetAttr{Valid: ninep.SAMODE, Mode: uint32(0600 + i%2)}); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	if got := readFile(t, cr, "/a"); len(got) != rounds {
+		t.Fatalf("read %d bytes, want %d", len(got), rounds)
+	}
+}
+
+// An entry decodes to what was encoded, whatever bytes its fields hold.
+func TestEntryEncoding(t *testing.T) {
+	var fi FileInfo
+	fi.Qid = ninep.Qid{Type: 0, Version: 1, Path: 7}
+	fi.Mode = 0644
+	fi.Mtime = 0x60000000
+	fi.Name, fi.Uid, fi.Gid, fi.Muid = "name", "u", "g", "u"
+	fi.Uidnum, fi.Gidnum, fi.Muidnum = 0xFFFFFFFE, 0xFFFFFFFF, 1000
+	fi.Root = 0x10
+
+	entry, err := encodeFileInfo(&fi, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := bytes.IndexByte(entry[1:], 0xFF); i >= 0 {
+		t.Fatalf("encoded entry holds a start marker at %d: %x", i+1, entry)
+	}
+
+	// A root ID with 0xFF bytes changes no byte of the entry but its own.
+	fi2 := fi
+	fi2.Root = 0xFFFE01FF
+	entry2, err := encodeFileInfo(&fi2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := len(entry) - idLen
+	if !bytes.Equal(entry2[:tail], entry[:tail]) || bytes.ContainsAny(entry2[tail:], "\xfe\xff") {
+		t.Fatalf("entries for roots %#x and %#x: %x, %x", fi.Root, fi2.Root, entry, entry2)
+	}
+	decodeEntry(entry)
+	var got FileInfo
+	decodeFileInfo(entry, &got)
+	if got.Dir != fi.Dir || got.Root != fi.Root {
+		t.Fatalf("decoded %+v, encoded %+v", got, fi)
+	}
+
+	// Eight 0xFF bytes in a row would make a bits byte a start marker.
+	fi.Uidnum, fi.Gidnum = 0xFFFFFFFF, 0xFFFFFFFF
+	if _, err := encodeFileInfo(&fi, nil); err != errNoEncoding {
+		t.Fatalf("encoding an entry the encoding cannot hold: %v", err)
+	}
+}
+
+// The data types report where the root IDs lie in the data navafs writes,
+// and decode them to what was encoded.
+func TestRefs(t *testing.T) {
+	var data []byte
+	var roots []uint64
+	for i := 0; i < 5; i++ {
+		var fi FileInfo
+		fi.Name = strings.Repeat("n", i*20+1)
+		fi.Mtime = 0x60FFFE00
+		fi.Root = uint64(0x1FF) << (8 * i)
+		entry, err := encodeFileInfo(&fi, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(data, entry...)
+		roots = append(roots, fi.Root)
+	}
+
+	offs := btdirentry.Refs(data)
+	if len(offs) != len(roots) {
+		t.Fatalf("Refs gave %d offsets for %d entries", len(offs), len(roots))
+	}
+	for i, off := range offs {
+		if id := btdirentry.DecodeID(data[off : off+idLen]); id != roots[i] {
+			t.Fatalf("entry %d names %#x, want %#x", i, id, roots[i])
+		}
+	}
+
+	var fi FileInfo
+	fi.Qid = ninep.Qid{Type: ninep.QTDIR, Version: 1, Path: 1}
+	fi.Mode = ninep.DMDIR | 0755
+	fi.Root = 0x1FF
+	entry, _ := encodeFileInfo(&fi, nil)
+	super := append(entry, make([]byte, 8)...)
+	offs = btsuper.Refs(super)
+	if len(offs) != 1 || btsuper.DecodeID(super[offs[0]:offs[0]+idLen]) != fi.Root {
+		t.Fatalf("super refers to %v", offs)
+	}
+}

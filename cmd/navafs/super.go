@@ -1,8 +1,7 @@
 package main
 
 import (
-	"fmt"
-        "github.com/lionkov/go9p/p"
+	"github.com/lionkov/ninep"
 	"github.com/lionkov/navawi"
 	"sync"
 	"sync/atomic"
@@ -10,7 +9,8 @@ import (
 )
 
 type Super struct {
-	// block layout: rootentry 0xFF nextpath[8]
+	// block layout: the root directory's entry, encoded as in a
+	// directory, then nextpath[8]
 	sync.Mutex
 	id       uint64 // id of the super file
 	root     *File
@@ -27,6 +27,8 @@ func NextPath() uint64 {
 	return atomic.AddUint64(&super.nextpath, 1)
 }
 
+// ReadSuper reads the latest super file. It returns syscall.ENOENT if the
+// store holds none.
 func ReadSuper() error {
 	var err error
 
@@ -46,36 +48,45 @@ func ReadSuper() error {
 		return err
 	}
 
-	super.root = new(File)
-	decodeFileInfo(buf, &super.root.FileInfo)
-	super.root.Ref()
-	super.nextpath, _ = gint64(buf[super.blocksz-8:])
-	fmt.Printf("Root file %p\n", super.root)
+	if len(buf) < 8 {
+		return errBadEntry
+	}
 
-	fmt.Printf("Super block %d found, root %d nextpath %d\n", super.id, super.root.Root, super.nextpath)
+	entry := buf[0 : len(buf)-8]
+	decodeEntry(entry)
+	if err := checkEntry(entry); err != nil {
+		return err
+	}
+
+	super.root = new(File)
+	decodeFileInfo(entry, &super.root.FileInfo)
+	super.root.Ref()
+	super.nextpath, _ = gint64(buf[len(buf)-8:])
 	return nil
 }
 
+// UpdateSuper writes a super file that names the root directory as it is
+// now. Its caller holds treeLock exclusively.
 func UpdateSuper() error {
 	super.Lock()
+	defer super.Unlock()
 
-	// need to make this more efficient...
-	sz := sizeFileInfo(&super.root.FileInfo)
-	data := make([]byte, sz+8)
-	encodeFileInfo(&super.root.FileInfo, data)
-	pint64(super.nextpath, data[sz:])
-	//	fmt.Printf("UpdateSuper: root %d %v\n", super.root.Root, data)
-	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, BTSuper)
+	entry, err := encodeFileInfo(&super.root.FileInfo, nil)
 	if err != nil {
-		super.Unlock()
-		return nil
+		return err
 	}
 
-	fmt.Printf("UpdateSuper: new super %d root %d\n", id, super.root.Root)
-	store.Forget(super.id)
+	data := make([]byte, len(entry)+8)
+	copy(data, entry)
+	pint64(atomic.LoadUint64(&super.nextpath), data[len(entry):])
+	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, BTSuper)
+	if err != nil {
+		return err
+	}
+
+	forget(super.id)
 	super.id = id
 	super.blocksz = uint64(len(data))
-	super.Unlock()
 	return nil
 }
 
@@ -84,8 +95,8 @@ func CreateSuper() error {
 	super.blocksz = 0
 	super.nextpath = 1
 	root := new(File)
-	root.Mode = p.DMDIR | 0777
-	root.Qid.Type = p.QTDIR
+	root.Mode = ninep.DMDIR | 0777
+	root.Qid.Type = ninep.QTDIR
 	root.Qid.Path = NextPath()
 	root.Uid = fs.user.Name()
 	root.Uidnum = uint32(fs.user.Id())
@@ -98,7 +109,6 @@ func CreateSuper() error {
 	root.Mtime = uint32(time.Now().Unix())
 	root.Root = 0
 	root.Ref()
-	fmt.Printf("Root file %p\n", root)
 	super.root = root
 
 	return UpdateSuper()
@@ -108,25 +118,12 @@ func (btSuper) Id() uint16 {
 	return BTSuper
 }
 
-// We write whole entries, so blocks should contain only whole entries
-func (btSuper) Files(data []byte) []uint64 {
-	bs := make([]uint64, 1)
-	bs[0], _ = gint64(data[len(data)-16:])
-
-	fmt.Printf("btSuper.Files id %d\n", bs[0])
-	return bs
+// The super file holds the root directory's entry, then nextpath; the
+// entry's root ID ends idLen bytes before nextpath.
+func (btSuper) Refs(data []byte) []int {
+	return []int{len(data) - 8 - idLen}
 }
 
-func (btSuper) Commit(data []byte) bool {
-	id, _ := gint64(data[len(data)-16:])
-	fmt.Printf("btSuper.Commit id %d\n", id)
-	newid, err := store.Id(id)
-	if err != nil {
-		fmt.Printf("btSuper.Commit: id %d root %d Error %v\n", id, super.root.Root, err)
-		return false
-	}
-
-	fmt.Printf("btSuper.Commit: data %p replace %d -> %d\n", data, id, newid)
-	pint64(newid, data[len(data)-16:])
-	return true
-}
+func (btSuper) IDLen() int                     { return idLen }
+func (btSuper) EncodeID(id uint64, buf []byte) { encodeID(id, buf) }
+func (btSuper) DecodeID(buf []byte) uint64     { return decodeID(buf) }

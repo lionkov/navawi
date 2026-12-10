@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-        "github.com/lionkov/go9p/p"
+	"github.com/lionkov/ninep"
 	"io"
 	"syscall"
 )
@@ -16,7 +16,7 @@ const (
 )
 
 type FileInfo struct {
-	p.Dir
+	ninep.Dir
 
 	Root        uint64 // id of the file
 	entryOffset uint64 // offset in the parent file
@@ -38,9 +38,12 @@ type FileInfo struct {
 //	Uidnum[4]
 //	Gidnum[4]
 //	Muidnum[4]
-//	Root[8]
+//	Root[10], seven bits a byte
 
 var startMarker = []byte{0xFF}
+
+var errBadEntry = errors.New("bad directory entry")
+var errNoEncoding = errors.New("file attributes cannot be encoded")
 
 // read forward starting from the specified offset until we reach the start marker
 // of the next entry
@@ -111,7 +114,6 @@ func findEntry(dir, offset uint64) (uint64, []byte, error) {
 	var pos int
 	var buf []byte
 
-	fmt.Printf("findEntry offset %d\n", offset)
 	// read forward until we find 0xFF
 	for {
 		if buf == nil {
@@ -135,18 +137,21 @@ func findEntry(dir, offset uint64) (uint64, []byte, error) {
 		}
 
 		if m := bytes.IndexByte(buf[pos:], 0xFF); m >= 0 {
-			buf = buf[0:m]
+			buf = buf[0 : pos+m]
 			break
 		}
 	}
 
-	fmt.Printf("findEntry: read forward %d bytes\n", len(buf))
 	// read backward until we find 0xFF
 L:
 	for {
 		size := DirEntrySize * 2
 		if int64(offset)-int64(size) < 0 {
 			size = int(offset)
+		}
+
+		if size == 0 {
+			return 0, nil, errBadEntry
 		}
 
 		tbuf := make([]byte, len(buf)+size)
@@ -171,14 +176,18 @@ L:
 		}
 	}
 
-	fmt.Printf("findEntry: read backward to offset %d len %d\n", offset, len(buf))
 	return offset, buf, nil
 }
 
 // Encode file entry by replacing all 0xFF and 0xFE bytes with 0xFE, remembering
 // the last bit for each occurance in the first four bytes of the array. First
 // byte is always 0xFF
-func encodeEntry(data []byte) {
+//
+// The three bytes hold at most 24 occurances, and none of them may be 0xFF,
+// which would read as the start of an entry. An entry that breaks either
+// rule cannot be encoded: encodeEntry returns errNoEncoding, and data is
+// left neither encoded nor as it was.
+func encodeEntry(data []byte) error {
 	bits := 0
 	nbits := 0
 	for i := len(data) - 1; i > 3; i-- {
@@ -195,22 +204,26 @@ func encodeEntry(data []byte) {
 	}
 
 	if nbits > 24 {
-		fmt.Printf("too many 0xFx bytes while encoding\n")
+		return errNoEncoding
 	}
 
 	data[0] = 0xFF
 	data[1] = uint8(bits)
 	data[2] = uint8(bits >> 8)
 	data[3] = uint8(bits >> 16)
+	if data[1] == 0xFF || data[2] == 0xFF || data[3] == 0xFF {
+		return errNoEncoding
+	}
+
+	return nil
 }
 
 // Opposite of encodeEntry
 // Decode file entry by restoring the occurances of 0xFF and 0xFE, using the data
 // in the first four bytes of the array. First byte should always be 0xFF
 func decodeEntry(data []byte) {
-	fmt.Printf("decodeEntry len %d\n", len(data))
 	bits := uint32(data[1]) | (uint32(data[2]) << 8) | (uint32(data[3]) << 16)
-	for i := 0; i < len(data); i++ {
+	for i := 4; i < len(data); i++ {
 		if data[i] == 0xFE {
 			if bits&1 == 1 {
 				data[i] = 0xFF
@@ -243,7 +256,6 @@ func bsearchEntry(dir uint64, name string) (uint64, []byte, error) {
 	}
 
 	for b < t {
-		fmt.Printf("bsearchEntry: b %d e %d\n", b, t)
 		n = (b + t) / 2
 		offset, entry, err = findEntry(dir, n)
 		if err != nil {
@@ -251,8 +263,11 @@ func bsearchEntry(dir uint64, name string) (uint64, []byte, error) {
 		}
 
 		decodeEntry(entry)
+		if err := checkEntry(entry); err != nil {
+			return 0, nil, err
+		}
+
 		ename := entryName(entry)
-		fmt.Printf("bsearchEntry: compare ename %s (%d) to %s less %v\n", ename, offset, name, ename < name)
 		if ename == name {
 			return offset, entry, nil
 		} else if ename < name {
@@ -263,7 +278,6 @@ func bsearchEntry(dir uint64, name string) (uint64, []byte, error) {
 		}
 	}
 
-	fmt.Printf("bsearchEntry: return %d\n", offset)
 	return offset, nil, nil
 }
 
@@ -293,12 +307,14 @@ func sizeFileInfo(fi *FileInfo) uint32 {
 		4 + // Uidnum[4]
 		4 + // Gidnum[4]
 		4 + // Muidnum[4]
-		8 // Root[8]
+		idLen // Root[10]
 
 	return uint32(sz)
 }
 
-func encodeFileInfo(fi *FileInfo, buf []byte) ([]byte, int) {
+// encodeFileInfo returns fi encoded as a directory entry, in buf if it is
+// not nil, or errNoEncoding if fi's bytes defeat the encoding.
+func encodeFileInfo(fi *FileInfo, buf []byte) ([]byte, error) {
 	sz := sizeFileInfo(fi)
 	name := []byte(fi.Name)
 	uid := []byte(fi.Uid)
@@ -324,10 +340,14 @@ func encodeFileInfo(fi *FileInfo, buf []byte) ([]byte, int) {
 	p = pint32(fi.Uidnum, p)
 	p = pint32(fi.Gidnum, p)
 	p = pint32(fi.Muidnum, p)
-	p = pint64(fi.Root, p)
+	encodeID(fi.Root, p)
 
-	encodeEntry(buf[0:sz])
-	return buf, int(sz)
+	buf = buf[0:sz]
+	if err := encodeEntry(buf); err != nil {
+		return nil, err
+	}
+
+	return buf, nil
 }
 
 func gstr(buf []byte) (string, []byte) {
@@ -352,61 +372,10 @@ func decodeFileInfo(entry []byte, fi *FileInfo) []byte {
 	fi.Uidnum, p = gint32(p)
 	fi.Gidnum, p = gint32(p)
 	fi.Muidnum, p = gint32(p)
-	fi.Root, p = gint64(p)
+	fi.Root = decodeID(p)
+	p = p[idLen:]
 
 	return p
-}
-
-func CreateEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
-	offset, data, err := bsearchEntry(dir, fi.Name)
-	if err != nil {
-		return 0, err
-	}
-
-	if data != nil {
-		return 0, syscall.EEXIST
-	}
-
-	entry, _ := encodeFileInfo(fi, nil)
-	dir, err = store.Write(dir, offset, offset, len(entry), entry, BTDirEntry)
-	fi.entryOffset = offset
-	fi.entrySize = uint64(len(entry))
-	return dir, err
-}
-
-func RemoveEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
-	return store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
-}
-
-// uses fi.entryOffset and fi.entrySize to decide which entry to modify
-// returns the new size in fi.entrySize
-func ModifyEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
-	newentry, _ := encodeFileInfo(fi, nil)
-	dir, err = store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, len(newentry), newentry, BTDirEntry)
-	fi.entrySize = uint64(len(newentry))
-	return dir, err
-}
-
-func RenameEntry(dir uint64, fi *FileInfo) (newdir uint64, err error) {
-	offset, entry, err := bsearchEntry(dir, fi.Name)
-	if err != nil {
-		return 0, err
-	}
-
-	if entry != nil {
-		return 0, syscall.EEXIST
-	}
-
-	// remove the entry from the old offset
-	newdir, err = store.Write(dir, fi.entryOffset, fi.entryOffset+fi.entrySize, 0, nil, 0)
-	if err != nil {
-		return 0, err
-	}
-
-	// insert it at the new offset
-	newentry, _ := encodeFileInfo(fi, nil)
-	newdir, err = store.Write(newdir, offset, offset, len(newentry), newentry, BTDirEntry)
-	return newdir, err
 }
 
 func FindEntry(dir uint64, name string) (fi *FileInfo, err error) {
@@ -423,9 +392,89 @@ func FindEntry(dir uint64, name string) (fi *FileInfo, err error) {
 	decodeFileInfo(entry, fi)
 	fi.entryOffset = offset
 	fi.entrySize = uint64(len(entry))
-	//	fmt.Printf("FindEntry: root %d\n", fi.Root)
 
 	return fi, nil
+}
+
+// checkEntry returns errBadEntry unless the decoded entry is exactly as
+// long as its fields say, so that decoding it stays within it.
+func checkEntry(entry []byte) error {
+	n := 33 // marker and bits, Qid, Mode, Mtime, Length
+	for i := 0; i < 5; i++ { // Name, Uid, Gid, Muid, Ext
+		if len(entry) < n+2 {
+			return errBadEntry
+		}
+
+		sz, _ := gint16(entry[n:])
+		n += 2 + int(sz)
+	}
+
+	if len(entry) != n+12+idLen { // Uidnum, Gidnum, Muidnum, Root
+		return errBadEntry
+	}
+
+	return nil
+}
+
+// readDir returns the entries of the directory file dir, in order.
+func readDir(dir uint64) ([]FileInfo, error) {
+	size, err := store.Size(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	buf := make([]byte, size)
+	n, err, _ := store.Read(dir, 0, buf, true)
+	if err != nil {
+		return nil, err
+	}
+
+	if uint64(n) != size {
+		return nil, errors.New("short read")
+	}
+
+	var fis []FileInfo
+	for len(buf) > 0 {
+		n := bytes.IndexByte(buf[1:], 0xFF) + 1
+		if n == 0 {
+			n = len(buf)
+		}
+
+		entry := buf[0:n]
+		decodeEntry(entry)
+		if err := checkEntry(entry); err != nil {
+			return nil, err
+		}
+
+		var fi FileInfo
+		decodeFileInfo(entry, &fi)
+		fis = append(fis, fi)
+		buf = buf[n:]
+	}
+
+	return fis, nil
+}
+
+// The root ID at the end of an entry takes idLen bytes of seven bits each,
+// low bits first. None of its bytes is 0xFE or 0xFF, so the encoding of
+// an entry leaves it alone, and the store can rewrite it in place, as it
+// does when it commits the entry.
+const idLen = 10
+
+func encodeID(id uint64, buf []byte) {
+	for i := 0; i < idLen; i++ {
+		buf[i] = byte(id & 0x7f)
+		id >>= 7
+	}
+}
+
+func decodeID(buf []byte) uint64 {
+	var id uint64
+	for i := idLen - 1; i >= 0; i-- {
+		id = id<<7 | uint64(buf[i]&0x7f)
+	}
+
+	return id
 }
 
 type btDirEntry int
@@ -436,68 +485,27 @@ func (btDirEntry) Id() uint16 {
 	return BTDirEntry
 }
 
-// We write whole entries, so blocks should contain only whole entries
-func (btDirEntry) Files(data []byte) []uint64 {
-	var bs []uint64
+// Refs returns the offsets of the root IDs in data, which holds whole
+// entries: an ID ends each entry.
+func (btDirEntry) Refs(data []byte) []int {
+	var offs []int
 
-	if len(data) == 0 {
-		return make([]uint64, 0)
-	}
-
-	fmt.Printf("btDirEntry.Files data %p\n", data)
-	for len(data) > 4 {
-		fmt.Printf("btDirEntry.Files len(data) %d %v\n", len(data), data)
-		n := bytes.IndexByte(data[4:], 0xFF)
-		if n < 0 {
-			n = len(data)
-		} else {
-			n += 4
+	for start := 0; start < len(data); {
+		end := len(data)
+		if n := bytes.IndexByte(data[start+1:], 0xFF); n >= 0 {
+			end = start + 1 + n
 		}
 
-		//		fmt.Printf("btDirEntry.Files: n %d remaining data: %v\n", n, data)
-		entry := data[0:n]
-		decodeEntry(entry)
-		id, _ := gint64(entry[len(entry)-8:])
-		encodeEntry(entry)
-		bs = append(bs, id)
-		data = data[n:]
+		offs = append(offs, end-idLen)
+		start = end
 	}
 
-	//	fmt.Printf("btDirEntry.Files: %v\n", bs)
-	return bs
+	return offs
 }
 
-func (btDirEntry) Commit(data []byte) bool {
-	if len(data) == 0 {
-		return true
-	}
-
-	fmt.Printf("btDirEntry.Commit: data %p\n", data)
-	for len(data) > 4 {
-		n := bytes.IndexByte(data[4:], 0xFF)
-		if n < 0 {
-			n = len(data)
-		} else {
-			n += 4
-		}
-
-		entry := data[0:n]
-		decodeEntry(entry)
-		id, _ := gint64(entry[len(entry)-8:])
-		newid, err := store.Id(id)
-		if err != nil {
-			fmt.Printf("btDirEntry.Commit: Error %v\n", err)
-			return false
-		}
-
-		fmt.Printf("btDirEntry.Commit: replace %d -> %d\n", id, newid)
-		pint64(newid, entry[len(entry)-8:])
-		encodeEntry(entry)
-		data = data[n:]
-	}
-
-	return true
-}
+func (btDirEntry) IDLen() int                     { return idLen }
+func (btDirEntry) EncodeID(id uint64, buf []byte) { encodeID(id, buf) }
+func (btDirEntry) DecodeID(buf []byte) uint64     { return decodeID(buf) }
 
 func gint8(buf []byte) (uint8, []byte) { return buf[0], buf[1:len(buf)] }
 

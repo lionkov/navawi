@@ -89,7 +89,6 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 		return nil, err
 	}
 
-	s.initBtree()
 	return s, nil
 }
 

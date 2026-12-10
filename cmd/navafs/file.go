@@ -1,273 +1,581 @@
 package main
 
 import (
-	"fmt"
-        "github.com/lionkov/go9p/p"
 	"github.com/lionkov/navawi"
-	"syscall"
+	"github.com/lionkov/ninep"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
+// Locking.
+//
+// treeLock guards the file tree: the FileInfo, dir, children and removed
+// fields of every File, and the super. A change takes it exclusively; a
+// lookup, a listing or a stat takes it shared, and so may read a
+// directory's file from the store under it.
+//
+// cacheLock guards the children maps from the lookups that add to them
+// while they hold treeLock shared.
+//
+// A File's wlock serializes the changes of its data, so that a write can
+// splice the file's tree without holding treeLock. Only wlock's holder
+// changes the file's Root and Length, so it may read them without
+// treeLock.
+//
+// The locks are taken in the order wlock, treeLock, cacheLock, lockMu.
+var treeLock sync.RWMutex
+var cacheLock sync.Mutex
+
+// A File is a file or directory of the tree.
+//
+// Its Root is 0, a committed ID, or an uncommitted ID that the File keeps
+// live. A File stays in its directory's children until it is removed, so
+// the uncommitted ID in a directory entry always belongs to a File in
+// memory, and lookup never makes a File from one.
 type File struct {
-	sync.Mutex
 	FileInfo
-	err   error
-	wlock sync.Mutex
-	dir   *File
-	ref   int32
-
-	next, prev *File            // next sibling
-	children   map[string]*File // list of children, if directory
+	dir      *File            // the directory that holds the file; nil for the root
+	children map[string]*File // the files of a directory looked up so far
+	removed  bool             // the file is no longer in its directory
+	ref      int32            // the fids that stand for the file
+	wlock    sync.Mutex
+	records  []record // POSIX record locks; guarded by lockMu
 }
 
-func (dir *File) Find(name string) (*File, error) {
-	var fi *FileInfo
+// An owner is the user and group that a new file is given.
+type owner struct {
+	uid, gid       string
+	uidnum, gidnum uint32
+}
 
-	dir.wlock.Lock()
+func (f *File) isDir() bool {
+	// A file's type never changes, so its Qid.Type needs no lock.
+	return f.Qid.Type&ninep.QTDIR != 0
+}
+
+// lookup returns the file name in the directory dir; "." is dir itself and
+// ".." its parent. The caller holds treeLock, shared or exclusive.
+func (dir *File) lookup(name string) (*File, error) {
+	if !dir.isDir() {
+		return nil, syscall.ENOTDIR
+	}
+
+	switch name {
+	case ".":
+		return dir, nil
+	case "..":
+		if dir.dir == nil {
+			return dir, nil
+		}
+		return dir.dir, nil
+	}
+
+	cacheLock.Lock()
 	f := dir.children[name]
+	cacheLock.Unlock()
 	if f != nil {
-		f.Ref()
-		dir.wlock.Unlock()
-		return f, f.err
+		return f, nil
 	}
 
-	f = new(File)
-	f.dir = dir
-	if dir.children == nil {
-		dir.children = make(map[string]*File)
+	if dir.removed {
+		return nil, syscall.ENOENT
 	}
 
-	dir.children[name] = f
-	fi, f.err = FindEntry(dir.Root, name)
-	if f.err == nil {
-		f.FileInfo = *fi
-	}
-
-	f.Ref()
-	dir.wlock.Unlock()
-	return f, f.err
-}
-
-func (f *File) Remove() error {
-	dir := f.dir
-
-	dir.wlock.Lock()
-	if f.err != nil {
-		dir.Unlock()
-		return f.err
-	}
-
-	newroot, err := RemoveEntry(dir.Root, &f.FileInfo)
+	fi, err := FindEntry(dir.Root, name)
 	if err != nil {
-		dir.wlock.Unlock()
-		return err
+		return nil, err
 	}
-	store.Forget(dir.Root)
-	dir.Root = newroot
 
-	// remove the file from the children map
-	delete(dir.children, f.Name)
-
-	// update offsets for all files
-	offset := f.entryOffset
-	size := f.entrySize
-	for _, c := range dir.children {
-		if c.entryOffset > offset {
-			c.entryOffset -= size
+	cacheLock.Lock()
+	defer cacheLock.Unlock()
+	if f = dir.children[name]; f == nil {
+		f = &File{FileInfo: *fi, dir: dir}
+		if dir.children == nil {
+			dir.children = make(map[string]*File)
 		}
-	}
-	dir.wlock.Unlock()
-
-	return dir.update()
-}
-
-func (dir *File) Create(name string, mode uint32, uid p.User, gid p.Group, ext string) (*File, error) {
-	path := NextPath()
-	dir.wlock.Lock()
-	f := dir.children[name]
-	if f != nil {
-		if f.err == nil || f.err != syscall.ENOENT {
-			err := f.err
-			dir.wlock.Unlock()
-			if err == nil {
-				err = syscall.EEXIST
-			}
-
-			return nil, err
-		}
+		dir.children[name] = f
 	}
 
-	f = new(File)
-	f.Qid.Type = uint8(mode >> 24)
-	f.Path = path
-	f.Version = 1
-	f.Mode = mode
-	f.Mtime = uint32(time.Now().Unix())
-	f.Length = 0
-	f.Name = name
-	f.Uid = uid.Name()
-	f.Gid = gid.Name()
-	f.Muid = uid.Name()
-	f.Ext = ext
-	f.Uidnum = uint32(uid.Id())
-	f.Gidnum = uint32(gid.Id())
-	f.Muidnum = uint32(uid.Id())
-	f.Root = 0
-	f.dir = dir
-	f.Ref()
-
-	newroot, err := CreateEntry(dir.Root, &f.FileInfo)
-	f.err = err
-	if dir.children == nil {
-		dir.children = make(map[string]*File)
-	}
-
-	dir.children[name] = f
-	if err != nil {
-		// we got an error, return it
-		dir.wlock.Unlock()
-		return f, f.err
-	}
-
-	// create succeeded, update the offsets
-	store.Forget(dir.Root)
-	dir.Root = newroot
-	for _, c := range dir.children {
-		if c != f && c.entryOffset >= f.entryOffset {
-			c.entryOffset += f.entrySize
-		}
-	}
-	dir.wlock.Unlock()
-	return f, dir.update()
+	return f, nil
 }
 
 func (f *File) Ref() {
-	fmt.Printf("File.Ref %p\n", f)
-	if f == nil {
-		return
-	}
-
 	atomic.AddInt32(&f.ref, 1)
 }
 
+// Unref drops a fid's reference to f. The last reference to a removed
+// file forgets its root.
 func (f *File) Unref() {
-	fmt.Printf("File.Unref %p\n", f)
-	if f == nil {
-		return
-	}
-
 	if atomic.AddInt32(&f.ref, -1) > 0 {
 		return
 	}
 
-	fmt.Printf("File.Unref %p destroyed\n", f)
-	store.Forget(f.Root)
+	treeLock.RLock()
+	removed := f.removed
+	treeLock.RUnlock()
+	if !removed {
+		return
+	}
+
+	treeLock.Lock()
+	if atomic.LoadInt32(&f.ref) == 0 {
+		f.release()
+	}
+	treeLock.Unlock()
 }
 
-func (f *File) Read(offset uint64, buf []byte) (int, error) {
-	f.Lock()
-	root := f.Root
-	f.Unlock()
+// release forgets the root of a removed file that no fid stands for. The
+// caller holds treeLock exclusively.
+func (f *File) release() {
+	forget(f.Root)
+	f.Root = 0
+}
 
-	count, err, _ := store.Read(root, offset, buf, false)
-	fmt.Printf("File.Read count %d error %v\n", count, err)
+// Read reads the file's data at offset into buf.
+func (f *File) Read(offset uint64, buf []byte) (int, error) {
+	treeLock.RLock()
+	root := f.Root
+	hold(root)
+	treeLock.RUnlock()
+
+	count, err, _ := store.Read(root, offset, buf, true)
+	release(root)
 	return count, err
 }
 
-func (f *File) Write(offset uint64, buf []byte) (int, error) {
+// Write writes data at offset, or at the end of the file if appending.
+func (f *File) Write(offset uint64, data []byte, appending bool) (int, error) {
 	f.wlock.Lock()
-	newroot, err := store.Write(f.Root, offset, offset+uint64(len(buf)), len(buf), buf, navawi.BTData)
+	defer f.wlock.Unlock()
+
+	if appending {
+		offset = f.Length
+	}
+
+	end := offset + uint64(len(data))
+	root, err := store.Write(f.Root, offset, end, len(data), data, navawi.BTData)
 	if err != nil {
-		f.wlock.Unlock()
-		return 0, err
-	}
-	store.Forget(f.Root)
-	f.Root = newroot
-	f.Length, err = store.Size(f.Root)
-	fmt.Printf("File.Write new size %d\n", f.Length)
-	f.wlock.Unlock()
-	if err!=nil {
 		return 0, err
 	}
 
-	err = f.update()
+	treeLock.Lock()
+	old := f.Root
+	f.Root = root
+	if end > f.Length {
+		f.Length = end
+	}
+	f.touch()
+	err = f.propagate()
+	treeLock.Unlock()
+	forget(old)
+	if err != nil {
+		return 0, err
+	}
 
-	return len(buf), err
+	return len(data), nil
 }
 
-func (f *File) Wstat(fi *FileInfo) error {
-	var newdir uint64
+// setSize truncates the file, or extends it with a hole, to size.
+func (f *File) setSize(size uint64) error {
+	if f.isDir() {
+		return syscall.EISDIR
+	}
+
+	f.wlock.Lock()
+	defer f.wlock.Unlock()
+
+	root := f.Root
 	var err error
-
-	if fi.Length != f.Length {
-		if fi.Length > f.Length {
-			newroot, err := store.Write(f.Root, f.Length, f.Length, int(fi.Length-f.Length), nil, navawi.BTData)
-			if err != nil {
-				return err
-			}
-			fi.Root = newroot
-		} else {
-			newroot, err := store.Write(f.Root, fi.Length, f.Length, 0, nil, navawi.BTData)
-			if err != nil {
-				return err
-			}
-
-			store.Forget(fi.Root)
-			fi.Root = newroot
-		}
-
-		f.Length = fi.Length
+	switch {
+	case size < f.Length:
+		root, err = store.Write(f.Root, size, f.Length, 0, nil, navawi.BTData)
+	case size > f.Length:
+		root, err = store.Write(f.Root, f.Length, f.Length, int(size-f.Length), nil, navawi.BTData)
 	}
-
-	f.dir.wlock.Lock()
-	if fi.Name != f.Name {
-		newdir, err = RenameEntry(f.dir.Root, fi)
-		if err == nil {
-			delete(f.dir.children, f.Name)
-			f.dir.children[fi.Name] = f
-		}
-	} else {
-		newdir, err = ModifyEntry(f.dir.Root, fi)
-	}
-
-	if err == nil {
-		store.Forget(f.dir.Root)
-		f.dir.Root = newdir
-	}
-	f.dir.wlock.Unlock()
-
 	if err != nil {
 		return err
 	}
 
-	err = f.dir.update()
-	if err != nil {
-		return err
+	treeLock.Lock()
+	old := f.Root
+	f.Root = root
+	f.Length = size
+	f.touch()
+	err = f.propagate()
+	treeLock.Unlock()
+	if old != root {
+		forget(old)
 	}
 
-	f.wlock.Lock()
-	f.FileInfo = *fi
-	f.wlock.Unlock()
-	return nil
+	return err
 }
 
-// updates the file entry up to the super
-func (f *File) update() error {
-	for d := f.dir; d != nil; f, d = d, d.dir {
-		d.wlock.Lock()
-		fmt.Printf("File %s new root %d\n", f.Name, f.Root)
-		newroot, err := ModifyEntry(d.Root, &f.FileInfo)
-		if err != nil {
-			d.wlock.Unlock()
-			return err
-		}
+// touch records a change of f's data now. The caller holds treeLock
+// exclusively.
+func (f *File) touch() {
+	f.Mtime = uint32(time.Now().Unix())
+	f.Qid.Version++
+}
 
-		store.Forget(d.Root)
-		d.Root = newroot
-		d.wlock.Unlock()
+// propagate stores f's FileInfo in its entry, and each directory's in its
+// parent's, then writes the super. The caller holds treeLock exclusively.
+func (f *File) propagate() error {
+	if err := f.storeEntries(); err != nil {
+		return err
 	}
 
 	return UpdateSuper()
+}
+
+// storeEntries stores f's FileInfo in its entry, and each directory's in
+// its parent's, up to the root, whose FileInfo the super holds. The
+// caller holds treeLock exclusively.
+func (f *File) storeEntries() error {
+	if f.removed {
+		return nil
+	}
+
+	for d := f.dir; d != nil; f, d = d, d.dir {
+		if err := d.rewrite(f); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// splice replaces the oldsize bytes at off in the directory's file with
+// entry, and moves the entries of the directory's cached files that
+// follow them. The caller holds treeLock exclusively.
+func (dir *File) splice(off, oldsize uint64, entry []byte) error {
+	delta := int64(len(entry)) - int64(oldsize)
+	root, err := store.Write(dir.Root, off, off+oldsize, len(entry), entry, BTDirEntry)
+	if err != nil {
+		return err
+	}
+
+	forget(dir.Root)
+	dir.Root = root
+	if delta != 0 {
+		for _, c := range dir.children {
+			if c.entryOffset >= off+oldsize {
+				c.entryOffset = uint64(int64(c.entryOffset) + delta)
+			}
+		}
+	}
+
+	return nil
+}
+
+// insert adds the entry of f, which no directory holds, to dir. The
+// caller holds treeLock exclusively.
+func (dir *File) insert(f *File) error {
+	off, entry, err := bsearchEntry(dir.Root, f.Name)
+	if err != nil {
+		return err
+	}
+
+	if entry != nil {
+		return syscall.EEXIST
+	}
+
+	data, err := encodeFileInfo(&f.FileInfo, nil)
+	if err != nil {
+		return err
+	}
+
+	if err := dir.splice(off, 0, data); err != nil {
+		return err
+	}
+
+	f.entryOffset = off
+	f.entrySize = uint64(len(data))
+	f.dir = dir
+	if dir.children == nil {
+		dir.children = make(map[string]*File)
+	}
+	dir.children[f.Name] = f
+	dir.Mtime = uint32(time.Now().Unix())
+	return nil
+}
+
+// unlink removes the entry of f from dir. The caller holds treeLock
+// exclusively.
+func (dir *File) unlink(f *File) error {
+	if err := dir.splice(f.entryOffset, f.entrySize, nil); err != nil {
+		return err
+	}
+
+	delete(dir.children, f.Name)
+	dir.Mtime = uint32(time.Now().Unix())
+	return nil
+}
+
+// rewrite stores the FileInfo of f in its entry in dir. The caller holds
+// treeLock exclusively.
+func (dir *File) rewrite(f *File) error {
+	data, err := encodeFileInfo(&f.FileInfo, nil)
+	if err != nil {
+		return err
+	}
+
+	if err := dir.splice(f.entryOffset, f.entrySize, data); err != nil {
+		return err
+	}
+
+	f.entrySize = uint64(len(data))
+	return nil
+}
+
+// empty reports whether the directory holds no files. The caller holds
+// treeLock.
+func (dir *File) empty() (bool, error) {
+	size, err := store.Size(dir.Root)
+	return size == 0, err
+}
+
+// create makes the file name in dir with the mode, which holds the file's
+// type, and the extension of 9P2000.u, and returns it. The caller holds
+// treeLock exclusively.
+func (dir *File) create(name string, mode uint32, ext string, o owner) (*File, error) {
+	if !dir.isDir() {
+		return nil, syscall.ENOTDIR
+	}
+
+	if dir.removed {
+		return nil, syscall.ENOENT
+	}
+
+	f := new(File)
+	f.Qid.Type = uint8(mode >> 24)
+	f.Qid.Version = 1
+	f.Qid.Path = NextPath()
+	f.Mode = mode
+	f.Mtime = uint32(time.Now().Unix())
+	f.Name = name
+	f.Uid, f.Gid, f.Muid = o.uid, o.gid, o.uid
+	f.Uidnum, f.Gidnum, f.Muidnum = o.uidnum, o.gidnum, o.uidnum
+	f.Ext = ext
+	if mode&ninep.DMSYMLINK != 0 {
+		f.Length = uint64(len(ext))
+	}
+
+	if err := dir.insert(f); err != nil {
+		return nil, err
+	}
+
+	if err := dir.propagate(); err != nil {
+		return nil, err
+	}
+
+	return f, nil
+}
+
+// remove removes f from its directory. A directory must be empty. The
+// caller holds treeLock exclusively.
+func (f *File) remove() error {
+	dir := f.dir
+	switch {
+	case dir == nil:
+		return syscall.EBUSY
+	case f.removed:
+		return syscall.ENOENT
+	}
+
+	if f.isDir() {
+		empty, err := f.empty()
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return syscall.ENOTEMPTY
+		}
+	}
+
+	if err := dir.unlink(f); err != nil {
+		return err
+	}
+
+	f.removed = true
+	if atomic.LoadInt32(&f.ref) == 0 {
+		f.release()
+	}
+
+	return dir.propagate()
+}
+
+// rename moves f to the directory newdir under name. If newdir holds a
+// file of that name, rename replaces it, as rename(2) does, if replace is
+// true, and otherwise fails, as a 9P2000 rename does. The caller holds
+// treeLock exclusively.
+func (f *File) rename(newdir *File, name string, replace bool) error {
+	olddir := f.dir
+	switch {
+	case olddir == nil:
+		return syscall.EBUSY
+	case f.removed || newdir.removed:
+		return syscall.ENOENT
+	case !newdir.isDir():
+		return syscall.ENOTDIR
+	case olddir == newdir && name == f.Name:
+		return nil
+	}
+
+	// A directory cannot move into itself or below.
+	if f.isDir() {
+		for d := newdir; d != nil; d = d.dir {
+			if d == f {
+				return syscall.EINVAL
+			}
+		}
+	}
+
+	// Check everything that can fail before changing anything.
+	target, err := newdir.lookup(name)
+	switch {
+	case err == nil && !replace:
+		return syscall.EEXIST
+	case err == nil:
+		if err := f.canReplace(target); err != nil {
+			return err
+		}
+	case err != syscall.ENOENT:
+		return err
+	}
+
+	if target != nil {
+		if err := newdir.unlink(target); err != nil {
+			return err
+		}
+
+		target.removed = true
+		if atomic.LoadInt32(&target.ref) == 0 {
+			target.release()
+		}
+	}
+
+	if err := olddir.unlink(f); err != nil {
+		return err
+	}
+
+	f.Name = name
+	if err := newdir.insert(f); err != nil {
+		return err
+	}
+
+	if olddir != newdir {
+		if err := olddir.storeEntries(); err != nil {
+			return err
+		}
+	}
+
+	return newdir.propagate()
+}
+
+// canReplace returns why f cannot replace target in a rename, or nil if
+// it can: a directory replaces only an empty directory, and a file only a
+// file. The caller holds treeLock.
+func (f *File) canReplace(target *File) error {
+	switch {
+	case target.isDir() && !f.isDir():
+		return syscall.EISDIR
+	case !target.isDir() && f.isDir():
+		return syscall.ENOTDIR
+	case target.isDir():
+		empty, err := target.empty()
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return syscall.ENOTEMPTY
+		}
+	}
+
+	return nil
+}
+
+// setInfo gives f the mode, mtime, owner and group of fi, a copy of f's
+// FileInfo, and stores them. It changes no other field: a writer holding
+// wlock reads Root and Length without treeLock, and isDir reads Qid.Type
+// without any lock. The caller holds treeLock exclusively.
+func (f *File) setInfo(fi *FileInfo) error {
+	f.Mode, f.Mtime = fi.Mode, fi.Mtime
+	f.Uid, f.Uidnum = fi.Uid, fi.Uidnum
+	f.Gid, f.Gidnum = fi.Gid, fi.Gidnum
+	return f.propagate()
+}
+
+// syncFs makes every change made so far durable.
+func syncFs() error {
+	treeLock.RLock()
+	id := super.id
+	hold(id)
+	treeLock.RUnlock()
+
+	_, err := store.Sync(id)
+	release(id)
+	return err
+}
+
+// Roots in use outside treeLock: by reads of files, and by syncFs. A root
+// replaced while it is in use is forgotten when the last use ends; until
+// then the store keeps it.
+//
+// Only an uncommitted root, an odd ID, needs keeping: a committed one
+// stays readable on the disk.
+var holds = struct {
+	sync.Mutex
+	n    map[uint64]int  // uses of each root
+	dead map[uint64]bool // roots to forget when their last use ends
+}{n: make(map[uint64]int), dead: make(map[uint64]bool)}
+
+func hold(root uint64) {
+	if root%2 == 0 {
+		return
+	}
+
+	holds.Lock()
+	holds.n[root]++
+	holds.Unlock()
+}
+
+func release(root uint64) {
+	if root%2 == 0 {
+		return
+	}
+
+	holds.Lock()
+	holds.n[root]--
+	last := holds.n[root] == 0
+	dead := last && holds.dead[root]
+	if last {
+		delete(holds.n, root)
+		delete(holds.dead, root)
+	}
+	holds.Unlock()
+
+	if dead {
+		store.Forget(root)
+	}
+}
+
+// forget tells the store that navafs no longer needs root, once no read
+// uses it. Whoever replaced root in its File or in the super calls forget,
+// after the replacement, so no new use of root can begin.
+func forget(root uint64) {
+	if root%2 == 0 {
+		return
+	}
+
+	holds.Lock()
+	if holds.n[root] > 0 {
+		holds.dead[root] = true
+		holds.Unlock()
+		return
+	}
+	holds.Unlock()
+
+	store.Forget(root)
 }

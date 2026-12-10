@@ -685,6 +685,24 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 	bc := s.bc
 
+	// The uncommitted IDs in data of an application's type. Each new
+	// leaf keeps the parts of them that it holds, until its commit
+	// replaces them.
+	var dt DataType
+	var drefs []blockRef
+	if ctype!=BTData {
+		dt = bc.dataType(ctype)
+		if dt==nil {
+			return 0, errors.New(fmt.Sprintf("type %x is not registered", ctype))
+		}
+
+		var err error
+		drefs, err = dataRefs(data, dt)
+		if err!=nil {
+			return 0, err
+		}
+	}
+
 	debug("Write root %v start %v end %v count %d\n", root, start, end, count)
 	sbp, err := s.find(root, start)
 	if err != nil {
@@ -789,17 +807,20 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 
 		rb := (*Block)(nil)
 		rbuf := []byte(nil)
+		rpos := 0	// where rbuf starts in rb
 		if ee.Block != nil {
 //			debug("partially overwritten at the end: len(e.Data) %d e.start %v e.end %v end %v pos %v\n", len(ee.Data), ee.start, ee.end, end, ee.pos)
 			rb = ee.Block
 			if l==0 {
 				if ee.pos < uint64(len(ee.Data)) {
 					rbuf = ee.Data[ee.pos:]
+					rpos = int(ee.pos)
 				}
 			} else {
 				pos := (ee.pos + 1) * BTEntrySize
 				if pos < uint64(len(ee.Data)) {
 					rbuf = ee.Data[pos:]
+					rpos = int(pos)
 				}
 			}
 		}
@@ -865,14 +886,33 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 			}
 		}
 
+		// Take the parts of IDs that the old leaves hold before their
+		// bytes: a commit in between patches the bytes, and the new leaf
+		// would only patch them again with the same ID.
+		var prefs [][]blockRef
+		if l==0 && dt!=nil {
+			prefs = [][]blockRef{
+				bs[0].refsIn(0, len(ds[0])),
+				bs[1].refsIn(0, len(ds[1])),
+				drefs,
+				bs[3].refsIn(rpos, len(ds[3])),
+				bs[4].refsIn(0, len(ds[4])),
+			}
+		}
+
 //		debug("Write: ds %v\n", ds)
 		blks := bc.copyToBlocks(ds, bs, datasz, ctype, maxblksz)
+		if prefs!=nil {
+			placeRefs(blks, ds, prefs, maxblksz, dt)
+		}
+
 		bnum := len(blks)
 		lblk := (*Block)(nil)
 		if lbuf!=nil {
 			lblk = bc.NewBlock(se.Type(), false, uint16(len(lbuf)))
 			lb.RLock()
 			copy(lblk.Data, lbuf)
+			copyFrom(lblk, lb, 0)
 			lb.RUnlock()
 			bnum++
 //			debug("lblk %p\n", lblk)
@@ -891,6 +931,7 @@ func (s *Store) Write(root, start, end uint64, count int, data []byte, ctype uin
 			rblk = bc.NewBlock(ee.Type(), false, uint16(len(rbuf)))
 			rb.RLock()
 			copy(rblk.Data, rbuf)
+			copyFrom(rblk, rb, rpos)
 			rb.RUnlock()
 			bnum++
 //			debug("rblk %p %v\n", rblk, rblk.Data)
@@ -998,7 +1039,17 @@ func (s *Store) Read(root, offset uint64, data []byte, any bool) (int, error, ui
 					return 0, errors.New(fmt.Sprintf("short block offset %d pos %d n %d len %d start %d\n", e.Offset, e.pos, n, len(e.Data), e.start)), BTHole
 				}
 
-				copy(data, e.Data[e.pos:e.pos+uint64(n)])
+				// A block of a registered data type changes in
+				// place when its Commit callback runs, which
+				// holds the block's lock. A plain data block never
+				// changes once made, and needs no lock.
+				if e.Type()!=BTData {
+					e.RLock()
+					copy(data, e.Data[e.pos:e.pos+uint64(n)])
+					e.RUnlock()
+				} else {
+					copy(data, e.Data[e.pos:e.pos+uint64(n)])
+				}
 			}
 
 			count += n
@@ -1104,30 +1155,9 @@ func (st *Store) Dump(root uint64, showlevels bool) (string, error) {
 	return s, nil
 }
 
-type btdata int
-
-type btnode struct {
-	id	uint16
-	bc	*BlockCache
-}
-
-func (btdata) Id() uint16 {
-	return BTData
-}
-
-func (btdata) Files([]byte) []uint64 {
-	return nil
-}
-
-func (btdata) Commit([]byte) bool {
-	return true
-}
-
-func (bn *btnode) Id() uint16 {
-	return bn.id
-}
-
-func (*btnode) Files(data []byte) []uint64 {
+// nodeFiles returns the IDs of the children that the index node data
+// names.
+func nodeFiles(data []byte) []uint64 {
 	bnum := len(data) / BTEntrySize
 	blks := make([]uint64, bnum)
 	for i :=0; i < bnum; i++ {
@@ -1137,35 +1167,77 @@ func (*btnode) Files(data []byte) []uint64 {
 	return blks
 }
 
-func (bn *btnode) Commit(data []byte) bool {
-	n := len(data) / BTEntrySize
-	for i := 0; i < n; i++ {
-		ent := data[i*BTEntrySize:(i+1)*BTEntrySize]
-		bid, _ := gint64(ent)
-		if (bid%2) == 1 {
-			cb, err := bn.bc.Get(bid)
-			if err!=nil {
-//				debug("error while committing: %v\n", err)
-				return false
-			}
+// placeRefs gives the leaves that copyToBlocks made from the pieces ds the
+// parts of IDs that prefs holds, prefs[i] relative to the start of ds[i].
+// Every leaf but the last is maxblksz bytes long.
+func placeRefs(blks []*Block, ds [][]byte, prefs [][]blockRef, maxblksz int, dt DataType) {
+	base := 0
+	for i := range ds {
+		for _, r := range prefs[i] {
+			for pos, skip, n := base+r.off, r.skip, r.n; n > 0; {
+				b := blks[pos/maxblksz]
+				off := pos%maxblksz
+				m := n
+				if m > maxblksz-off {
+					m = maxblksz-off
+				}
 
-			if !cb.IsCommitted() {
-				return false
+				b.refs = append(b.refs, blockRef{off, skip, m, r.target})
+				b.dt = dt
+				keepID(b, r.target)
+				pos += m
+				skip += m
+				n -= m
 			}
+		}
 
-//			debug("btnode.Commit replace %d with %d\n", bid, cb.Offset)
-			pint64(cb.Offset, ent)
+		base += len(ds[i])
+	}
+}
+
+// copyFrom records that the block nb holds a copy of the bytes of b from
+// off on: nb takes the parts of IDs that b holds there, if b is a leaf, and
+// keeps the IDs that b may hold resolvable while nb is uncommitted, as
+// copyToBlocks does. The caller holds b's lock.
+func copyFrom(nb, b *Block, off int) {
+	if nb.refs = clipRefs(b.refs, off, len(nb.Data)); nb.refs!=nil {
+		nb.dt = b.dt
+	}
+
+	if b.coffset!=0 {
+		keepID(nb, b.coffset)
+	}
+}
+
+// keepID records that the block b, not yet committed, may hold the
+// uncommitted ID id. A block's coffset is the oldest uncommitted ID it may
+// hold, and commits keep every ID from the oldest coffset on resolvable.
+func keepID(b *Block, id uint64) {
+	for c := atomic.LoadUint64(&b.coffset); c==0 || id<c; c = atomic.LoadUint64(&b.coffset) {
+		if atomic.CompareAndSwapUint64(&b.coffset, c, id) {
+			break
+		}
+	}
+}
+
+// dataRefs returns the uncommitted IDs in data, which the application
+// passes to a Write of the type dt, as parts of the data.
+func dataRefs(data []byte, dt DataType) ([]blockRef, error) {
+	var refs []blockRef
+
+	n := dt.IDLen()
+	for _, off := range dt.Refs(data) {
+		if off < 0 || off+n > len(data) {
+			return nil, errors.New("reference outside the data")
+		}
+
+		id := dt.DecodeID(data[off:off+n])
+		if id%2 == 1 {
+			refs = append(refs, blockRef{off, 0, n, id})
 		}
 	}
 
-	return true
-}
-
-func (s *Store) initBtree() {
-	s.bc.RegisterDataType(btdata(0))
-	for id := uint16(BTNode1); id <= BTNode7; id++ {
-		s.bc.RegisterDataType(&btnode{id, s.bc})
-	}
+	return refs, nil
 }
 
 func (bp *BTPath) String() string {
