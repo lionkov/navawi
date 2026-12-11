@@ -1,0 +1,758 @@
+package navawi
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fill writes named files until a write finds the disk full, and returns
+// their names. It adds the contents to want. A file is named, made
+// durable and forgotten, so that only its name keeps it.
+func fill(t *testing.T, st *Store, rnd *rand.Rand, prefix string, want map[string][]byte) []string {
+	t.Helper()
+	var names []string
+	for i := 0; ; i++ {
+		if i > 2000 {
+			t.Fatal("the disk does not fill")
+		}
+		data := make([]byte, 1+rnd.Intn(8000))
+		rnd.Read(data)
+		root, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err == ErrFull {
+			return names
+		}
+		if err != nil {
+			t.Fatalf("file %d: Write: %v", i, err)
+		}
+		name := fmt.Sprintf("%s %d", prefix, i)
+		err = st.SetRoot(name, root)
+		if err == nil {
+			err = st.Sync(root)
+		}
+		if ferr := st.Forget(root); ferr != nil {
+			t.Fatal(ferr)
+		}
+		if err == ErrFull {
+			// The name did not get in, or did and is not durable.
+			if serr := st.SetRoot(name, IDNull); serr != nil {
+				t.Fatalf("file %d: taking the name away: %v", i, serr)
+			}
+			return names
+		}
+		if err != nil {
+			t.Fatalf("file %d: %v", i, err)
+		}
+		names = append(names, name)
+		want[name] = data
+	}
+}
+
+// A store whose disk is full refuses the writes that make files longer,
+// with ErrFull, and goes on working. The reserve is left for the writes
+// that do not: files are rewritten in place and names taken away. The
+// space that those free takes new files, and all of it survives a
+// restart.
+func TestFullStore(t *testing.T) {
+	const disksz = 12 * 64 * 1024
+
+	conf := testConfig
+	conf.Reserve = 64 * 1024
+	st, d := newTestStore(t, disksz, conf)
+	rnd := rand.New(rand.NewSource(6))
+	want := map[string][]byte{}
+	names := fill(t, st, rnd, "first", want)
+	size := 0
+	for _, data := range want {
+		size += len(data)
+	}
+	if size < disksz/2 {
+		t.Fatalf("the disk of %d bytes is full with %d bytes in %d files", disksz, size, len(names))
+	}
+
+	// The store works: the files read, a commit succeeds, and the
+	// reserve is free.
+	checkNamed(t, st, names, want)
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatalf("a commit on the full store: %v", err)
+	}
+	free, err := checkFree(st, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free < conf.Reserve || free > 2*conf.Reserve {
+		t.Errorf("%d bytes are free on the full disk, with a reserve of %d", free, conf.Reserve)
+	}
+
+	// A write that does not make its file longer goes into the reserve.
+	// Here a file is rewritten in place many times over, which takes
+	// more than the reserve unless the old versions are collected.
+	name := names[0]
+	root, err := st.Root(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(want[name])
+	for i := 0; i < 60; i++ {
+		data := bytes.Repeat([]byte{byte(i)}, n)
+		nroot, err := st.Write(root, 0, uint64(n), n, data, BTData)
+		if err == nil {
+			err = st.SetRoot(name, nroot)
+		}
+		if err == nil {
+			err = st.Sync(nroot)
+		}
+		if err != nil {
+			t.Fatalf("rewrite %d of a file of %d bytes on the full disk: %v", i, n, err)
+		}
+		if err := st.Forget(root); err != nil {
+			t.Fatal(err)
+		}
+		root = nroot
+		want[name] = data
+	}
+	// One byte more is refused, however the write names its range.
+	for _, r := range [][2]uint64{{uint64(n), uint64(n)}, {uint64(n), uint64(n) + 1}, {uint64(n) - 1, uint64(n) + 5}, {uint64(n) + 10, uint64(n) + 10}, {0, 0}} {
+		count := int(r[1]-r[0]) + 1
+		if r[0] >= uint64(n) {
+			count = 1
+		}
+		if _, err := st.Write(root, r[0], r[1], count, make([]byte, count), BTData); err != ErrFull {
+			t.Errorf("a write of %d bytes in place of %d to %d of a file of %d bytes, on the full disk: %v", count, r[0], r[1], n, err)
+		}
+	}
+	// A write that makes it no longer is not, though its range runs
+	// past the end.
+	if nroot, err := st.Write(root, uint64(n)-4, uint64(n)+100, 4, []byte("tail"), BTData); err != nil {
+		t.Errorf("a write that keeps the file's length, on the full disk: %v", err)
+	} else {
+		st.Forget(nroot)
+	}
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+	checkNamed(t, st, names, want)
+
+	// Names are taken away, and the files they kept make room.
+	for i, name := range names {
+		if i%2 == 1 {
+			if err := st.SetRoot(name, IDNull); err != nil {
+				t.Fatalf("taking a name away on the full disk: %v", err)
+			}
+			delete(want, name)
+		}
+	}
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatal(err)
+	}
+	more := fill(t, st, rnd, "second", want)
+	if len(more) < len(names)/4 {
+		t.Errorf("after %d files were removed, %d fit", len(names)/2, len(more))
+	}
+	names = append(names, more...)
+	checkNamed(t, st, names, want)
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
+	if passes < 3 || passes > 20 {
+		t.Errorf("%d passes of the collector", passes)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = OpenDisk(d, conf); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	checkNamed(t, st, names, want)
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Writes that do not make a file longer still need room for the new
+// blocks. When the old versions are held, nothing can be collected, and
+// such a write is refused once the blocks would not fit on the disk: the
+// store does not take them into memory. When the old versions are let
+// go, the writes go on.
+func TestFullOfVersions(t *testing.T) {
+	const disksz = 6 * 64 * 1024
+
+	conf := testConfig
+	conf.Reserve = 32 * 1024
+	st, _ := newTestStore(t, disksz, conf)
+	defer st.Close()
+
+	data := bytes.Repeat([]byte("version "), 1000)
+	n := len(data)
+	root, err := st.Write(0, 0, 0, n, data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := []uint64{root}
+	for err == nil {
+		if len(versions) > 1000 {
+			t.Fatal("the disk does not fill")
+		}
+		// No Sync: the commits that run on their own, and fail when
+		// the disk is full, tell the writer nothing. The write itself
+		// must be refused.
+		data = bytes.Repeat([]byte{byte(len(versions))}, n)
+		if root, err = st.Write(root, 0, uint64(n), n, data, BTData); err == nil {
+			versions = append(versions, root)
+		}
+	}
+	if err != ErrFull {
+		t.Fatalf("version %d: %v", len(versions), err)
+	}
+	if len(versions) < disksz/n/2 {
+		t.Errorf("the disk of %d bytes was full with %d versions of %d bytes", disksz, len(versions), n)
+	}
+	st.bc.Lock()
+	ucsize := st.bc.ucsize
+	st.bc.Unlock()
+	if ucsize > 2*uint32(n) {
+		t.Errorf("%d bytes are uncommitted on the full disk", ucsize)
+	}
+
+	// The blocks of the write that was refused are not kept.
+	st.bc.Lock()
+	made := st.bc.usfirst
+	st.bc.Unlock()
+	if made != nil {
+		t.Error("the store keeps blocks of a write that it refused")
+	}
+
+	// Every version reads, the last with what it was given.
+	last := versions[len(versions)-1]
+	want := bytes.Repeat([]byte{byte(len(versions) - 1)}, n)
+	for _, v := range versions {
+		got, err := readFile(st, v)
+		if err != nil || len(got) != n || v == last && !bytes.Equal(got, want) {
+			t.Fatalf("version %d: read %d bytes, error %v", v, len(got), err)
+		}
+	}
+
+	for _, v := range versions[:len(versions)-1] {
+		if err := st.Forget(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root = last
+	for i := 0; i < 20; i++ {
+		nroot, err := st.Write(root, 0, uint64(n), n, data, BTData)
+		if err == nil {
+			err = st.Sync(nroot)
+		}
+		if err != nil {
+			t.Fatalf("rewrite %d after the versions were let go: %v", i, err)
+		}
+		if err := st.Forget(root); err != nil {
+			t.Fatal(err)
+		}
+		root = nroot
+	}
+	if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the file: read %d bytes, error %v", len(got), err)
+	}
+}
+
+// growth tells a write that makes its file longer from one that does
+// not, for files of one leaf and of several levels, with holes inside
+// them and at their ends, and for ranges that start or end anywhere,
+// past the end of the file among the places.
+func TestGrowth(t *testing.T) {
+	st, _ := newTestStore(t, 4*1024*1024, testConfig)
+	defer st.Close()
+
+	type part struct {
+		hole bool
+		n    int
+	}
+	for fi, parts := range [][]part{
+		nil,
+		{{false, 128}},
+		{{false, 5000}},
+		{{false, 700}, {true, 3000}, {false, 900}},
+		{{false, 300}, {true, 2000}},
+		{{true, 1500}, {false, 100}},
+		{{true, 4096}},
+	} {
+		var root uint64
+		size := uint64(0)
+		for _, p := range parts {
+			var data []byte
+			if !p.hole {
+				data = bytes.Repeat([]byte{7}, p.n)
+			}
+			nroot, err := st.Write(root, size, size, p.n, data, BTData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.Forget(root)
+			root = nroot
+			size += uint64(p.n)
+		}
+		if got, err := st.Size(root); err != nil || got != size {
+			t.Fatalf("file %d: size %d, error %v; want %d", fi, got, err, size)
+		}
+
+		// the places: the ends of the file and of its parts, the
+		// ends of leaves, and offsets around them
+		places := []uint64{0, 1, 100, 511, 512, 513, 1024, size + 1, size + 700, 3 * size}
+		at := uint64(0)
+		for _, p := range parts {
+			at += uint64(p.n)
+			places = append(places, at-1, at, at+1)
+		}
+		for _, start := range places {
+			for _, end := range places {
+				if end < start {
+					continue
+				}
+				for _, count := range []int{0, 1, int(end - start), int(end-start) + 1, 600} {
+					newsize := size
+					if start > size {
+						newsize = start
+					}
+					replaced := uint64(0)
+					if start < size {
+						replaced = size - start
+						if end < size {
+							replaced = end - start
+						}
+					}
+					newsize = newsize - replaced + uint64(count)
+
+					sbp, err := st.find(root, start)
+					if err != nil {
+						t.Fatal(err)
+					}
+					ebp := sbp.clone()
+					if err := ebp.seek(end); err != nil {
+						t.Fatal(err)
+					}
+					if got := growth(sbp, ebp, start, end, count); got != (newsize > size) {
+						t.Errorf("file %d, of %d bytes: %d bytes in place of %d to %d: growth %v; the file would have %d bytes", fi, size, count, start, end, got, newsize)
+					}
+					sbp.Release()
+					ebp.Release()
+				}
+			}
+		}
+		st.Forget(root)
+	}
+}
+
+// A store that has just been opened counts the free space at its first
+// write, and refuses a file that the disk has no room for.
+//
+// A commit that finds no room fails with ErrFull and leaves the store
+// working: what it could not write stays in memory until its holder lets
+// it go. The count of free bytes takes no account of the headers of
+// fragments, so a file whose blocks just fit it is let in and cannot be
+// committed whole.
+func TestCommitFull(t *testing.T) {
+	const disksz = 8 * 64 * 1024
+
+	quiet := testConfig
+	quiet.Maxuncommitted = 4 * 1024 * 1024
+	st, d := newTestStore(t, disksz, quiet)
+	rnd := rand.New(rand.NewSource(8))
+	want := map[string][]byte{}
+	names := fill(t, st, rnd, "file", want)
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := OpenDisk(d, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.Write(0, 0, 0, 200*1024, make([]byte, 200*1024), BTData); err != ErrFull {
+		t.Fatalf("the first write to the store, of more than the disk has room for: %v", err)
+	}
+	st.bc.Lock()
+	free := st.bc.free
+	st.bc.Unlock()
+	if free < 200 {
+		t.Fatalf("%d bytes are free, too few for the test", free)
+	}
+
+	// The longest file that is let in. Its blocks take all but a few
+	// of the free bytes.
+	var root uint64
+	var data []byte
+	for n := int(free); n > 0; n -= 8 {
+		data = bytes.Repeat([]byte{byte(n)}, n)
+		if root, err = st.Write(0, 0, 0, n, data, BTData); err == nil {
+			break
+		}
+		if err != ErrFull {
+			t.Fatal(err)
+		}
+	}
+	st.bc.Lock()
+	space := uint64(st.bc.ucsize)
+	st.bc.Unlock()
+	if root == 0 || space > free || space+2*FGHeaderSize <= free {
+		t.Fatalf("the file's blocks take %d bytes of the %d that are free", space, free)
+	}
+
+	if err := st.Sync(root); err != ErrFull {
+		t.Fatalf("the commit of a file that fits the free bytes and not the free blocks: %v", err)
+	}
+	checkNamed(t, st, names, want)
+	if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the file that is not committed: read %d bytes, error %v", len(got), err)
+	}
+
+	// Let go, the file needs no room, and the store commits again.
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatalf("a commit after the file was let go: %v", err)
+	}
+	if err := st.SetRoot(names[0], IDNull); err != nil {
+		t.Fatal(err)
+	}
+	delete(want, names[0])
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatal(err)
+	}
+	checkNamed(t, st, names, want)
+}
+
+// The store finds room, when a write needs it, in what has been let go:
+// a pass of the collector runs if a root was forgotten since the last
+// pass began, or if the root table of the last commit has changed. And
+// uncommitted blocks that nothing holds take no room.
+func TestRoomAfterLettingGo(t *testing.T) {
+	const disksz = 8 * 64 * 1024
+
+	quiet := testConfig
+	quiet.Maxuncommitted = 4 * 1024 * 1024
+	quiet.Reserve = 32 * 1024
+	st, _ := newTestStore(t, disksz, quiet)
+	defer st.Close()
+	rnd := rand.New(rand.NewSource(9))
+
+	// two files of 60 KB, one held and one named, and then a full disk
+	data := make([]byte, 60*1024)
+	held, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNamed(t, st, "named", data)
+	if err := st.Sync(held); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]byte{}
+	first := fill(t, st, rnd, "file", want)
+	grow := func(what string, want error) {
+		t.Helper()
+		root, err := st.Write(0, 0, 0, 20*1024, make([]byte, 20*1024), BTData)
+		if err != want {
+			t.Fatalf("a new file %s: %v", what, err)
+		}
+		if err == nil {
+			// kept, so that the room is used
+			if err := st.SetRoot("new "+what, root); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Sync(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Forget(root); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	grow("on the full disk", ErrFull)
+
+	// A root is forgotten: nothing is written, and the next write that
+	// needs room finds it.
+	if err := st.Forget(held); err != nil {
+		t.Fatal(err)
+	}
+	grow("after a file was forgotten", nil)
+	grow("after a file was forgotten, again", nil)
+	fill(t, st, rnd, "more", want)
+	grow("on the disk filled again", ErrFull)
+
+	// A name is taken away, and a pass runs before the commit: the
+	// table of the last commit still names the file, and the pass
+	// keeps it. The write that needs room commits, which changes that
+	// table, and so a second pass runs and finds the file.
+	if err := st.SetRoot("named", IDNull); err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Gained >= uint64(len(data)) {
+		t.Fatalf("the pass before the commit gained %d bytes", c.Gained)
+	}
+	grow("after a name was taken away", nil)
+
+	// A file on the disk and a later version of it that is not
+	// committed, which shares its blocks. The first is let go, and a
+	// pass keeps the blocks for the second. When the second is let go,
+	// no root on the disk was let go; the commit that drops its blocks
+	// tells that a pass may find room.
+	for _, name := range first[:len(first)/2] {
+		if err := st.SetRoot(name, IDNull); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v1, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sync(v1); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, st, rnd, "last", want)
+	grow("while the file is held", ErrFull)
+	v2, err := st.Write(v1, 0, 4, 4, []byte("new!"), BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Forget(v1); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := st.Collect(); err != nil || c.Gained >= uint64(len(data))/2 {
+		t.Fatalf("the pass while the second version is held: %+v, error %v", c, err)
+	}
+	if err := st.Forget(v2); err != nil {
+		t.Fatal(err)
+	}
+	grow("after the second version was let go", nil)
+
+	// Files written and let go before any commit take no room, however
+	// many they are.
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
+	for i := 0; i < 400; i++ {
+		root, err := st.Write(0, 0, 0, 4096, make([]byte, 4096), BTData)
+		if err == nil {
+			err = st.Forget(root)
+		}
+		if err != nil {
+			t.Fatalf("file %d, written and let go: %v", i, err)
+		}
+	}
+	st.gc.Lock()
+	passes = st.passes - passes
+	st.gc.Unlock()
+	if passes > 2 {
+		t.Errorf("%d passes of the collector ran for files that were never committed", passes)
+	}
+}
+
+// A pass leaves alone the segment that the store is writing into. What
+// was let go there is found by a later pass, which the store runs, when
+// a write needs room, because the allocator has gone on to another
+// segment since.
+func TestRoomAfterSegment(t *testing.T) {
+	const disksz = 8 * 64 * 1024
+
+	quiet := testConfig
+	quiet.Maxuncommitted = 4 * 1024 * 1024
+	quiet.Reserve = 32 * 1024
+	st, _ := newTestStore(t, disksz, quiet)
+	defer st.Close()
+
+	data := make([]byte, 40*1024)
+	a, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err == nil {
+		err = st.Sync(a)
+	}
+	if err == nil {
+		err = st.Forget(a)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := st.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Gained != 0 {
+		t.Fatalf("the pass gained %d bytes in the segment that the store is writing into", c.Gained)
+	}
+
+	// Files that stay held, so that nothing else is let go, until the
+	// disk is full.
+	for i := 0; ; i++ {
+		if i > 1000 {
+			t.Fatal("the disk does not fill")
+		}
+		root, err := st.Write(0, 0, 0, 6000, make([]byte, 6000), BTData)
+		if err == nil {
+			err = st.Sync(root)
+		}
+		if err == ErrFull {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
+	if passes < 2 {
+		t.Errorf("%d passes of the collector; no write that needed room ran one", passes)
+	}
+
+	// Nothing is left for a pass to find.
+	if c, err = st.Collect(); err != nil || c.Gained >= uint64(len(data))/2 {
+		t.Errorf("a pass on the full disk: %+v, error %v", c, err)
+	}
+}
+
+// A syncDisk is a memDisk whose Sync can be held, which holds a commit
+// after it has taken its blocks and before it ends.
+type syncDisk struct {
+	*memDisk
+	hold    atomic.Bool
+	held    chan bool // receives when a Sync is held
+	release chan bool // closed to let the held Sync, and every later one, return
+}
+
+func (d *syncDisk) Sync() error {
+	if d.hold.Load() {
+		select {
+		case d.held <- true:
+		default:
+		}
+		<-d.release
+	}
+	return d.memDisk.Sync()
+}
+
+// While a commit writes its blocks, they are counted neither as
+// uncommitted nor yet as written. The room they take is not given to
+// other writes meanwhile.
+func TestRoomDuringCommit(t *testing.T) {
+	const disksz = 4 * 64 * 1024
+
+	// commits only when the test asks
+	quiet := testConfig
+	quiet.Maxuncommitted = 4 * 1024 * 1024
+	md := newMemDisk(disksz)
+	if err := FormatDisk(md, disksz, quiet.Segmentsz); err != nil {
+		t.Fatal(err)
+	}
+	d := &syncDisk{memDisk: md, held: make(chan bool, 1), release: make(chan bool)}
+	st, err := OpenDisk(d, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var once sync.Once
+	release := func() { once.Do(func() { close(d.release) }) }
+	defer release()
+
+	// Files that stay held, until less than 80 KB is free.
+	data := make([]byte, 8000)
+	write := func() error {
+		_, err := st.Write(0, 0, 0, len(data), data, BTData)
+		return err
+	}
+	room := func() (free uint64, uncommitted uint32) {
+		st.bc.Lock()
+		defer st.bc.Unlock()
+		return st.bc.free, st.bc.ucsize
+	}
+	var per uint32
+	for {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		_, per = room()
+		if err := st.bc.Commit(1); err != nil {
+			t.Fatal(err)
+		}
+		if free, _ := room(); free < 80*1024 {
+			break
+		}
+	}
+	free, _ := room()
+	if per < 8000 || free < 4*uint64(per) {
+		t.Fatalf("a file takes %d bytes, and %d are free", per, free)
+	}
+
+	// A commit of one file, held in its sync.
+	if err := write(); err != nil {
+		t.Fatal(err)
+	}
+	d.hold.Store(true)
+	committed := make(chan error, 1)
+	go func() { committed <- st.bc.Commit(1) }()
+	<-d.held
+	if _, uncommitted := room(); uncommitted != 0 {
+		t.Fatalf("%d bytes are uncommitted while the commit is held", uncommitted)
+	}
+
+	// As many more files as the free space has room for, less the one
+	// that is being written.
+	n := int(free/uint64(per)) - 1
+	for i := 0; i < n; i++ {
+		if err := write(); err != nil {
+			t.Fatalf("file %d of %d that fit: %v", i, n, err)
+		}
+	}
+
+	// One more does not fit: the store waits for the commit before it
+	// decides.
+	done := make(chan error, 1)
+	go func() { done <- write() }()
+	select {
+	case err := <-done:
+		t.Fatalf("a file was let in for the room of the blocks being written: error %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil && err != ErrFull {
+		t.Fatal(err)
+	}
+}
+
+// The first write to a store counts the free space and, finding room,
+// goes in: no commit, no pass of the collector, nothing written to the
+// disk.
+func TestFirstWrite(t *testing.T) {
+	st, d := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+	nwrites := len(d.writes)
+	root, err := st.Write(0, 0, 0, 100, make([]byte, 100), BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
+	d.Lock()
+	n := len(d.writes) - nwrites
+	d.Unlock()
+	if passes != 0 || n != 0 {
+		t.Errorf("the first write ran %d passes of the collector and made %d disk writes", passes, n)
+	}
+	if got, err := readFile(st, root); err != nil || len(got) != 100 {
+		t.Fatalf("read %d bytes, error %v", len(got), err)
+	}
+}

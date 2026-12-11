@@ -86,11 +86,11 @@ func UpdateSuper() error {
 	pint64(atomic.LoadUint64(&super.nextpath), data[DirEntrySize:])
 	id, err := store.Write(super.id, 0, super.blocksz, len(data), data, btSuper)
 	if err != nil {
-		return err
+		return storeErr(err)
 	}
 
 	if err := store.SetRoot(superName, id); err != nil {
-		return err
+		return storeErr(err)
 	}
 
 	forget(super.id)

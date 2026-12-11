@@ -7,6 +7,17 @@ import (
 	"sync"
 )
 
+// ErrFull is the error of a write or a commit that finds no room on the
+// disk. It changes nothing, and the store goes on working.
+//
+// Write returns it for a write that makes its file longer, if the free
+// space would fall below the reserve; and for any write, if its blocks
+// would not fit in the free space with the blocks that are not yet
+// committed. Before it does, the store commits, and runs a pass of the
+// collector if one may find room.
+//
+// Sync returns it if the commit finds no free block. The blocks stay
+// uncommitted, in memory, until room appears or their roots are let go.
 var ErrFull = errors.New("storage full")
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -251,6 +262,35 @@ func NewSegmentManager(dc *DiskCache, disk Disk, mingap uint32) (*SegmentManager
 // one size.
 func (sm *SegmentManager) segmentSize() uint32 {
 	return uint32(sm.segsz)
+}
+
+// tipSegment returns the number of the segment in which the chain ends.
+func (sm *SegmentManager) tipSegment() uint64 {
+	sm.Lock()
+	defer sm.Unlock()
+	return sm.tip / sm.segsz
+}
+
+// freeBytes returns the bytes in free blocks: those on the lists and those
+// that the allocator holds. It returns false if the lists have not been
+// read.
+func (sm *SegmentManager) freeBytes() (uint64, bool) {
+	sm.Lock()
+	defer sm.Unlock()
+	if sm.listed==nil {
+		return 0, false
+	}
+
+	free := uint64(0)
+	for _, n := range sm.listed {
+		free += uint64(n)
+	}
+
+	for _, e := range sm.held {
+		free += e.end - e.start
+	}
+
+	return free, true
 }
 
 // rootTable returns the ID of the root table as of the last fragment.

@@ -185,6 +185,7 @@ func (bc *BlockCache) freeze(pass bool) ([]uint64, error) {
 	// block changes, and no block is written.
 	if pass {
 		bc.sm.startPass()
+		bc.garbage = false
 	}
 
 	var frozen []uint64

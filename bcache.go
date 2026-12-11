@@ -137,6 +137,22 @@ type BlockCache struct {
 	liveblocks	map[uint64] int	// the roots that callers hold, by the IDs they were given, and how many times each
 	commitdone	*sync.Cond	// signalled when a commit ends, or fails
 	onFull		func() error	// frees space when a commit finds none; nil if nothing can
+
+	// The room on the disk, by which a write is let in or refused.
+	// free is the bytes in free blocks as of the last commit or pass of
+	// the collector, and is not known until the first write after a
+	// mount, which counts them. reserve is the part of it that a write
+	// which makes its
+	// file longer must leave. garbage tells that a pass may find space
+	// that the last one did not. Since that pass began, a root that is
+	// on the disk was let go; or a commit dropped an uncommitted block
+	// that names a block on the disk, and may have been the last to
+	// name it; or the root table of the last commit changed; or the
+	// allocator went on to another segment.
+	free		uint64
+	freeKnown	bool
+	reserve		uint64
+	garbage		bool
 	roottab		uint64	// ID of the newest root table whose root has been given a disk ID
 	committing	bool	// some blocks have their disk IDs, but are not durable yet
 	committime	time.Duration
@@ -227,6 +243,8 @@ func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache
 	bc.commitdone = sync.NewCond(&bc.Mutex)
 	bc.roottab = sm.rootTable()
 	bc.maxucsize = conf.Maxuncommitted
+	bc.reserve = conf.Reserve
+	bc.garbage = true	// whatever was let go before the mount
 	bc.committime = conf.Committime
 	bc.commitchan = make(chan chan error)
 	bc.done = make(chan bool)
@@ -267,25 +285,36 @@ func (bc *BlockCache) commitproc() {
 		bc.Lock()
 		err := bc.err
 		onFull := bc.onFull
+		garbage := bc.garbage
 		bc.Unlock()
 		if err==nil {
+			seg := bc.sm.tipSegment()
 			err = bc.commit(force)
-			if err==ErrFull && onFull!=nil {
+			if err==ErrFull && onFull!=nil && garbage {
 				// The commit changed nothing. Let the collector
 				// find space, and try once more.
 				if cerr := onFull(); cerr!=nil {
-					err = fmt.Errorf("%w; the collector failed: %v", ErrFull, cerr)
+					err = fmt.Errorf("no free block, and the collector failed: %v", cerr)
 				} else {
 					err = bc.commit(force)
 				}
 			}
 
-			if err!=nil {
-				bc.Lock()
+			// A commit that finds no free block changes nothing and
+			// leaves the store as it was: its blocks stay
+			// uncommitted, and whoever asked for the commit is told.
+			// Any other failure leaves the state unknown.
+			bc.Lock()
+			if err!=nil && err!=ErrFull {
 				bc.err = err
 				bc.commitdone.Broadcast()
-				bc.Unlock()
 			}
+
+			bc.free, bc.freeKnown = bc.sm.freeBytes()
+			if bc.sm.tipSegment() != seg {
+				bc.garbage = true
+			}
+			bc.Unlock()
 		}
 
 		if c!=nil {
@@ -592,10 +621,36 @@ func (bc *BlockCache) Store(b *Block, live bool, blkref []uint64) error {
 	return err
 }
 
-// Store all blocks from the array atomically, making the root ones live
-func (bc *BlockCache) StoreBlocks(bs []*Block) error {
+// Store all blocks from the array atomically, making the root ones live.
+// The blocks are those of one Write. StoreBlocks stores none of them, and
+// returns ErrFull, if the disk has no room for them with the blocks
+// already stored and not committed. If grows is set, the Write makes its
+// file longer, and must also leave the reserve. It returns errFreeUnknown,
+// and stores nothing, if the free space has not been counted.
+func (bc *BlockCache) StoreBlocks(bs []*Block, grows bool) error {
 	bc.Lock()
 	defer bc.Unlock()
+	if bc.err != nil {
+		return bc.err
+	}
+
+	if !bc.freeKnown {
+		return errFreeUnknown
+	}
+
+	need := uint64(bc.ucsize)
+	for _, b := range bs {
+		need += uint64(blockSpace(b.Length))
+	}
+
+	if grows {
+		need += bc.reserve
+	}
+
+	if bc.free < need {
+		return ErrFull
+	}
+
 	for _, b := range bs {
 		err := bc.store(b, b.IsRoot(), nil)
 		if err!=nil {
@@ -609,6 +664,29 @@ func (bc *BlockCache) StoreBlocks(bs []*Block) error {
 
 // Commit returns when the block with the specified ID, if it is live, is
 // durable. It commits every uncommitted block.
+// The error of StoreBlocks before the first count of the free space.
+var errFreeUnknown = errors.New("the free space is not counted")
+
+// discard drops blocks that a Write made and will not store.
+func (bc *BlockCache) discard(bs []*Block) {
+	bc.Lock()
+	defer bc.Unlock()
+	for _, b := range bs {
+		if b.ucprev != nil {
+			b.ucprev.ucnext = b.ucnext
+		} else {
+			bc.usfirst = b.ucnext
+		}
+
+		if b.ucnext != nil {
+			b.ucnext.ucprev = b.ucprev
+		}
+
+		b.ucprev = nil
+		b.ucnext = nil
+	}
+}
+
 func (bc *BlockCache) Commit(offset uint64) error {
 	if offset%2 == 0 {
 		// The block has its disk ID. It is durable unless the commit
@@ -660,6 +738,9 @@ func (bc *BlockCache) gc() error {
 		bnext := b.ucnext
 		if b.color == CBlack {
 			// not referenced
+			if !bc.garbage && bc.namesDisk(b) {
+				bc.garbage = true
+			}
 
 //			debug("remove garbage from cache block %d %p prev %p next %p ucfirst %p uclast %p\n", b.Offset, b, b.ucprev, b.ucnext, bc.ucfirst, bc.uclast)
 			// remove from the list of uncommitted blocks
@@ -686,6 +767,30 @@ func (bc *BlockCache) gc() error {
 	}
 
 	return nil
+}
+
+// namesDisk reports whether the uncommitted block b holds the ID of a
+// block that is on the disk: a disk ID, or an uncommitted ID that
+// resolves to one.
+// called with bc lock held, in the thread of the commit
+func (bc *BlockCache) namesDisk(b *Block) bool {
+	esize := EntrySize(b.Type())
+	if isNode(b.Type()) {
+		esize = BTEntrySize
+	}
+
+	if esize==0 {
+		return false
+	}
+
+	for data := b.Data; len(data) >= esize; data = data[esize:] {
+		id, _ := gint64(data)
+		if id!=IDNull && id!=IDInval && (id%2==0 || bc.ucache[id]!=0) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // called with bc lock held
@@ -829,7 +934,9 @@ again:
 		// the ucache entry that resolves it.
 		id := blockID(offset, b.blktype)
 		if b.tabroot {
+			// Nothing reaches the table before this one any more.
 			bc.roottab = id
+			bc.garbage = true
 		}
 
 		bc.ucache[b.Offset] = id
@@ -875,7 +982,17 @@ again:
 		return errors.New("fragment too small for the first uncommitted block")
 	}
 
+	// The blocks leave the count of the uncommitted here, and take
+	// their room on the disk only when they are written. Until the
+	// free space is counted again, after the commit, they are taken
+	// off it, or writes would be let in for the same room.
 	bc.ucsize -= n
+	if bc.free > uint64(n) {
+		bc.free -= uint64(n)
+	} else {
+		bc.free = 0
+	}
+
 	bc.committing = true
 	roottab := bc.roottab
 	bc.Unlock()
@@ -1018,6 +1135,12 @@ func (bc *BlockCache) RemoveLiveBlock(offset uint64) error {
 		bc.liveblocks[offset]--
 	case n == 1:
 		delete(bc.liveblocks, offset)
+
+		// An uncommitted root takes no room on the disk. What it
+		// alone names there is found when a commit drops it.
+		if offset%2==0 || bc.ucache[offset]!=0 {
+			bc.garbage = true
+		}
 	default:
 		return notHeld(offset)
 	}
@@ -1107,6 +1230,10 @@ func (bc *BlockCache) Stats() string {
 		n++
 	}
 	s = fmt.Sprintf("%sLRU list size: %d\n", s, n)
+	s = fmt.Sprintf("%suncommitted: %d bytes\n", s, bc.ucsize)
+	if bc.freeKnown {
+		s = fmt.Sprintf("%sfree: %d bytes, reserve %d\n", s, bc.free, bc.reserve)
+	}
 	bc.Unlock()
 
 	return s

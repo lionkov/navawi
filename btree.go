@@ -672,6 +672,7 @@ func (bc *BlockCache) copyToBlocks(ds [][]byte, bs []*Block, datasz int, ctype u
 // until it gives the ID to Forget. The caller must hold @root, and every root that an entry
 // in @data names; Write fails with ErrNotHeld otherwise. A file that nobody holds is kept
 // if its ID is stored in an entry of a file that is kept.
+// Write fails with ErrFull, and changes nothing, if the disk has no room for it.
 //
 // Examples:
 // 1) insert 100 bytes at offset 1000
@@ -740,6 +741,8 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		ebp.Release()
 		return 0, errors.New("write cuts an entry")
 	}
+
+	grows := growth(sbp, ebp, start, end, count)
 
 //	debug("** sbp %v\n", sbp)
 //	debug("** ebp %v\n", ebp)
@@ -1021,7 +1024,26 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 	// Read the ID before StoreBlocks makes the block visible to the commit
 	// goroutine, which may renumber it. StoreBlocks marks this ID live.
 	id := rootblk.Offset
-	err = bc.StoreBlocks(newblocks)
+	err = bc.StoreBlocks(newblocks, grows)
+	if err==errFreeUnknown {
+		// the first write since the store was opened
+		err = s.countFree()
+		if err==nil {
+			err = bc.StoreBlocks(newblocks, grows)
+		}
+	}
+
+	if err==ErrFull {
+		err = s.makeRoom()
+		if err==nil {
+			err = bc.StoreBlocks(newblocks, grows)
+		}
+	}
+
+	if err!=nil {
+		bc.discard(newblocks)
+	}
+
 	return id, err
 }
 
@@ -1258,6 +1280,37 @@ func (e *BPathEntry) onEntry() bool {
 
 	esize := EntrySize(e.Type())
 	return esize==0 || e.pos%uint64(esize)==0
+}
+
+// growth reports whether a write that puts count bytes in place of the
+// bytes from start to end makes its file longer. sbp is the path to start
+// and ebp the path to end, as find and seek leave them. The part of the
+// range past the end of the file holds no bytes to replace, and a start
+// past the end adds a hole.
+func growth(sbp, ebp *BTPath, start, end uint64, count int) bool {
+	// A path to an offset past the end of the file stops at the last
+	// leaf. find leaves the leaf's end there, and seek a position past
+	// the leaf's data.
+	rstart := start
+	if eof := sbp.entries[0].end; eof < rstart {
+		rstart = eof
+	}
+
+	rend := end
+	e := &ebp.entries[0]
+	if e.Block!=nil {
+		if n := uint64(len(e.Data)); e.pos > n {
+			rend -= e.pos - n
+		}
+	} else if e.end < rend {
+		rend = e.end
+	}
+
+	if rend < rstart {
+		rend = rstart
+	}
+
+	return start-rstart + uint64(count) > rend-rstart
 }
 
 // keepIDs records that the block nb holds a copy of bytes of b: it keeps

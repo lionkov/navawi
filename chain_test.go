@@ -330,3 +330,54 @@ func TestNoCheckpoint(t *testing.T) {
 		t.Fatalf("mounted a disk with no checkpoint: %+v", s)
 	}
 }
+
+// When the allocator holds one free block and can take no other, a
+// fragment may fill the block only up to the room for the header of the
+// next fragment: the chain must have a place to go on from.
+func TestLastFreeBlock(t *testing.T) {
+	const (
+		segsz  = 64 * 1024
+		mingap = 24000
+	)
+
+	d := newMemDisk(segsz)
+	if err := FormatDisk(d, segsz, segsz); err != nil {
+		t.Fatal(err)
+	}
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(size uint32) error {
+		frag, err := sm.AllocFragment(size, size)
+		if err != nil {
+			return err
+		}
+		return sm.CommitFragment(frag, size, IDNull)
+	}
+	for _, size := range []uint32{23000, 10000} {
+		if err := write(size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	room := uint32(segsz - sm.tip)
+
+	// A fragment that would leave less than a header's room is refused;
+	// one that leaves just that is written.
+	if err := write(room - 2*FGHeaderSize + 8); err != ErrFull {
+		t.Fatalf("a fragment that leaves %d bytes of the last free block: %v", FGHeaderSize-8, err)
+	}
+	if err := write(room - 2*FGHeaderSize); err != nil {
+		t.Fatalf("a fragment that leaves %d bytes of the last free block: %v", FGHeaderSize, err)
+	}
+	if sm.tip != segsz-FGHeaderSize {
+		t.Fatalf("the chain ends at %d", sm.tip)
+	}
+	if err := write(8); err != ErrFull {
+		t.Fatalf("a fragment for which no room is left: %v", err)
+	}
+	want := stateOf(sm)
+	if got, err := mountChain(d.data); err != nil || got != want {
+		t.Fatalf("the full disk mounts with the chain %+v, error %v; want %+v", got, err, want)
+	}
+}

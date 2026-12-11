@@ -171,7 +171,7 @@ func (f *File) Write(offset uint64, data []byte, appending bool) (int, error) {
 	end := offset + uint64(len(data))
 	root, err := store.Write(f.Root, offset, end, len(data), data, navawi.BTData)
 	if err != nil {
-		return 0, err
+		return 0, storeErr(err)
 	}
 
 	treeLock.Lock()
@@ -209,7 +209,7 @@ func (f *File) setSize(size uint64) error {
 		root, err = store.Write(f.Root, f.Length, f.Length, int(size-f.Length), nil, navawi.BTData)
 	}
 	if err != nil {
-		return err
+		return storeErr(err)
 	}
 
 	treeLock.Lock()
@@ -267,7 +267,7 @@ func (dir *File) splice(off, oldsize uint64, entry []byte) error {
 	delta := int64(len(entry)) - int64(oldsize)
 	root, err := store.Write(dir.Root, off, off+oldsize, len(entry), entry, btDir)
 	if err != nil {
-		return err
+		return storeErr(err)
 	}
 
 	forget(dir.Root)
@@ -452,25 +452,59 @@ func (f *File) rename(newdir *File, name string, replace bool) error {
 		return err
 	}
 
+	// The entry under the new name goes in first, in the place of the
+	// target's if there is one. Of the steps, it alone can make a
+	// directory longer and so find the disk full, and then nothing has
+	// changed.
+	fi := f.FileInfo
+	fi.Name = name
+	entry := encodeFileInfo(&fi)
+	var off uint64
 	if target != nil {
-		if err := newdir.unlink(target); err != nil {
+		off = target.entryOffset
+		if err := newdir.splice(off, target.entrySize, entry); err != nil {
 			return err
 		}
 
+		delete(newdir.children, name)
 		target.removed = true
 		if atomic.LoadInt32(&target.ref) == 0 {
 			target.release()
 		}
+	} else {
+		off, _, err = bsearchEntry(newdir.Root, name)
+		if err != nil {
+			return err
+		}
+
+		if err := newdir.splice(off, 0, entry); err != nil {
+			return err
+		}
 	}
 
-	if err := olddir.unlink(f); err != nil {
+	// The entry under the old name, which the new one moved if it lies
+	// before it in the same directory.
+	oldoff, oldsize := f.entryOffset, f.entrySize
+	if err := olddir.splice(oldoff, oldsize, nil); err != nil {
 		return err
 	}
 
+	if olddir == newdir && oldoff < off {
+		off -= oldsize
+	}
+
+	now := uint32(time.Now().Unix())
+	delete(olddir.children, f.Name)
+	olddir.Mtime = now
 	f.Name = name
-	if err := newdir.insert(f); err != nil {
-		return err
+	f.entryOffset = off
+	f.entrySize = uint64(len(entry))
+	f.dir = newdir
+	if newdir.children == nil {
+		newdir.children = make(map[string]*File)
 	}
+	newdir.children[name] = f
+	newdir.Mtime = now
 
 	if olddir != newdir {
 		if err := olddir.storeEntries(); err != nil {
@@ -523,6 +557,19 @@ func syncFs() error {
 
 	err := store.Sync(id)
 	release(id)
+	return storeErr(err)
+}
+
+// storeErr returns the error of a call of the store as a client should
+// see it: a disk with no room is ENOSPC. The store refuses, for want of
+// room, only a write that makes its file longer, until the disk has no
+// room at all. Removing a file, cutting one short and changing one in
+// place go on when a new file, a longer one or a new name is refused.
+func storeErr(err error) error {
+	if errors.Is(err, navawi.ErrFull) {
+		return syscall.ENOSPC
+	}
+
 	return err
 }
 

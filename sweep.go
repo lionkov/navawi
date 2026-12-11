@@ -46,7 +46,22 @@ type sweep struct {
 func (s *Store) Collect() (*Collection, error) {
 	s.gc.Lock()
 	defer s.gc.Unlock()
+	c, err := s.collect()
 
+	// What a pass that failed would have found is still to be found.
+	// One that ended tells the writers how much is free.
+	s.bc.Lock()
+	if err != nil {
+		s.bc.garbage = true
+	} else {
+		s.bc.free, s.bc.freeKnown = s.sm.freeBytes()
+	}
+	s.bc.Unlock()
+	return c, err
+}
+
+// collect is Collect. The caller holds s.gc.
+func (s *Store) collect() (*Collection, error) {
 	sm := s.sm
 	sm.Lock()
 	err := sm.load()

@@ -17,6 +17,10 @@ type Config struct {
 	Dcachesz	uint32		// number of blocks in the disk cache
 	Bcachesz	uint32		// number of blocks in the block cache
 	Maxuncommitted	uint32		// size of the uncommitted data that starts a commit
+	// Free space that a write which makes its file longer must leave,
+	// for the writes that do not: those that remove, cut short or
+	// change in place. They too need room for their new blocks.
+	Reserve		uint64
 	Committime	time.Duration	// time between periodic commits
 }
 
@@ -28,6 +32,7 @@ var DefaultConfig = Config {
 	Dcachesz:	8*1024,
 	Bcachesz:	16*1024,
 	Maxuncommitted:	64*1024*1024,
+	Reserve:	16*1024*1024,
 	Committime:	30*time.Second,
 }
 
@@ -142,15 +147,16 @@ func (s *Store) Close() error {
 	// The free blocks that the allocator holds go back on their lists,
 	// once no pass of the collector is writing lists, and a checkpoint
 	// records the end of the chain, so that the next mount has no
-	// fragments to read.
+	// fragments to read. That holds too when the last commit found no
+	// room: what it could not write is lost, and the disk is sound.
 	s.gc.Lock()
 	defer s.gc.Unlock()
-	if err==nil {
-		err = s.sm.release()
-	}
-
-	if err==nil {
-		err = s.sm.Checkpoint()
+	if err==nil || err==ErrFull {
+		if rerr := s.sm.release(); rerr!=nil {
+			err = rerr
+		} else if cerr := s.sm.Checkpoint(); cerr!=nil {
+			err = cerr
+		}
 	}
 
 	if cerr := s.disk.Close(); err==nil {
@@ -171,6 +177,44 @@ func (s *Store) Stats() string {
 	return s.bc.Stats()
 }
 
+// countFree counts the free space on the disk, for the first write since
+// the store was opened: it reads the free list's record in the header of
+// every segment.
+func (s *Store) countFree() error {
+	s.sm.Lock()
+	err := s.sm.load()
+	s.sm.Unlock()
+	if err!=nil {
+		return err
+	}
+
+	s.bc.Lock()
+	s.bc.free, s.bc.freeKnown = s.sm.freeBytes()
+	s.bc.Unlock()
+	return nil
+}
+
+// makeRoom looks for room on the disk for a Write that found none. A
+// commit drops the uncommitted blocks that nothing holds any longer, and
+// tells how much is free. A pass of the collector follows if one may
+// find more than the last did.
+func (s *Store) makeRoom() error {
+	err := s.bc.Commit(1)
+	if err!=nil && err!=ErrFull {
+		return err
+	}
+
+	s.bc.Lock()
+	garbage := s.bc.garbage
+	s.bc.Unlock()
+	if garbage {
+		_, err = s.Collect()
+		return err
+	}
+
+	return nil
+}
+
 // Id returns the ID that the file root, which the caller holds, has on the
 // disk, or root itself if the file is not committed. The ID is for
 // reports: it is not held, and the store refuses it.
@@ -186,7 +230,8 @@ func (s *Store) Id(root uint64) (uint64, error) {
 // Sync writes the file root, which the caller holds, to the disk, with
 // everything else that is written and not yet there, and returns when it
 // is durable. After a crash the file is found if it is a named root or if
-// a named root leads to it.
+// a named root leads to it. Sync fails with ErrFull if the disk has no
+// room; nothing is lost, and nothing more is durable.
 func (s *Store) Sync(root uint64) error {
 //	debug("Sync %v\n", root)
 	err := s.bc.checkHeld(root)

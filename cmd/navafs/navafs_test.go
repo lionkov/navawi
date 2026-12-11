@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -758,7 +759,7 @@ func TestDotlRename(t *testing.T) {
 	for _, d := range []string{"/x", "/y", "/y/full", "/y/empty", "/x/sub"} {
 		mkdir(t, c, d)
 	}
-	for _, f := range []string{"/x/a", "/x/b", "/x/c", "/y/a", "/y/full/f"} {
+	for _, f := range []string{"/x/a", "/x/b", "/x/c", "/x/z", "/y/a", "/y/full/f"} {
 		writeFile(t, c, f, []byte(f))
 	}
 	x, y := mustWalk(t, c, "/x"), mustWalk(t, c, "/y")
@@ -767,8 +768,11 @@ func TestDotlRename(t *testing.T) {
 	if err := c.Renameat(x, "a", y, "a"); err != nil {
 		t.Fatal(err)
 	}
-	// Within a directory, past a neighbour.
+	// Within a directory, past a neighbour, forward and back.
 	if err := c.Lrename(mustWalk(t, c, "/x/b"), x, "d"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Lrename(mustWalk(t, c, "/x/z"), x, "a0"); err != nil {
 		t.Fatal(err)
 	}
 	// A directory onto an empty directory.
@@ -793,15 +797,20 @@ func TestDotlRename(t *testing.T) {
 		}
 	}
 
+	// Each file that moved within its directory is written, which
+	// stores its entry where the renames left it.
+	writeFile(t, c, "/x/d", []byte("/x/b"))
+	writeFile(t, c, "/x/a0", []byte("/x/z"))
+
 	check := func() {
 		t.Helper()
-		want := map[string]string{"/x": "c d", "/y": "a empty full", "/y/empty": "", "/y/full": "f"}
+		want := map[string]string{"/x": "a0 c d", "/y": "a empty full", "/y/empty": "", "/y/full": "f"}
 		for d, names := range want {
 			if got := strings.Join(list(t, c, d), " "); got != names {
 				t.Fatalf("%s holds %q, want %q", d, got, names)
 			}
 		}
-		for f, data := range map[string]string{"/y/a": "/x/a", "/x/d": "/x/b", "/x/c": "/x/c", "/y/full/f": "/y/full/f"} {
+		for f, data := range map[string]string{"/y/a": "/x/a", "/x/d": "/x/b", "/x/a0": "/x/z", "/x/c": "/x/c", "/y/full/f": "/y/full/f"} {
 			if got := readFile(t, c, f); string(got) != data {
 				t.Fatalf("%s holds %q, want %q", f, got, data)
 			}
@@ -1070,6 +1079,132 @@ func TestSpaceReuse(t *testing.T) {
 			t.Fatalf("/keep: %d bytes that differ from what was written", len(got))
 		}
 		c = tf.restart()
+	}
+}
+
+// Files are written until the disk is full. The server then refuses, with
+// ENOSPC, what needs more room: a new file, a longer one, a new name.
+// What needs none goes on: reading, changing a file in place, cutting
+// one short, removing one. The room that a removal makes takes a new
+// file, and the tree is the same after a restart.
+func TestDiskFull(t *testing.T) {
+	const filesz = 2 << 20
+
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	rnd := rand.New(rand.NewSource(7))
+	want := map[string][]byte{}
+	var names []string
+	for i := 0; ; i++ {
+		if i > testDiskSize/filesz {
+			t.Fatal("the disk does not fill")
+		}
+		name := fmt.Sprintf("/f%d", i)
+		data := make([]byte, filesz)
+		rnd.Read(data)
+		err := tryWriteFile(c, name, data)
+		if err == nil {
+			err = syncFs()
+		}
+		if err != nil {
+			if errno(err) != uint32(syscall.ENOSPC) && err != syscall.ENOSPC {
+				t.Fatalf("%s: %v", name, err)
+			}
+			// What was written of the file that did not fit stays.
+			break
+		}
+		names = append(names, name)
+		want[name] = data
+	}
+	if len(names) < 12 {
+		t.Fatalf("the disk of %d bytes is full with %d files of %d", testDiskSize, len(names), filesz)
+	}
+
+	// Small files take what room is left for a new one.
+	for i := 0; ; i++ {
+		if i > 5000 {
+			t.Fatal("small files do not fill the disk")
+		}
+		name := fmt.Sprintf("/pad%d", i)
+		err := tryWriteFile(c, name, []byte{byte(i)})
+		if errno(err) == uint32(syscall.ENOSPC) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want[name] = []byte{byte(i)}
+	}
+	check := func() {
+		t.Helper()
+		for name, data := range want {
+			if got := readFile(t, c, name); !bytes.Equal(got, data) {
+				t.Fatalf("%s: %d bytes that differ from what was written", name, len(got))
+			}
+		}
+	}
+	check()
+	syncStore(t)
+
+	// What needs more room is refused, and changes nothing.
+	if err := tryWriteFile(c, "/new", []byte("x")); errno(err) != uint32(syscall.ENOSPC) {
+		t.Errorf("a new file on the full disk: %v", err)
+	}
+	if err := c.Renameat(c.Root, names[0][1:], c.Root, "renamed"); errno(err) != uint32(syscall.ENOSPC) {
+		t.Errorf("a new name on the full disk: %v", err)
+	}
+	f, err := c.FOpen(names[1], ninep.OWRITE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("longer"), filesz); errno(err) != uint32(syscall.ENOSPC) {
+		t.Errorf("a longer file on the full disk: %v", err)
+	}
+
+	// What needs none goes on: a change in place, over and over.
+	for i := 0; i < 40; i++ {
+		chunk := bytes.Repeat([]byte{byte(i)}, 64*1024)
+		off := uint64(i%8) * 200000
+		if _, err := f.Writen(chunk, off); err != nil {
+			t.Fatalf("change %d in place on the full disk: %v", i, err)
+		}
+		copy(want[names[1]][off:], chunk)
+		if i%4 == 0 {
+			syncStore(t)
+		}
+	}
+	f.Close()
+	check()
+
+	// A file replaces another under its name, two are removed, and a
+	// new one fits. It is smaller than those: the changes in place
+	// left old versions in the segment that the store is writing into,
+	// which the collector does not sweep.
+	if err := c.Renameat(c.Root, names[2][1:], c.Root, names[3][1:]); err != nil {
+		t.Fatalf("a rename over a file on the full disk: %v", err)
+	}
+	want[names[3]] = want[names[2]]
+	delete(want, names[2])
+	for _, name := range names[4:6] {
+		if err := c.FRemove(name); err != nil {
+			t.Fatalf("removing %s on the full disk: %v", name, err)
+		}
+		delete(want, name)
+	}
+	syncStore(t)
+	data := make([]byte, filesz/2)
+	rnd.Read(data)
+	writeFile(t, c, "/new", data)
+	want["/new"] = data
+	syncStore(t)
+	check()
+
+	c = tf.restart()
+	check()
+	for _, name := range []string{names[2], names[4], names[5], "/renamed"} {
+		if _, err := c.FStat(name); err == nil {
+			t.Errorf("%s is there after the restart", name)
+		}
 	}
 }
 

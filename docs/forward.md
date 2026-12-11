@@ -39,9 +39,12 @@ Contents:
 - The chain of fragments, the checkpoint, the root table and the hold
   rule (a4a614d; "The chain, the root table and the hold rule, as
   built", section 5).
-- Committed with this revision of the note: the free lists, the sweep
-  and the allocator ("The free list, the sweep and the allocator, as
-  built", section 5). The disk format is version 3.
+- The free lists, the sweep and the allocator (fbca6a0; "The free
+  list, the sweep and the allocator, as built", section 5). The disk
+  format is version 3.
+- Committed with this revision of the note: a full disk no longer
+  stops the store ("A full disk, as built", section 5). No change to
+  the format.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -212,9 +215,14 @@ free block: | header 16 | ... |
   away keeps its entry with `IDNull`.
 - **The collector.** `Collect` marks the blocks that the held roots and
   the last commit's root table reach, and puts on each segment's list
-  the gaps between them. A commit that finds no free block runs a pass
-  and tries again; if the pass finds nothing, the commit fails with
-  `ErrFull`. The disk still mounts.
+  the gaps between them.
+- **A full disk.** A write that finds no room fails with `ErrFull` and
+  changes nothing; the store goes on working. A write that makes its
+  file longer must leave the reserve (`Config.Reserve`, 16 MB by
+  default) free. A write that does not may use it, since removing a
+  file, cutting one short and changing one in place all need room for
+  new blocks. Before it refuses a write the store commits, and runs a
+  pass of the collector if one may find room.
 - **Offset order is no longer time order.** A block's address says
   nothing of its age once space is reused. The fragment number is the
   order of writing.
@@ -768,7 +776,8 @@ describes the disk as it is now.
 - *The sweep takes every segment it may*, not only enough to reach an
   amount asked for.
 - *Not built:* the pass that starts when free space falls below a
-  mark; the reserve; the limit on the mark's memory.
+  mark; the limit on the mark's memory. The reserve came later
+  ("A full disk, as built").
 
 **Two steps of the design that turned out not to carry safety.** The
 fault injections showed it: with either one removed, no crash state
@@ -806,10 +815,9 @@ now does.
 
 **Limits.**
 
-- A commit that fails stops the store, as before, and that includes
-  `ErrFull`. A store full of live data can then only be read, once it
-  is reopened: to remove a file takes a commit, and the room for that
-  commit would have to come from the reserve, which is not built.
+- When this part was built, a commit that found no room stopped the
+  store, as any failed commit does. "A full disk, as built" (below)
+  ended that.
 - A pass that a commit runs holds up every other commit until it ends.
 - Space in gaps smaller than the smallest free block is not reused
   until neighbours die. `Collect` reports how much. It is unmeasured
@@ -859,6 +867,127 @@ now does.
   pass runs in it.
 - `go test .` now takes about 8 s, and `go test -race .` about two
   minutes, most of it the crash test.
+
+### A full disk, as built
+
+Until this part, a commit that found no free block failed and stopped
+the store, so a disk full of live data could not have a file removed.
+The format does not change.
+
+**What a writer sees.**
+
+- `Write` fails with `ErrFull`, and changes nothing, in two cases. A
+  write that makes its file longer is refused if the free space would
+  fall below the reserve. Any write is refused if its blocks would not
+  fit in the free space together with the blocks that are not yet
+  committed; so the store takes into memory no more than it can write.
+- A write makes its file longer if it puts in more bytes than the
+  range it replaces holds, counting the part of the range past the end
+  of the file as empty and a start past the end as a hole added.
+- `Sync` fails with `ErrFull` if the commit finds no free block. The
+  blocks stay uncommitted until room appears or their roots are let
+  go, and the store goes on working. That happens when the headers of
+  fragments, or the ends of free blocks that no block fits, take the
+  last of the room: the count of free bytes does not allow for them.
+- `Config.Reserve` is the reserve, 16 MB in `DefaultConfig`: one
+  segment. The size is a guess; see the limits.
+
+**How the store finds room** before it refuses a write.
+
+- It commits. That drops the uncommitted blocks that nothing holds any
+  longer, which the count of uncommitted bytes includes until then,
+  and it brings the count of free bytes up to date.
+- It runs a pass of the collector, if a pass may find space that the
+  last one did not. That is so when, since the last pass began, a root
+  that is on the disk was let go; or a commit dropped an uncommitted
+  block that named a block on the disk; or the root table of the last
+  commit changed; or the allocator went on to another segment. A store
+  whose disk is full of live data therefore does not run a mark for
+  every write it refuses.
+- The count of free bytes that a write is checked against is the one
+  taken at the last commit or pass: the lists and what the allocator
+  holds. The first write after a mount takes it, by reading the record
+  in every segment header. While a commit writes, its blocks are taken
+  off the count as well as off the uncommitted bytes.
+
+**Cost.** Two comparisons in each `Write`, under the lock that it takes
+already to store its blocks. One lookup in `Forget` when a root's last
+hold is given up. Nothing in a read.
+
+**navafs.**
+
+- A full disk is ENOSPC. A new file, a longer file and a new name are
+  refused; reading, changing a file in place, cutting one short and
+  removing one go on.
+- A rename now writes the entry under the new name first, in place of
+  the target's entry if there is one. Of its steps that one alone can
+  be refused for want of room, and then nothing has changed. Before, a
+  rename removed the old entry first and could have lost the file.
+- A rename to a name that is not there is refused on a full disk. A
+  rename over an existing file is not, unless the new entry is longer.
+
+**Four faults of my own that the tests found.**
+
+- The rule for "longer" first took the end of the file from the path
+  to the end of the range, which holds none for a file of one leaf.
+  The rewrite of navafs's super, 128 bytes for 128, counted as longer
+  and was refused on a full disk. `TestGrowth` now checks the rule
+  against a model over files of every shape.
+- Every root let go promised room, so files written and dropped before
+  any commit set off a pass each time the uncommitted bytes ran into
+  the free space: 39 passes for 400 such files. The conditions above
+  are the correction.
+- The free bytes were first counted at the first commit after a mount,
+  and until that commit ended every write was let in. A test that
+  wrote versions of a file as fast as it could failed once in 60
+  runs, with 85 writes let in so and more bytes in memory than the
+  disk holds. The first write now counts the free bytes itself.
+- While a commit wrote its blocks they had left the uncommitted bytes
+  and not yet the free bytes, so other writes were let in for the same
+  room. `TestRoomDuringCommit` holds a commit in its sync to show it.
+
+**Limits.**
+
+- The collector does not sweep the segment that the store is writing
+  into. Old versions that changes in place leave there are not
+  reclaimed until the allocator moves on, and until then they count
+  against the reserve. On a disk of four segments, with a reserve of
+  one, 40 changes in place of a 2 MB file took 5.5 MB of the reserve.
+- The reserve's size is not measured. It must cover the largest burst
+  of writes that do not lengthen a file between two passes that can
+  reclaim what they replace.
+- A write that names a range far past the end of its file, to replace
+  the whole of it, is judged by the bytes the file holds. A caller
+  cannot get into the reserve by naming a long range.
+- navafs does not report sizes in statfs.
+
+**Verified.**
+
+- `full_test.go`. `TestFullStore`: a disk is filled; the store then
+  refuses a longer file however the write names its range, rewrites a
+  file in place 60 times, takes names away, takes new files in the
+  room that makes, and has it all after a restart. `TestFullOfVersions`:
+  versions of a file that stay held fill the disk; the store takes no
+  more into memory than fits, and goes on when they are let go.
+  `TestCommitFull`: a commit that finds no room. `TestRoomAfterLettingGo`
+  and `TestRoomAfterSegment`: each of the four conditions for a pass,
+  and none for files dropped before a commit. `TestRoomDuringCommit`,
+  `TestFirstWrite`, and `TestGrowth` for the rule of "longer".
+- The tests of a full disk passed 300 runs in a row after the last two
+  faults were corrected; before, one failed about once in 60.
+- navafs: `TestDiskFull` fills a 64 MB disk through 9P, checks what is
+  refused and what goes on, and restarts. `TestDotlRename` now writes
+  the files it renamed within a directory, forward and back.
+- All tests pass under the race detector. `TestCrash` seeds 1–40 pass.
+  The copy of Go's source tree, the two experiments, `navafsx` and
+  `navatest` pass as before.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 25 of the full disk; 28 of the sweep and the
+  allocator; 18 of the chain; 17 of the hold rule; 14 of the mark; 13
+  of entry leaves; 9 of the format; 36 of navafs. Four of the full
+  disk's were missed at first, and the tests named above for the room
+  during a commit, the dropped block, the first write and the count of
+  uncommitted bytes were written for them.
 
 ## 6. The cleaner
 
@@ -1379,9 +1508,9 @@ The block header and the ID do not change.
 2. The root table, the chain, the checkpoint and the hold rule.
    **Built (section 5).**
 3. The free list, the sweep and the allocator. **Built (section 5)**,
-   but for the pass that starts when free space runs low, the reserve,
-   and the limit on the mark's memory. Section 5 lists where the build
-   departs from the text above.
+   but for the pass that starts when free space runs low and the limit
+   on the mark's memory. Section 5 lists where the build departs from
+   the text above.
 
 ### No pointer to a reused extent (decided; the hold rule is built, section 5)
 
@@ -1658,6 +1787,7 @@ author on 2026-12-09.
 | `roots.go`, `roots_test.go` | The root table and `Ref`, and their tests |
 | `hold_test.go` | The tests of the hold rule |
 | `sweep.go`, `sweep_test.go` | The collector's pass and sweep, and the tests of the free lists, the allocator and the reuse of space |
+| `full_test.go` | The tests of a full disk: what is refused, what goes on, and when the store looks for room |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |
