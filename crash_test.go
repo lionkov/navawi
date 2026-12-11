@@ -460,6 +460,52 @@ func TestCrash(t *testing.T) {
 	}
 
 	contents := [][]byte{nil}
+
+	// commitInPass makes the next pass of the collector meet a commit
+	// in the middle of its sweep: after the pass has written the
+	// header of its nth free block, the file is updated and synced,
+	// if there is room for that without the collector, which the
+	// commit would otherwise wait for. The sync makes durable the
+	// free headers written so far, and not the rest of the sweep.
+	inPass := 0
+	commitInPass := func(n int) {
+		d.Lock()
+		defer d.Unlock()
+		d.wrote = func(p []byte) {
+			if magic, _ := gint32(p); len(p) != FBHeaderSize || magic != FBMagic {
+				return
+			}
+			if n--; n != 0 {
+				return
+			}
+
+			st.bc.Lock()
+			room, ucsize := st.bc.room(), uint64(st.bc.ucsize)
+			st.bc.Unlock()
+			st.sm.Lock()
+			held := uint64(0)
+			for _, e := range st.sm.held {
+				if size := e.end - e.start; size > 1024 {
+					held += size - 1024
+				}
+			}
+			st.sm.Unlock()
+			if room < 4*maxsize || held < ucsize+4*maxsize {
+				return
+			}
+
+			if err := f.randomUpdate(rnd, maxsize); err != nil {
+				t.Fatalf("generation %d, in a pass: %v", f.gen, err)
+			}
+			contents = append(contents, f.content)
+			if err := st.Sync(f.super); err != nil {
+				t.Fatalf("generation %d, in a pass: Sync: %v", f.gen, err)
+			}
+			syncs = append(syncs, syncPoint{len(d.writes) - nformat, f.gen})
+			inPass++
+		}
+	}
+
 	for i := 0; i < gens; i++ {
 		if err = f.randomUpdate(rnd, maxsize); err != nil {
 			t.Fatalf("generation %d: %v", f.gen, err)
@@ -477,9 +523,14 @@ func TestCrash(t *testing.T) {
 		// A pass of the collector now and then, besides those that
 		// a commit asks for when it finds no free block.
 		if rnd.Intn(40) == 0 {
+			commitInPass(1 + rnd.Intn(3))
 			if _, err = st.Collect(); err != nil {
 				t.Fatalf("generation %d: Collect: %v", f.gen, err)
 			}
+
+			d.Lock()
+			d.wrote = nil
+			d.Unlock()
 		}
 	}
 
@@ -498,8 +549,8 @@ func TestCrash(t *testing.T) {
 		}
 	}
 
-	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, %d fragments, %d passes of the collector",
-		gens, len(syncs), len(writes), len(dsyncs), st.sm.number, passes)
+	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, %d fragments, %d passes of the collector, %d of them with a commit in the sweep",
+		gens, len(syncs), len(writes), len(dsyncs), st.sm.number, passes, inPass)
 
 	ncrashes := 0
 	crashStates(initial, writes, dsyncs, true, rnd, func(what string, n int, state []byte) bool {

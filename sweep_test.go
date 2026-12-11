@@ -501,6 +501,37 @@ func TestReuse(t *testing.T) {
 	if small == 0 {
 		t.Fatal("the lists hold no free block smaller than the larger store uses")
 	}
+
+	// Which lists the allocator takes below is a matter of the layout.
+	// On a copy of the disk it takes every one, and has no block that
+	// is too small.
+	d.Lock()
+	d2 := newMemDisk(len(d.data))
+	copy(d2.data, d.data)
+	d.Unlock()
+	st2, err := OpenDisk(d2, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st2.sm.Lock()
+	if err := st2.sm.load(); err != nil {
+		t.Fatal(err)
+	}
+	for seg := range lists {
+		blocks, err := st2.sm.take(seg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range blocks {
+			if e.end-e.start < uint64(conf.minGap()) {
+				t.Errorf("segment %d: the allocator took the free block %v, smaller than the %d bytes it needs", seg, e, conf.minGap())
+			}
+		}
+	}
+	st2.sm.Unlock()
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if dir, err = st.Root("files"); err != nil {
 		t.Fatal(err)
 	}
@@ -1030,6 +1061,73 @@ func TestCollectLimit(t *testing.T) {
 	for id, data := range got {
 		if !bytes.Equal(data, image[id]) {
 			t.Fatalf("after a restart the block %#x changed", id)
+		}
+	}
+}
+
+// A segment that the allocator takes while a pass is under way is left
+// for a later pass: the mark of this one knows nothing of the blocks
+// written there. Here the pass is held in its mark while commits fill two
+// segments and go on to a third.
+func TestSweepLeavesTaken(t *testing.T) {
+	d := &holdDisk{memDisk: newMemDisk(8 * 64 * 1024), held: make(chan struct{}, 1), release: make(chan struct{})}
+	if err := FormatDisk(d, uint64(len(d.data)), testConfig.Segmentsz); err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var roots []uint64
+	file := func() {
+		t.Helper()
+		root, err := st.Write(0, 0, 0, 8192, bytes.Repeat([]byte{byte(len(roots))}, 8192), BTData)
+		if err == nil {
+			err = st.Sync(root)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, root)
+	}
+	for i := 0; i < 4; i++ {
+		file()
+	}
+
+	d.arm(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.Collect()
+		done <- err
+	}()
+	<-d.held
+	for i := 0; i < 20; i++ {
+		file()
+	}
+	d.release <- struct{}{}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	// The files written during the pass lie in segments that the
+	// allocator has left, as well as in the one it writes into.
+	tipseg := st.sm.tipSegment()
+	left := map[uint64]bool{}
+	for _, root := range roots[4:] {
+		if seg := idOffset(diskID(t, st, root)) / st.sm.segsz; seg != tipseg {
+			left[seg] = true
+		}
+	}
+	if len(left) < 2 {
+		t.Fatalf("the files written during the pass lie in %d segments besides the one that the store writes into", len(left))
+	}
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, root := range roots {
+		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{byte(i)}, 8192)) {
+			t.Fatalf("file %d: read %d bytes, error %v", i, len(got), err)
 		}
 	}
 }

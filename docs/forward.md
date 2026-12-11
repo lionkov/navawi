@@ -44,9 +44,13 @@ Contents:
   format is version 3.
 - A full disk no longer stops the store (823371d; "A full disk, as
   built", section 5). No change to the format.
-- Committed with this revision of the note: the limit on the mark's
-  memory, and the sizes in navafs's statfs ("The mark's memory limit
-  and the sizes, as built", section 5). No change to the format.
+- The limit on the mark's memory, and the sizes in navafs's statfs
+  (1469600; "The mark's memory limit and the sizes, as built",
+  section 5). No change to the format.
+- Committed with this revision of the note: the pass of the
+  collector that begins in the background when room runs low ("The
+  pass in the background, as built", section 5). No change to the
+  format.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -220,7 +224,9 @@ free block: | header 16 | ... |
   the gaps between them. The mark keeps four bytes for each live
   block. Past `Config.Markmem` (64 MB by default) it keeps only a
   count for the segments with the most live blocks, and the pass
-  leaves those as they are.
+  leaves those as they are. A pass begins in the background when a
+  commit leaves less room than `Config.Lowwater` (128 MB by default)
+  and there may be space to find.
 - **A full disk.** A write that finds no room fails with `ErrFull` and
   changes nothing; the store goes on working. A write that makes its
   file longer must leave the reserve (`Config.Reserve`, 16 MB by
@@ -783,10 +789,10 @@ describes the disk as it is now.
   when a pass finds space.
 - *The sweep takes every segment it may*, not only enough to reach an
   amount asked for.
-- *Not built:* the pass that starts when free space falls below a
-  mark. The reserve came later ("A full disk, as built"), and so did
-  the limit on the mark's memory ("The mark's memory limit and the
-  sizes, as built").
+- The pass that starts when free space falls below a mark, the
+  reserve and the limit on the mark's memory came later ("The pass
+  in the background", "A full disk" and "The mark's memory limit and
+  the sizes", as built).
 
 **Two steps of the design that turned out not to carry safety.** The
 fault injections showed it: with either one removed, no crash state
@@ -1072,8 +1078,8 @@ The disk format does not change.
   the collector lists it, and a pass runs only when a write finds no
   room. After files are removed, `df` shows the room they left only
   after the next pass. A program that asks before it writes may be
-  told of less room than a write would find. The pass that starts
-  when free space runs low, which is not built, would narrow this.
+  told of less room than a write would find. The pass in the
+  background (below) narrows this only in part.
 - Until the next commit, the uncommitted blocks that later writes
   replaced count as taken. In the test, a 1 MB file written through
   9P took 5 MB from the free figure until the commit, and 1 MB after
@@ -1115,6 +1121,120 @@ The disk format does not change.
   for statfs; and as before 28 of the sweep and the allocator, 18 of
   the chain, 17 of the hold rule, 13 of entry leaves, 9 of the
   format.
+
+### The pass in the background, as built
+
+The disk format does not change.
+
+Until now the collector ran only when a write or a commit found no
+room, and the writer waited for the whole pass.
+
+**When a pass begins.**
+
+- `Config.Lowwater` is the mark, 128 MB in `DefaultConfig`. Zero is
+  no pass in the background.
+- After each commit the commit's goroutine compares the room with
+  the mark: the free bytes less the uncommitted blocks, the figure
+  that writes are checked against. If the room is lower, a pass may
+  find space that the last did not (the four conditions of "A full
+  disk"), and no pass is under way, it asks the collector's
+  goroutine for a pass and does not wait.
+- The check is made once for each commit, in the commit's goroutine.
+  Reads and writes pay nothing for it.
+- The store has one more goroutine, which runs these passes one at
+  a time.
+
+**When the next begins.** This rule is mine; section 7 has none.
+
+- After any pass, the next in the background begins when the room
+  is below half of what that pass left, or below the mark if that
+  is less.
+- Without such a rule, a store that stays below the mark would run
+  a pass after every commit, and each pass is a whole mark. With
+  it, a pass begins only after writes have taken half the room that
+  the last one left.
+- A pass that leaves more than twice the mark sets the mark again.
+
+**Who waits.**
+
+- A pass takes the promise of room when it begins, before it has
+  found anything. A write or a commit that finds no room while a
+  pass is under way therefore waits for it, and then runs a pass
+  of its own only if there is something new to find. Without the
+  wait, the write would have been refused while the room it needed
+  was being listed.
+- Nothing else waits. Reads, writes with room, and commits go on
+  beside the pass, as they did beside `Collect`.
+
+**Close.** `Close` stops a pass in the background. The mark looks
+before it reads each block, and the sweep before it takes each
+segment. A pass that has begun to write its lists finishes: two
+syncs. A pass that was stopped has written no list.
+
+**Failure.** A pass in the background that fails leaves the store
+working and the space still to be found. `Stats` shows the error.
+A write that comes to need the room runs its own pass and is given
+the error.
+
+**Limits.**
+
+- The mark is a guess: the reserve, 16 MB; the uncommitted data
+  that starts a commit, 64 MB, because the check is made only at a
+  commit; and 48 MB for what is written while the pass runs. If a
+  pass takes longer than the room lasts, the writer waits for it as
+  before.
+- The rule of the half delays what `df` shows. On a disk kept
+  nearly full, the room of removed files is not listed until writes
+  have taken half of what the last pass left, or a write is refused.
+  Above the mark no pass runs at all, and the room of removed files
+  is not reported until the store comes below it.
+- Each pass in the background is a whole mark, with its reads. No
+  workload has been run to see what they cost a store under load.
+
+**Verified.**
+
+- `background_test.go`, on a disk of eight segments. `TestLowWater`
+  counts the commits that ask for a pass: none above the mark; each
+  one below it until a pass runs; none when there is nothing to
+  find, even with the room below where a pass begins; with something
+  to find, none until half the room is gone; none while a pass is
+  under way. `TestBackgroundPass`: files are let go, a commit leaves
+  little room, and the pass that it starts lists their space; no
+  write waits or is refused, and `Close` leaves no goroutine.
+  `TestWriteWaitsForPass` and `TestCommitWaitsForPass` hold a pass
+  in its mark: a write with no room, and a commit with no free
+  block, wait and then succeed, and one pass has run.
+  `TestCloseStopsPass` stops a pass in its mark and after it: it
+  reads nothing more and lists nothing. `TestBackgroundPassFails`
+  damages a block that the mark must read.
+- The crash test. A pass that `TestCrash` runs now meets a commit in
+  the middle of its sweep, after the header of its first, second or
+  third free block, when there is room for the commit without the
+  collector: 72 such passes over seeds 1–40, all of which pass.
+- navafs runs with the default configuration, and its disks of 64
+  MB are below the mark from the first commit, so every test of
+  navafs runs beside these passes. They passed 12 runs in a row
+  under the race detector.
+- The six tests of the store passed 400 runs in a row under the race
+  detector, before `TestBackgroundPassFails` was added.
+- All tests pass under the race detector. The copy of Go's source
+  tree, the two experiments, `navafsx` and `navatest` pass as
+  before.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 49 of the full disk, 20 of them for the pass
+  in the background; and as before 28 of the sweep and the
+  allocator, 27 of the mark, 18 of the chain, 17 of the hold rule,
+  13 of entry leaves, 9 of the format, 40 of navafs.
+- One of the 20 was missed at first: with the test for something to
+  find taken out of the rule, no test failed, because the test of
+  it never brought the room below where a pass begins.
+- Two older safeguards turned out to be caught by chance only. With
+  the allocator taking free blocks too small for it, `TestReuse`
+  passed in 1 run of 60; with a segment taken during a pass left
+  open to the sweep, `TestCollectConcurrent` passed in 11 of 100.
+  `TestReuse` now has the allocator take every list of a copy of
+  the disk, and `TestSweepLeavesTaken` holds a pass in its mark
+  while commits fill two segments. Each now fails every time.
 
 ## 6. The cleaner
 
@@ -1620,6 +1740,10 @@ The block header and the ID do not change.
 - **The mark's memory limit** is built (section 5); its default, 64
   MB, is a guess. What a pass costs on a hundred million files is
   arithmetic so far.
+- **When a pass begins in the background.** The mark, 128 MB, is a
+  guess, and so is the rule that the next pass waits until half the
+  room is gone (section 5). Both want a workload that keeps a disk
+  nearly full.
 - **The interval between checkpoints**, which bounds the chain that
   recovery follows.
 - **Reading every segment header at mount**: 65,536 small reads for a
@@ -1636,7 +1760,7 @@ The block header and the ID do not change.
 2. The root table, the chain, the checkpoint and the hold rule.
    **Built (section 5).**
 3. The free list, the sweep and the allocator. **Built (section 5)**,
-   but for the pass that starts when free space runs low. Section 5
+   with the pass that starts when free space runs low. Section 5
    lists where the build departs from the text above.
 
 ### No pointer to a reused extent (decided; the hold rule is built, section 5)
@@ -1915,6 +2039,7 @@ author on 2026-12-09.
 | `hold_test.go` | The tests of the hold rule |
 | `sweep.go`, `sweep_test.go` | The collector's pass and sweep, and the tests of the free lists, the allocator and the reuse of space |
 | `full_test.go` | The tests of a full disk: what is refused, what goes on, when the store looks for room, and what `Space` reports |
+| `background_test.go` | The tests of the pass in the background: when it begins, who waits for it, how it stops and fails |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |

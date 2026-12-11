@@ -48,24 +48,73 @@ type sweep struct {
 func (s *Store) Collect() (*Collection, error) {
 	s.gc.Lock()
 	defer s.gc.Unlock()
-	c, err := s.collect()
+	return s.pass(nil)
+}
 
-	// What a pass that failed would have found is still to be found.
-	// One that ended tells the writers how much is free.
-	s.bc.Lock()
-	if err != nil {
-		s.bc.garbage = true
-	} else {
-		s.bc.free, s.bc.freeKnown = s.sm.freeBytes()
-	}
-	s.bc.Unlock()
+// pass runs a pass of the collector. The caller holds s.gc. If stop is
+// closed before the pass writes its lists, the pass ends with errStopped
+// and has written no list.
+func (s *Store) pass(stop <-chan struct{}) (*Collection, error) {
+	c, err := s.collect(stop)
+	s.bc.passEnded(err)
 	return c, err
 }
 
-// collect is Collect. The caller holds s.gc.
-func (s *Store) collect() (*Collection, error) {
+// findRoom is for a write or a commit that found no room. It waits for
+// the pass of the collector that is under way, if one is, and runs a pass
+// if one may find space that the last did not.
+func (s *Store) findRoom() error {
+	s.gc.Lock()
+	defer s.gc.Unlock()
+	s.bc.Lock()
+	garbage := s.bc.garbage
+	s.bc.Unlock()
+	if !garbage {
+		return nil
+	}
+
+	_, err := s.pass(nil)
+	return err
+}
+
+// collector runs the passes that begin in the background, when a commit
+// leaves little room. It returns when s.gcstop is closed, and a pass that
+// is under way then stops.
+func (s *Store) collector() {
+	defer close(s.gcexited)
+	for {
+		select {
+		case <-s.gcstop:
+			return
+		case <-s.gclow:
+		}
+
+		// A pass may have ended since the commit asked for this one.
+		s.gc.Lock()
+		s.bc.Lock()
+		low := s.bc.low()
+		s.bc.Unlock()
+		if low {
+			_, err := s.pass(s.gcstop)
+			if err == errStopped {
+				err = nil
+			}
+
+			// Nobody waits for this pass. If a write comes to
+			// need the room, it runs a pass of its own and has
+			// the error.
+			s.bc.Lock()
+			s.bc.passerr = err
+			s.bc.Unlock()
+		}
+		s.gc.Unlock()
+	}
+}
+
+// collect is the work of a pass.
+func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 	sm := s.sm
-	m, err := s.mark(true)
+	m, err := s.mark(true, stop)
 	if err != nil {
 		return nil, err
 	}
@@ -89,6 +138,16 @@ func (s *Store) collect() (*Collection, error) {
 	r := &markReader{disk: s.disk, ahead: BTHeaderSize}
 	var sweeps []sweep
 	for _, seg := range segs {
+		select {
+		case <-stop:
+			for _, sw := range sweeps {
+				sm.endSweep(sw.seg, false, 0)
+			}
+
+			return nil, errStopped
+		default:
+		}
+
 		// Without the list of a segment's live blocks, nothing in
 		// the segment can be called free.
 		starts, ok := m.Starts(seg)

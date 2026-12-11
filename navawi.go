@@ -26,6 +26,12 @@ type Config struct {
 	// drops the lists of the segments with the most live blocks, and
 	// the pass does not sweep them. Zero is no limit.
 	Markmem		uint64
+	// The room below which a pass of the collector begins in the
+	// background, if one may find space: the free space less the
+	// blocks not yet committed, as a commit leaves it. Zero is no
+	// such pass; the collector then runs only when a write or a commit
+	// finds no room.
+	Lowwater	uint64
 	Committime	time.Duration	// time between periodic commits
 }
 
@@ -39,6 +45,7 @@ var DefaultConfig = Config {
 	Maxuncommitted:	64*1024*1024,
 	Reserve:	16*1024*1024,
 	Markmem:	64*1024*1024,
+	Lowwater:	128*1024*1024,
 	Committime:	30*time.Second,
 }
 
@@ -65,6 +72,12 @@ type Store struct {
 	roots	rootTable
 	gc	sync.Mutex	// held by a pass of the collector
 	passes	uint64		// passes of the collector that have ended; guarded by gc
+
+	// The collector's goroutine, for the passes in the background.
+	gclow		chan struct{}	// a commit left little room
+	gcstop		chan struct{}	// closed by Close
+	gcstopped	sync.Once
+	gcexited	chan struct{}	// closed when the goroutine returns
 }
 
 // minGap returns the size of the smallest free block that a store with
@@ -124,27 +137,39 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 		return nil, err
 	}
 
-	// A commit that finds no free block lets the collector look for
-	// space before it fails.
-	s.bc.Lock()
-	s.bc.onFull = func() error {
-		_, err := s.Collect()
-		return err
-	}
-	s.bc.Unlock()
-
 	err = s.loadRoots()
 	if err!=nil {
 		s.bc.close()
 		return nil, err
 	}
 
+	// A commit that finds no free block lets the collector look for
+	// space before it fails. One that leaves little room starts a
+	// pass in the background, and does not wait for it.
+	s.gclow = make(chan struct{}, 1)
+	s.gcstop = make(chan struct{})
+	s.gcexited = make(chan struct{})
+	go s.collector()
+	s.bc.Lock()
+	s.bc.onFull = s.findRoom
+	s.bc.onLow = func() {
+		select {
+		case s.gclow <- struct{}{}:
+		default:
+		}
+	}
+	s.bc.Unlock()
 	return s, nil
 }
 
 // Close commits the live files and closes the disk. The store can't be
 // used afterwards.
 func (s *Store) Close() error {
+	// The collector starts no pass in the background from here on,
+	// and one that is under way stops.
+	s.gcstopped.Do(func() { close(s.gcstop) })
+	<-s.gcexited
+
 	err := s.bc.close()
 	if err == ErrClosed {
 		return err
@@ -217,10 +242,7 @@ func (s *Store) Space() (Space, error) {
 
 	sp := Space{Total: s.sm.bodyBytes()}
 	bc.Lock()
-	if n := uint64(bc.ucsize); bc.free > n {
-		sp.Free = bc.free - n
-	}
-
+	sp.Free = bc.room()
 	if sp.Free > bc.reserve {
 		sp.Avail = sp.Free - bc.reserve
 	}
@@ -247,7 +269,8 @@ func (s *Store) countFree() error {
 
 // makeRoom looks for room on the disk for a Write that found none. A
 // commit drops the uncommitted blocks that nothing holds any longer, and
-// tells how much is free. A pass of the collector follows if one may
+// tells how much is free. Then the Write waits for the pass of the
+// collector that is under way, if one is, and a pass follows if one may
 // find more than the last did.
 func (s *Store) makeRoom() error {
 	err := s.bc.Commit(1)
@@ -255,15 +278,7 @@ func (s *Store) makeRoom() error {
 		return err
 	}
 
-	s.bc.Lock()
-	garbage := s.bc.garbage
-	s.bc.Unlock()
-	if garbage {
-		_, err = s.Collect()
-		return err
-	}
-
-	return nil
+	return s.findRoom()
 }
 
 // Id returns the ID that the file root, which the caller holds, has on the

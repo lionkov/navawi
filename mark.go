@@ -70,13 +70,17 @@ type segMark struct {
 // Mark fails if it cannot read a block that it must follow, or if what
 // it reads is not the block that the ID names.
 func (s *Store) Mark() (*Mark, error) {
-	return s.mark(false)
+	return s.mark(false, nil)
 }
+
+// The error of a pass of the collector that was told to stop.
+var errStopped = errors.New("the pass of the collector was stopped")
 
 // mark is Mark. If pass is set, the mark begins a pass of the collector:
 // the segments that may receive blocks from now on are noted, and the
-// result is complete for every other segment.
-func (s *Store) mark(pass bool) (*Mark, error) {
+// result is complete for every other segment. If stop is closed, the
+// mark ends with errStopped before it reads another block.
+func (s *Store) mark(pass bool, stop <-chan struct{}) (*Mark, error) {
 	s.sm.Lock()
 	err := s.sm.load()
 	nseg := len(s.sm.listed)
@@ -111,6 +115,12 @@ func (s *Store) mark(pass bool) (*Mark, error) {
 
 		if _, ok := visited[id]; ok {
 			continue
+		}
+
+		select {
+		case <-stop:
+			return nil, errStopped
+		default:
 		}
 
 		visited[id] = struct{}{}
@@ -336,6 +346,7 @@ func (bc *BlockCache) freeze(pass bool) ([]uint64, error) {
 	if pass {
 		bc.sm.startPass()
 		bc.garbage = false
+		bc.passing = true
 	}
 
 	var frozen []uint64

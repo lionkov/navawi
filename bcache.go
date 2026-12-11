@@ -136,7 +136,8 @@ type BlockCache struct {
 	ucsize		uint32	// size of the uncommitted data
 	liveblocks	map[uint64] int	// the roots that callers hold, by the IDs they were given, and how many times each
 	commitdone	*sync.Cond	// signalled when a commit ends, or fails
-	onFull		func() error	// frees space when a commit finds none; nil if nothing can
+	onFull		func() error	// looks for space when a commit finds none; nil if nothing can
+	onLow		func()		// starts a pass of the collector in the background; nil if nothing can
 
 	// The room on the disk, by which a write is let in or refused.
 	// free is the bytes in free blocks as of the last commit or pass of
@@ -153,6 +154,17 @@ type BlockCache struct {
 	freeKnown	bool
 	reserve		uint64
 	garbage		bool
+
+	// The pass of the collector that begins in the background, to
+	// find room before a write has to wait for it. One begins after a
+	// commit that leaves less room than passat, which is lowwater
+	// until a pass ends and then no more than half the room that the
+	// pass left. passing is set while any pass is under way, from the
+	// moment it takes the promise of room that garbage holds.
+	lowwater	uint64
+	passat		uint64
+	passing		bool
+	passerr		error	// why the last pass in the background failed, if it did
 	roottab		uint64	// ID of the newest root table whose root has been given a disk ID
 	committing	bool	// some blocks have their disk IDs, but are not durable yet
 	committime	time.Duration
@@ -244,6 +256,8 @@ func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache
 	bc.roottab = sm.rootTable()
 	bc.maxucsize = conf.Maxuncommitted
 	bc.reserve = conf.Reserve
+	bc.lowwater = conf.Lowwater
+	bc.passat = conf.Lowwater
 	bc.garbage = true	// whatever was let go before the mount
 	bc.committime = conf.Committime
 	bc.commitchan = make(chan chan error)
@@ -290,6 +304,14 @@ func (bc *BlockCache) commitproc() {
 		if err==nil {
 			seg := bc.sm.tipSegment()
 			err = bc.commit(force)
+			if err==ErrFull {
+				// A pass that is under way has taken the promise
+				// of room and may yet keep it.
+				bc.Lock()
+				garbage = garbage || bc.passing
+				bc.Unlock()
+			}
+
 			if err==ErrFull && onFull!=nil && garbage {
 				// The commit changed nothing. Let the collector
 				// find space, and try once more.
@@ -314,7 +336,15 @@ func (bc *BlockCache) commitproc() {
 			if bc.sm.tipSegment() != seg {
 				bc.garbage = true
 			}
+
+			onLow := bc.onLow
+			if !bc.low() {
+				onLow = nil
+			}
 			bc.Unlock()
+			if onLow!=nil {
+				onLow()
+			}
 		}
 
 		if c!=nil {
@@ -664,6 +694,45 @@ func (bc *BlockCache) StoreBlocks(bs []*Block, grows bool) error {
 
 // Commit returns when the block with the specified ID, if it is live, is
 // durable. It commits every uncommitted block.
+// room returns the free bytes less the blocks that are not committed.
+// called with bc locked
+func (bc *BlockCache) room() uint64 {
+	if n := uint64(bc.ucsize); bc.free > n {
+		return bc.free - n
+	}
+
+	return 0
+}
+
+// low reports whether a pass of the collector should begin in the
+// background: the room has fallen below the mark for it, a pass may find
+// space that the last did not, and none is under way.
+// called with bc locked
+func (bc *BlockCache) low() bool {
+	return bc.freeKnown && bc.garbage && !bc.passing && bc.room() < bc.passat
+}
+
+// passEnded notes the end of a pass of the collector, which failed if err
+// is set. What a pass that failed would have found is still to be found;
+// one that ended tells the writers how much is free. Either way the next
+// pass in the background waits until the room is half of what this one
+// left, so that a pass which found little is not followed by another at
+// once.
+func (bc *BlockCache) passEnded(err error) {
+	bc.Lock()
+	bc.passing = false
+	if err!=nil {
+		bc.garbage = true
+	} else {
+		bc.free, bc.freeKnown = bc.sm.freeBytes()
+	}
+
+	if bc.freeKnown {
+		bc.passat = min(bc.lowwater, bc.room()/2)
+	}
+	bc.Unlock()
+}
+
 // The error of StoreBlocks before the first count of the free space.
 var errFreeUnknown = errors.New("the free space is not counted")
 
@@ -1233,6 +1302,12 @@ func (bc *BlockCache) Stats() string {
 	s = fmt.Sprintf("%suncommitted: %d bytes\n", s, bc.ucsize)
 	if bc.freeKnown {
 		s = fmt.Sprintf("%sfree: %d bytes, reserve %d\n", s, bc.free, bc.reserve)
+	}
+	if bc.lowwater!=0 {
+		s = fmt.Sprintf("%sthe collector starts below %d bytes of room\n", s, bc.passat)
+	}
+	if bc.passerr!=nil {
+		s = fmt.Sprintf("%sthe last pass of the collector in the background failed: %v\n", s, bc.passerr)
 	}
 	bc.Unlock()
 

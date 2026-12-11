@@ -35,6 +35,9 @@ type memDisk struct {
 	data   []byte
 	writes []diskWrite
 	syncs  []int // number of writes made durable by each Sync
+
+	// If set, wrote is called after each write, with what was written.
+	wrote func(p []byte)
 }
 
 func newMemDisk(size int) *memDisk {
@@ -58,13 +61,19 @@ func (d *memDisk) ReadAt(p []byte, off int64) (int, error) {
 
 func (d *memDisk) WriteAt(p []byte, off int64) (int, error) {
 	d.Lock()
-	defer d.Unlock()
 	if off < 0 || off+int64(len(p)) > int64(len(d.data)) {
+		d.Unlock()
 		return 0, errors.New("write past the end of the disk")
 	}
 
 	copy(d.data[off:], p)
 	d.writes = append(d.writes, diskWrite{off, append([]byte(nil), p...)})
+	wrote := d.wrote
+	d.Unlock()
+	if wrote != nil {
+		wrote(p)
+	}
+
 	return len(p), nil
 }
 
