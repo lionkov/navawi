@@ -263,16 +263,24 @@ func crashStates(initial []byte, writes []diskWrite, dsyncs []int, torn bool, rn
 			}
 		}
 
-		unsynced := writes[nsynced : i+1]
-		if len(unsynced) > 6 {
-			panic(fmt.Sprintf("write %d: %d unsynced writes", i, len(unsynced)))
-		}
-
 		// Digit j of set, in base 3, tells what became of unsynced
-		// write j: 0 lost, 1 complete, 2 torn.
+		// write j: 0 lost, 1 complete, 2 torn. Every set is tried if
+		// the writes are few. A sweep of the collector makes many
+		// writes before it syncs; of their sets, a sample.
+		const sample = 12
+		unsynced := writes[nsynced : i+1]
 		nsets := 1
 		for range unsynced {
 			nsets *= 3
+		}
+
+		if len(unsynced) > 3 {
+			nsets = sample
+		}
+
+		pick := rnd
+		if pick == nil {
+			pick = rand.New(rand.NewSource(int64(i)))
 		}
 
 	sets:
@@ -285,6 +293,10 @@ func crashStates(initial []byte, writes []diskWrite, dsyncs []int, torn bool, rn
 			what := ""
 			for j, n := 0, set; j < len(unsynced); j, n = j+1, n/3 {
 				w := unsynced[j]
+				if len(unsynced) > 3 {
+					n = pick.Intn(3)
+				}
+
 				switch n % 3 {
 				case 0:
 					what += " lost"
@@ -358,6 +370,13 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 		return fmt.Errorf("generation %d, expected %d to %d", f.gen, min, len(contents)-1)
 	}
 
+	// Whatever the crash left of a sweep, of a taken segment or of a
+	// fragment, no free block covers a block of the files.
+	if _, err = checkFree(st, true); err != nil {
+		st.Close()
+		return fmt.Errorf("generation %d: %v", f.gen, err)
+	}
+
 	if !bytes.Equal(f.content, contents[f.gen]) {
 		st.Close()
 		return fmt.Errorf("generation %d: wrong content", f.gen)
@@ -417,8 +436,10 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 // TestCrash runs a workload, then crashes it at every write and checks
 // the store that recovers.
 func TestCrash(t *testing.T) {
+	// The disk is small enough for the workload to write over it more
+	// than once, into the space that the collector finds.
 	const (
-		disksz  = 2 * 1024 * 1024
+		disksz  = 5 * 64 * 1024
 		maxsize = 12 * 1024
 	)
 
@@ -452,8 +473,19 @@ func TestCrash(t *testing.T) {
 
 			syncs = append(syncs, syncPoint{len(d.writes) - nformat, f.gen})
 		}
+
+		// A pass of the collector now and then, besides those that
+		// a commit asks for when it finds no free block.
+		if rnd.Intn(40) == 0 {
+			if _, err = st.Collect(); err != nil {
+				t.Fatalf("generation %d: Collect: %v", f.gen, err)
+			}
+		}
 	}
 
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
 	if err = st.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -466,8 +498,8 @@ func TestCrash(t *testing.T) {
 		}
 	}
 
-	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, active segment %d",
-		gens, len(syncs), len(writes), len(dsyncs), st.sm.seg.offset)
+	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, %d fragments, %d passes of the collector",
+		gens, len(syncs), len(writes), len(dsyncs), st.sm.number, passes)
 
 	ncrashes := 0
 	crashStates(initial, writes, dsyncs, true, rnd, func(what string, n int, state []byte) bool {

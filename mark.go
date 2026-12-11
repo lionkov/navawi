@@ -26,9 +26,10 @@ type Mark struct {
 }
 
 // Mark finds the committed blocks that are live. Its roots are the roots
-// that are held, the root table among them. A root may be uncommitted;
-// the mark then starts from the committed blocks that its uncommitted
-// blocks refer to.
+// that are held, the root table among them, and the root table as the
+// last commit recorded it, which is what a crash would leave. A root may
+// be uncommitted; the mark then starts from the committed blocks that
+// its uncommitted blocks refer to.
 //
 // The mark reads the index nodes and the leaves of entries that the roots
 // reach, and no plain data. It reads the disk itself, and leaves the
@@ -40,7 +41,14 @@ type Mark struct {
 // Mark fails if it cannot read a block that it must follow, or if what
 // it reads is not the block that the ID names.
 func (s *Store) Mark() (*Mark, error) {
-	stack, err := s.bc.freeze()
+	return s.mark(false)
+}
+
+// mark is Mark. If pass is set, the mark begins a pass of the collector:
+// the segments that may receive blocks from now on are noted, and the
+// result is complete for every other segment.
+func (s *Store) mark(pass bool) (*Mark, error) {
+	stack, err := s.bc.freeze(pass)
 	if err != nil {
 		return nil, err
 	}
@@ -152,34 +160,33 @@ func (m *Mark) IsLive(id uint64) bool {
 	return i < len(starts) && starts[i] == st
 }
 
-// freeze returns the committed IDs from which a mark starts: the roots
-// that are held, where they are committed, and otherwise the committed
-// IDs that their uncommitted blocks refer to. It returns while no commit
+// freeze returns the committed IDs from which a mark starts: the root
+// table of the last commit, and the roots that are held, where they are
+// committed, and otherwise the committed IDs that their uncommitted
+// blocks refer to. It returns while no commit
 // is under way, so that every block with a committed ID is on the disk.
-func (bc *BlockCache) freeze() ([]uint64, error) {
-	for {
-		bc.Lock()
-		if bc.err != nil {
-			err := bc.err
-			bc.Unlock()
-			return nil, err
-		}
+// If pass is set, it tells the allocator that a pass of the collector
+// begins here.
+func (bc *BlockCache) freeze(pass bool) ([]uint64, error) {
+	bc.Lock()
+	defer bc.Unlock()
 
-		if !bc.committing {
-			break
-		}
+	// The blocks of a commit under way have their disk IDs and may not
+	// be on the disk yet. Wait for it.
+	for bc.err == nil && bc.committing {
+		bc.commitdone.Wait()
+	}
 
-		// The blocks of the commit under way have their disk IDs and
-		// may not be on the disk yet. Wait for it.
-		bc.Unlock()
-		if err := bc.Commit(1); err != nil {
-			return nil, err
-		}
+	if bc.err != nil {
+		return nil, bc.err
 	}
 
 	// No commit is under way and the lock is held, so no uncommitted
-	// block changes.
-	defer bc.Unlock()
+	// block changes, and no block is written.
+	if pass {
+		bc.sm.startPass()
+	}
+
 	var frozen []uint64
 	seen := make(map[*Block]bool)
 	var walk func(id uint64) error
@@ -233,6 +240,14 @@ func (bc *BlockCache) freeze() ([]uint64, error) {
 		if err := walk(id); err != nil {
 			return nil, err
 		}
+	}
+
+	// A crash returns the store to its last commit, whose root table
+	// may name files that the root table in memory no longer does.
+	// Nobody holds that table. With no commit under way, it is the
+	// newest that has a disk ID.
+	if err := walk(bc.roottab); err != nil {
+		return nil, err
 	}
 
 	return frozen, nil

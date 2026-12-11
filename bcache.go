@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -134,6 +135,8 @@ type BlockCache struct {
 	ucfirst, uclast	*Block
 	ucsize		uint32	// size of the uncommitted data
 	liveblocks	map[uint64] int	// the roots that callers hold, by the IDs they were given, and how many times each
+	commitdone	*sync.Cond	// signalled when a commit ends, or fails
+	onFull		func() error	// frees space when a commit finds none; nil if nothing can
 	roottab		uint64	// ID of the newest root table whose root has been given a disk ID
 	committing	bool	// some blocks have their disk IDs, but are not durable yet
 	committime	time.Duration
@@ -221,6 +224,7 @@ func NewBlockCache(dc *DiskCache, sm *SegmentManager, conf *Config) (*BlockCache
 	bc.coffset = 1
 	bc.ocoffset = 1
 	bc.liveblocks = make(map[uint64] int)
+	bc.commitdone = sync.NewCond(&bc.Mutex)
 	bc.roottab = sm.rootTable()
 	bc.maxucsize = conf.Maxuncommitted
 	bc.committime = conf.Committime
@@ -262,12 +266,24 @@ func (bc *BlockCache) commitproc() {
 		// After a failed commit the cache state is unknown: don't try again.
 		bc.Lock()
 		err := bc.err
+		onFull := bc.onFull
 		bc.Unlock()
 		if err==nil {
 			err = bc.commit(force)
+			if err==ErrFull && onFull!=nil {
+				// The commit changed nothing. Let the collector
+				// find space, and try once more.
+				if cerr := onFull(); cerr!=nil {
+					err = fmt.Errorf("%w; the collector failed: %v", ErrFull, cerr)
+				} else {
+					err = bc.commit(force)
+				}
+			}
+
 			if err!=nil {
 				bc.Lock()
 				bc.err = err
+				bc.commitdone.Broadcast()
 				bc.Unlock()
 			}
 		}
@@ -902,6 +918,7 @@ again:
 	// remove uncommitted blocks with odd offsets from the cache
 	bc.Lock()
 	bc.committing = false
+	bc.commitdone.Broadcast()
 
 	// first make sure that c1 is the min of the rest of the coffset for the uncommitted blocks
 	for b := bc.ucfirst; b != nil; b = b.ucnext {
@@ -1006,6 +1023,36 @@ func (bc *BlockCache) RemoveLiveBlock(offset uint64) error {
 	}
 
 	return nil
+}
+
+// purge drops what the block cache holds of the extents, which lie in the
+// order of their addresses and are about to become free blocks: the
+// cached blocks there, which nothing can reach, and the uncommitted IDs
+// that resolve to them. A block written there later gets the ID that a
+// block there had.
+func (bc *BlockCache) purge(gaps []extent) {
+	free := func(id uint64) bool {
+		offset := idOffset(id)
+		i := sort.Search(len(gaps), func(i int) bool { return gaps[i].end > offset })
+		return i < len(gaps) && gaps[i].start <= offset
+	}
+
+	bc.Lock()
+	defer bc.Unlock()
+	for id, b := range bc.cache {
+		if id%2 == 0 && free(id) {
+			delete(bc.cache, id)
+			if b.lru!=nil || bc.lru==b {
+				bc.lruremove(b)
+			}
+		}
+	}
+
+	for id, cid := range bc.ucache {
+		if free(cid) {
+			delete(bc.ucache, id)
+		}
+	}
 }
 
 // checkHeld returns an error unless the root id is held.

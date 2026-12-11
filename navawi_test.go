@@ -204,7 +204,7 @@ func TestChecksum(t *testing.T) {
 		}
 	}
 
-	if idOffset(root) >= uint64(testConfig.Segmentsz) || st.sm.seg.offset == 0 {
+	if idOffset(root) >= uint64(testConfig.Segmentsz) || st.sm.tip < uint64(testConfig.Segmentsz) {
 		t.Fatalf("root %#x is not in a segment that the chain has left", root)
 	}
 

@@ -36,10 +36,12 @@ Contents:
   own commit.
 - Since then: two fixes to the store (9b58f5f) and the read-only mark
   (958049a; "The mark, as built", section 5).
-- Committed with this revision of the note: the chain of fragments,
-  the checkpoint, the root table and the hold rule ("The chain, the
-  root table and the hold rule, as built", section 5). The disk format
-  is version 2.
+- The chain of fragments, the checkpoint, the root table and the hold
+  rule (a4a614d; "The chain, the root table and the hold rule, as
+  built", section 5).
+- Committed with this revision of the note: the free lists, the sweep
+  and the allocator ("The free list, the sweep and the allocator, as
+  built", section 5). The disk format is version 3.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -49,9 +51,9 @@ To check a copy of the tree:
 
 ```
 go build ./... && go vet ./...
-go test .             # about 5 s; TestCrash runs 500 generations
+go test .             # about 8 s; TestCrash runs 500 generations
 go test -short .      # under 1 s
-go test -race .       # about 70 s
+go test -race .       # about 2 minutes
 ```
 
 The module needs `github.com/lionkov/ninep`, so a fresh machine needs
@@ -159,47 +161,63 @@ super file (one 128-byte entry). Section 7 gives the layouts.
 ```
 disk:      | segment 0 | segment 1 | segment 2 | ... | segment N |
 
-segment:   | header 32 | fragment | fragment | ... |  unused  |
+segment:   | header 48 | body: fragments and free blocks |
 
-segment 0: | header 32 | ... | checkpoint at 4096 | checkpoint at 8192 | fragments from 12288 ...
+segment 0: | header 48 | ... | checkpoint at 4096 | checkpoint at 8192 | body from 12288 |
 
 fragment:  | header 40 | block | block | ... | padding to 8 bytes |
+
+free block: | header 16 | ... |
 ```
 
 - **Segment.** 16 MB by default. Its header holds its size, the
-  addresses of the previous and next segments, and the version of the
-  disk format (2). A disk of another version does not open. `navafmt`
-  writes every header when it formats the disk.
-- **Fragment.** What one commit writes: a header, then blocks. The
-  header holds the fragment's size, its number, the address of the next
-  fragment, the ID of the root table as of the commit, and a CRC-32C of
-  the fragment.
+  addresses of the previous and next segments, the version of the disk
+  format (3), and the record of its free list. A disk of another
+  version does not open. `navafmt` writes every header when it formats
+  the disk.
+- **Free space** is a list in each segment. The record in the segment
+  header holds the offset of the first free block and the bytes on the
+  list. Each free block begins with a header: its length and the offset
+  of the next free block, in the order of their addresses. A formatted
+  segment's body is one free block. No ID and no entry holds a block's
+  length.
+- **The allocator** takes the list of the segment with the most free
+  space: it empties the record on the disk, syncs, and then holds the
+  free blocks in memory. Commits write into them in order. `Close` puts
+  what is left back on the lists.
+- **Fragment.** What one commit writes at the start of what is left of
+  a free block: a header, then blocks. The header holds the fragment's
+  size, its number, the address of the next fragment, the ID of the
+  root table as of the commit, and a CRC-32C of the fragment.
 - **The chain.** Each fragment has a number one more than the last and
-  names where the next goes: right after itself, or the head of the
-  next segment when less than a fragment header of room is left. When a
-  commit's first block does not fit in the room that is left, an empty
-  fragment leads the chain to the next segment. The chain ends at the
-  first address that does not hold the whole fragment with the next
-  number.
+  names where the next goes: right after itself, or the start of the
+  next free block when less than a fragment header of room is left.
+  When a commit's first block does not fit in the room that is left, an
+  empty fragment leads the chain to the next free block. The chain ends
+  at the first address that does not hold the whole fragment with the
+  next number.
 - **Checkpoint.** A record of a fragment number, the address of that
   fragment, and the root table before it. Two places in segment 0 hold
   records, written by turns, 4 KB apart so that the write of one cannot
-  tear the other. The store writes one when the chain enters a new
-  segment and at `Close`.
+  tear the other. The store writes one when the chain enters another
+  segment, when a pass of the collector begins, and at `Close`.
 - **Mount.** The store takes the newer valid checkpoint record and
   follows the chain from it. That is at most the fragments of one
-  segment, and none after a `Close`.
+  segment, and none after a `Close`. It reads no free list until it
+  first writes.
 - **The root table.** A file of 64-byte entries, each a root's ID and
   its name. `SetRoot(name, root)` names a root and `Root(name)` finds
   it. The table is how an application finds its data after a restart;
   navafs names its super so. An entry stays once made: a name taken
   away keeps its entry with `IDNull`.
-- **When the disk is full** the last fragment names no next address,
-  and writes fail with `ErrFull`. The disk still mounts.
-- **Offset order is time order.** A block at a higher offset was written
-  later. This holds only while there is one tip and no space is reused.
-- **Segments are passive.** They carry no usage count, no age and no
-  state.
+- **The collector.** `Collect` marks the blocks that the held roots and
+  the last commit's root table reach, and puts on each segment's list
+  the gaps between them. A commit that finds no free block runs a pass
+  and tries again; if the pass finds nothing, the commit fails with
+  `ErrFull`. The disk still mounts.
+- **Offset order is no longer time order.** A block's address says
+  nothing of its age once space is reused. The fragment number is the
+  order of writing.
 
 ### What a crash can and cannot do
 
@@ -209,10 +227,12 @@ guarantees an order:
 - A fragment is all or nothing: its CRC covers it.
 - Fragments become durable in order: each is fsynced before the next
   starts.
-- References point backward, so any durable prefix of the log is closed.
-  If a block is on disk, everything it refers to is on disk.
-- A commit that crosses a segment boundary is two fragments with an
-  fsync between them. A crash can keep the first and lose the second.
+- References point to blocks written earlier, so any durable leading
+  part of the chain is closed. If a block is on disk, everything it
+  refers to is on disk.
+- A commit that does not fit in what is left of a free block is two
+  fragments with an fsync between them. A crash can keep the first and
+  lose the second.
 
 An application that needs several changes to happen together does it
 through a root. navafs's super file names one consistent tree, and that
@@ -662,6 +682,183 @@ Section 2 describes the disk as it is now.
   the disk IDs it goes on with, which only a test can do.
 - `navafsx` ran 3,000 operations in each of two threads on a 1 GB
   file, and `navatest` passed.
+
+### The free list, the sweep and the allocator, as built
+
+Item 3 of the collector's order of building (section 7). The disk
+format is now version 3; a disk of version 2 is refused. Section 2
+describes the disk as it is now.
+
+**On the disk** (`segment.go`).
+
+- The segment header is 48 bytes. Its last 16 are the record of the
+  free list: the offset of the first free block, the bytes on the list,
+  and a checksum. The record is written by itself. One that is not
+  whole reads as an empty list.
+- A free block begins with a 16-byte header: magic, length, the offset
+  of the next free block, checksum.
+- The checksum of a record or of a free header covers its own address,
+  so that the same bytes elsewhere, in a file that holds a copy of a
+  disk, are neither.
+- `FormatDisk` makes each segment's body one free block.
+
+**The allocator** (`segment.go`).
+
+- It reads the record of every segment at the first write after a
+  mount, not at the mount, and keeps the totals in memory.
+- It takes the segment with the most bytes on its list: it writes an
+  empty record, syncs, follows the list, and holds the free blocks. A
+  header that is not whole, or that does not continue the list in the
+  order of addresses, ends the list.
+- A commit writes a fragment at the start of what is left of the
+  current free block. The fragment names the place after itself, or
+  the start of the next free block if less than a fragment header of
+  room would be left. When the commit's first block does not fit, an
+  empty fragment leads the chain to the next free block.
+- It takes another segment only when a fragment does not fit in what it
+  holds.
+- After a mount it holds nothing. If the store was closed, the list of
+  the segment in which the chain ends starts at the end of the chain,
+  and the allocator takes it. Otherwise it takes another segment and
+  leads the chain there with an empty fragment.
+- `Close` writes the free blocks still held back on their lists, by the
+  sweep's two steps, and then a checkpoint. A store that wrote nothing
+  writes nothing at `Close`.
+
+**The pass** (`sweep.go`): `Store.Collect()`.
+
+- The mark begins a pass. Under the block cache's lock, with no commit
+  under way, the allocator notes the segments it holds blocks of; one
+  it takes later is noted then. A block written after the freeze lies
+  in one of those.
+- The mark's roots are the held roots and the root table of the last
+  commit.
+- The pass writes a checkpoint of the present end of the chain. A mount
+  follows the chain from the newest checkpoint through fragments that
+  hold no live block, and the sweep writes over such fragments.
+- For each segment that is not noted, and in which the chain does not
+  end, the sweep reads the header of each live block for its length
+  and takes the gaps. It lists a gap that is at least the smallest
+  free block (below). A list that would not change is not written.
+- Before the lists are written, the block cache drops the blocks that
+  lie in the listed gaps, and the uncommitted IDs that resolve to them.
+- Then the free headers of all the segments, a sync, the records, and
+  a sync.
+- A commit that finds no free block runs a pass and tries once more.
+- One pass runs at a time. `Close` waits for it.
+
+**Where the build departs from the design of section 7.**
+
+- *The smallest free block* is not 65,552 bytes but follows from the
+  configuration: two fragment headers and the largest block the store
+  writes, 57,440 bytes by default. Such a block always holds a
+  fragment with any block and the header of the next fragment, which
+  is what the allocator needs. An allocator ignores a listed block
+  smaller than its own minimum, so a disk written under another
+  configuration is safe to open.
+- *After a crash* the chain is led to a new place by an empty fragment
+  at its end, not by a checkpoint that names the new place. Whoever
+  named the end of the chain left room there for a fragment header. A
+  second checkpoint with the same fragment number as the first could
+  not be told from it.
+- *No fragment names "no next address".* When the allocator holds one
+  free block and can take no other, a fragment may fill it only up to
+  the room for a fragment header. The chain can then go on from there
+  when a pass finds space.
+- *The sweep takes every segment it may*, not only enough to reach an
+  amount asked for.
+- *Not built:* the pass that starts when free space falls below a
+  mark; the reserve; the limit on the mark's memory.
+
+**Two steps of the design that turned out not to carry safety.** The
+fault injections showed it: with either one removed, no crash state
+lost data.
+
+- *The sync between the free headers and the records.* A record that
+  names a block whose header is not on the disk ends the list there,
+  because the header's checksum fails; a header left from an older
+  list describes space that has not been written since. The order
+  costs one sync a pass and gives whole lists after a crash, so it
+  stays, and a test checks the order itself.
+- *Dropping the cached blocks of a listed gap.* A commit that gives a
+  new block the ID of a cached dead one replaces the cache's entry.
+  Without the drop the cache would hold two blocks under one ID for a
+  time, and evicting the older would drop the entry of the newer,
+  which costs a read. The drop keeps one block for one ID, and a test
+  checks that.
+
+**A fault that the crash test found in the first build.** The mark
+started from the held roots alone. A crash returns the store to its
+last commit, whose root table may name files that the tables in memory
+have since replaced; the sweep had put their blocks on a free list.
+Section 7 says that the mark starts from the durable root table. It
+now does.
+
+**Cost.**
+
+- Reads: nothing added.
+- A commit: one more sync when the allocator takes a segment.
+- A pass: the mark; then 16 bytes read for each live block in every
+  segment it may sweep, whether or not the segment has new garbage;
+  one pass over the block cache under its lock; 16 bytes written for
+  each listed gap and for each segment whose list changes; three
+  syncs.
+
+**Limits.**
+
+- A commit that fails stops the store, as before, and that includes
+  `ErrFull`. A store full of live data can then only be read, once it
+  is reopened: to remove a file takes a commit, and the room for that
+  commit would have to come from the reserve, which is not built.
+- A pass that a commit runs holds up every other commit until it ends.
+- Space in gaps smaller than the smallest free block is not reused
+  until neighbours die. `Collect` reports how much. It is unmeasured
+  on real workloads.
+- After a crash, the rest of the segment that the allocator was
+  writing into stays off the lists until the next pass.
+- The first write after a mount reads every segment header.
+- The simulator and the liveness experiment take the address of a
+  block for its age. That holds on a disk where no pass has run.
+
+**Verified.**
+
+- `sweep_test.go`. `TestCollect`: a pass lists exactly the gaps that
+  the live blocks call for, the files read the same from the disk and
+  after a restart, and a second pass writes nothing. `TestReuse`: 24
+  files on a 1 MB disk are rewritten until 25 MB has been written, in
+  35 passes; every file keeps its content; a store with larger blocks
+  then opens the disk and rewrites the files. `TestFull`: a disk full
+  of named files fails with `ErrFull` after a pass and mounts with
+  every file. `TestCollectConcurrent`: passes beside four writers.
+  `TestCollectCheckpoint`: a crash right after a pass on a disk whose
+  only checkpoint is the format's. `TestFreeList`: damaged headers
+  and records. Two tests of what the collector may sweep while the
+  allocator holds or takes segments.
+- `TestCrash` runs on a disk of 320 KB, which the workload writes over
+  more than once, with passes at random and when the disk fills. Each
+  recovered store is also checked for a free block that covers a live
+  one. A sweep makes many writes before it syncs; of the ways a crash
+  can keep, lose or tear them the test tries a sample of 12 for each
+  write, and all 27 when the writes are three or fewer. Seeds 1–40
+  pass; seed 1 gives 2,338 crash states and 9 passes.
+- A test reads the order of the disk's writes and syncs: an emptied
+  list is durable before the next write, and a record names a list
+  only when its headers are durable.
+- navafs: `TestSpaceReuse` replaces a 5 MB file 38 times on a 64 MB
+  disk. The copy of Go's source tree passes as before.
+- All tests pass under the race detector.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 28 of the sweep and the allocator; 18 of the
+  chain, the checkpoint and the root table; 17 of the hold rule; 14 of
+  the mark; 13 of entry leaves; 9 of the format; 33 of navafs. The
+  first run of the sweep's list caught 18 of 27; the tests named above
+  for the order of syncs, for the segments the collector must leave,
+  for the cache, and for a disk opened with larger blocks were written
+  for the rest.
+- `gcmap_test.go` runs unchanged (`TestExpAppend`, `TestExpDB64`): no
+  pass runs in it.
+- `go test .` now takes about 8 s, and `go test -race .` about two
+  minutes, most of it the crash test.
 
 ## 6. The cleaner
 
@@ -1180,9 +1377,11 @@ The block header and the ID do not change.
    else, checks a disk, and gives the pass's cost in reads and memory.
    **Built (section 5).**
 2. The root table, the chain, the checkpoint and the hold rule.
-   **Built (section 5)**, for one log that fills the segments in order.
-   The allocator of item 3 is what makes the chain lead anywhere else.
-3. The free list, the sweep and the allocator.
+   **Built (section 5).**
+3. The free list, the sweep and the allocator. **Built (section 5)**,
+   but for the pass that starts when free space runs low, the reserve,
+   and the limit on the mark's memory. Section 5 lists where the build
+   departs from the text above.
 
 ### No pointer to a reused extent (decided; the hold rule is built, section 5)
 
@@ -1441,6 +1640,7 @@ author on 2026-12-09.
    **Built (section 5)**, but for the commit record, which only
    commits across several logs need.
 5. Build hole reuse with one log. Measure at steady state on flash.
+   **Built (section 5); not measured.**
 6. Decide, from those measurements, whether to build several logs and
    how much of evacuation.
 
@@ -1454,9 +1654,10 @@ author on 2026-12-09.
 | `entries_test.go` | The tests of entry leaves |
 | `format_test.go` | The tests of the block ID, the alignment and the format version |
 | `mark.go`, `mark_test.go` | The read-only mark and its tests |
-| `segment.go`, `chain_test.go` | The segments, the chain of fragments and the checkpoint, and their tests |
+| `segment.go`, `chain_test.go` | The segments, their free lists, the allocator, the chain of fragments and the checkpoint; the tests of the chain |
 | `roots.go`, `roots_test.go` | The root table and `Ref`, and their tests |
 | `hold_test.go` | The tests of the hold rule |
+| `sweep.go`, `sweep_test.go` | The collector's pass and sweep, and the tests of the free lists, the allocator and the reuse of space |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |

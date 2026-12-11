@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
@@ -1035,6 +1036,40 @@ func TestReadHoldsRoot(t *testing.T) {
 	check("new", "newer", true)
 	if got := readFile(t, c, "/a"); string(got) != "newer" {
 		t.Fatalf("/a holds %q", got)
+	}
+}
+
+// A file is replaced until several times the disk's size has been
+// written. The store finds the space in what the old versions left, and
+// the file and its neighbour keep their contents, also after a restart.
+func TestSpaceReuse(t *testing.T) {
+	const filesz = 5 << 20
+
+	rounds := 3 * testDiskSize / filesz
+	if testing.Short() {
+		rounds = testDiskSize/filesz + 4
+	}
+
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	keep := bytes.Repeat([]byte("a neighbour that stays. "), 3000)
+	writeFile(t, c, "/keep", keep)
+	data := make([]byte, filesz)
+	rand.New(rand.NewSource(5)).Read(data)
+	for i := 0; i < rounds; i++ {
+		copy(data, fmt.Sprintf("version %d;", i))
+		writeFile(t, c, "/big", data)
+		syncStore(t)
+	}
+
+	for i := 0; i < 2; i++ {
+		if got := readFile(t, c, "/big"); !bytes.Equal(got, data) {
+			t.Fatalf("/big: %d bytes that differ from the last version", len(got))
+		}
+		if got := readFile(t, c, "/keep"); !bytes.Equal(got, keep) {
+			t.Fatalf("/keep: %d bytes that differ from what was written", len(got))
+		}
+		c = tf.restart()
 	}
 }
 

@@ -6,16 +6,20 @@ import (
 	"testing"
 )
 
+// The smallest free block that the tests of the chain use: their
+// fragments are larger than the blocks of testConfig.
+const chainGap = 16 * 1024
+
 // scanSegment calls f with the disk offset and the content of the data of
 // each fragment in the segment at offset, as far as whole fragments
-// follow one another from the head of the segment.
+// follow one another from the head of the segment's body.
 func scanSegment(dc *DiskCache, offset uint64, f func(offset uint64, data []byte) error) error {
 	s, err := readSegmentHeader(dc, offset)
 	if err != nil {
 		return err
 	}
 
-	addr, end := s.body()
+	addr, end := segmentBody(offset, uint64(s.size))
 	for addr+FGHeaderSize <= end {
 		hdr, err := dc.ReadAll(addr, FGHeaderSize)
 		if err != nil {
@@ -23,7 +27,7 @@ func scanSegment(dc *DiskCache, offset uint64, f func(offset uint64, data []byte
 		}
 
 		number, _ := gint64(hdr[8:])
-		next, _, data, err := s.readFragment(dc, addr, number)
+		next, _, data, err := readFragment(dc, uint64(s.size), addr, number)
 		if err != nil {
 			return err
 		}
@@ -55,7 +59,7 @@ func stateOf(sm *SegmentManager) chainState {
 // ends.
 func mountChain(data []byte) (chainState, error) {
 	d := &memDisk{data: data}
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
 	if err != nil {
 		return chainState{}, err
 	}
@@ -136,7 +140,7 @@ func TestChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +166,7 @@ func TestChain(t *testing.T) {
 		t.Fatalf("%d of %d fragments fit; the disk should fill", len(states), len(sizes))
 	}
 	last := states[len(states)-1]
-	if seg := last.tip / segsz; last.tip != 0 && seg != 2 {
+	if seg := last.tip / segsz; seg != 2 {
 		t.Fatalf("the chain ends at %d, in segment %d", last.tip, seg)
 	}
 
@@ -180,16 +184,21 @@ func TestChain(t *testing.T) {
 		}
 	}
 
-	// Only checkpoint records are written where the records lie, and the
-	// newest names the head of the last segment that the chain entered.
+	// Before the first segment's body, only its free list's record and
+	// the checkpoint records are written. The newest checkpoint names
+	// the head of the last segment that the chain entered.
 	for _, w := range d.writes[nformat:] {
-		if w.off < 3*CKSize && (w.off%CKSize != 0 || w.off == 0 || len(w.data) != CKSize) {
-			t.Fatalf("a write of %d bytes at %d, among the checkpoint records", len(w.data), w.off)
+		list := w.off == sgListAt && len(w.data) == sgListSize
+		ck := w.off == CKSize || w.off == 2*CKSize
+		if w.off < 3*CKSize && !list && !(ck && len(w.data) == CKSize) {
+			t.Fatalf("a write of %d bytes at %d, before the first segment's body", len(w.data), w.off)
 		}
 	}
 	if ck := newestCheckpoint(t, d.data); ck.tip != 2*segsz+SGHeaderSize {
 		t.Fatalf("the newest checkpoint record names %d; the chain entered the segment at %d", ck.tip, 2*segsz)
 	}
+
+	checkListOrder(t, d, nformat, segsz)
 
 	// A whole fragment with another number, where the chain ends, is not
 	// part of the chain: here a copy of the first fragment after the
@@ -206,7 +215,7 @@ func TestChain(t *testing.T) {
 
 	// The full disk mounts, refuses a write, and is as it was.
 	before := append([]byte(nil), d.data...)
-	sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d)
+	sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
 	if err != nil || stateOf(sm) != last {
 		t.Fatalf("the full disk: chain %+v, error %v; want %+v", stateOf(sm), err, last)
 	}
@@ -247,7 +256,7 @@ func TestChainCrash(t *testing.T) {
 	nformat := len(d.writes)
 	d.syncs = nil
 
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
 	if err != nil {
 		t.Fatal(err)
 	}

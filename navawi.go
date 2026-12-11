@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -51,6 +52,29 @@ type Store struct {
 	sm	*SegmentManager
 	bc	*BlockCache
 	roots	rootTable
+	gc	sync.Mutex	// held by a pass of the collector
+	passes	uint64		// passes of the collector that have ended; guarded by gc
+}
+
+// minGap returns the size of the smallest free block that a store with
+// this configuration uses or lists: one that holds a fragment with the
+// largest block the store writes, and the header of the next fragment.
+func (conf *Config) minGap() uint32 {
+	max := conf.Maxblocksz
+	if max < conf.Maxdatablocksz {
+		max = conf.Maxdatablocksz
+	}
+
+	// a leaf holds at least one entry
+	if max < MaxEntrySize {
+		max = MaxEntrySize
+	}
+
+	if max > 65535 {
+		max = 65535
+	}
+
+	return 2*FGHeaderSize + blockSpace(uint16(max))
 }
 
 // Open opens the store in the named file or device.
@@ -79,7 +103,7 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 	s.conf = conf
 	s.disk = d
 	s.dc = NewDiskCache(d, conf.Dcacheblksz, conf.Dcachesz)
-	s.sm, err = NewSegmentManager(s.dc, d)
+	s.sm, err = NewSegmentManager(s.dc, d, conf.minGap())
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +112,15 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 	if err!=nil {
 		return nil, err
 	}
+
+	// A commit that finds no free block lets the collector look for
+	// space before it fails.
+	s.bc.Lock()
+	s.bc.onFull = func() error {
+		_, err := s.Collect()
+		return err
+	}
+	s.bc.Unlock()
 
 	err = s.loadRoots()
 	if err!=nil {
@@ -106,7 +139,16 @@ func (s *Store) Close() error {
 		return err
 	}
 
-	// so that the next mount has no fragments to read
+	// The free blocks that the allocator holds go back on their lists,
+	// once no pass of the collector is writing lists, and a checkpoint
+	// records the end of the chain, so that the next mount has no
+	// fragments to read.
+	s.gc.Lock()
+	defer s.gc.Unlock()
+	if err==nil {
+		err = s.sm.release()
+	}
+
 	if err==nil {
 		err = s.sm.Checkpoint()
 	}
