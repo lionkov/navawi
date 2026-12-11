@@ -18,11 +18,31 @@ type Mark struct {
 	Read      uint64
 	ReadBytes uint64
 
-	segsz uint64
+	// Memory is the most that the lists of live blocks took during
+	// the mark, in bytes. Dropped is the number of segments whose
+	// lists the mark dropped to keep within Config.Markmem. For such
+	// a segment the mark has only a count, of the IDs it met that
+	// name blocks there: a block that two blocks name is counted
+	// twice, in the segment's count and in Blocks.
+	Memory  uint64
+	Dropped int
 
-	// For each segment that holds live blocks, by its number: where
-	// they start in it, in units of blockAlign bytes, in order.
-	live map[uint64][]uint32
+	segsz uint64
+	limit uint64 // on bytes; 0 is none
+	bytes uint64 // the capacity of the lists
+	segs  []segMark
+}
+
+// What a mark has of a segment.
+type segMark struct {
+	// Where the live blocks start in the segment, in units of
+	// blockAlign bytes; in order, each once, when the mark has ended.
+	starts []uint32
+
+	// If dropped is set the mark has no list, and count is the number
+	// of IDs met that name blocks of the segment.
+	dropped bool
+	count   uint64
 }
 
 // Mark finds the committed blocks that are live. Its roots are the roots
@@ -33,10 +53,19 @@ type Mark struct {
 //
 // The mark reads the index nodes and the leaves of entries that the roots
 // reach, and no plain data. It reads the disk itself, and leaves the
-// block cache and the disk cache as they are. Files may be read and
+// block cache and the disk cache as they are; only a store that has not
+// yet counted its segments reads their headers first, through the disk
+// cache. Files may be read and
 // written while it runs: a block that a root reached when the mark
 // began is in the result, whatever happens to the root afterwards, and a
 // block written after that may or may not be.
+//
+// The mark keeps four bytes for each live block, in a list for each
+// segment. If Config.Markmem is set, the lists take no more than that:
+// when one must grow past it, the mark drops the list of the segment
+// with the most live blocks so far and keeps a count for it. Besides the
+// lists the mark keeps the set of the blocks it has read, which the
+// limit does not cover.
 //
 // Mark fails if it cannot read a block that it must follow, or if what
 // it reads is not the block that the ID names.
@@ -48,12 +77,20 @@ func (s *Store) Mark() (*Mark, error) {
 // the segments that may receive blocks from now on are noted, and the
 // result is complete for every other segment.
 func (s *Store) mark(pass bool) (*Mark, error) {
+	s.sm.Lock()
+	err := s.sm.load()
+	nseg := len(s.sm.listed)
+	s.sm.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
 	stack, err := s.bc.freeze(pass)
 	if err != nil {
 		return nil, err
 	}
 
-	m := &Mark{segsz: uint64(s.sm.segmentSize()), live: make(map[uint64][]uint32)}
+	m := &Mark{segsz: uint64(s.sm.segmentSize()), limit: s.conf.Markmem, segs: make([]segMark, nseg)}
 	r := &markReader{disk: s.disk, ahead: BTHeaderSize + uint32(s.conf.Maxblocksz)}
 	visited := make(map[uint64]struct{}) // the blocks that hold IDs, once followed
 	var b Block
@@ -65,7 +102,10 @@ func (s *Store) mark(pass bool) (*Mark, error) {
 		}
 
 		if id&idNoIDs != 0 {
-			m.add(id)
+			if err := m.add(id); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
 
@@ -74,7 +114,10 @@ func (s *Store) mark(pass bool) (*Mark, error) {
 		}
 
 		visited[id] = struct{}{}
-		m.add(id)
+		if err := m.add(id); err != nil {
+			return nil, err
+		}
+
 		if err := readBlock(r, id, &b); err != nil {
 			return nil, fmt.Errorf("mark: %v", err)
 		}
@@ -99,7 +142,14 @@ func (s *Store) mark(pass bool) (*Mark, error) {
 	}
 
 	// A block that two parents name was added twice.
-	for seg, starts := range m.live {
+	for i := range m.segs {
+		sg := &m.segs[i]
+		if sg.dropped {
+			m.Blocks += sg.count
+			continue
+		}
+
+		starts := sg.starts
 		sort.Slice(starts, func(i, j int) bool { return starts[i] < starts[j] })
 		n := 0
 		for i, st := range starts {
@@ -109,55 +159,155 @@ func (s *Store) mark(pass bool) (*Mark, error) {
 			}
 		}
 
-		m.live[seg] = starts[:n]
+		sg.starts = starts[:n]
 		m.Blocks += uint64(n)
 	}
 
 	return m, nil
 }
 
-func (m *Mark) add(id uint64) {
+// add records that the block with the committed ID id is live.
+func (m *Mark) add(id uint64) error {
 	offset := idOffset(id)
 	seg := offset / m.segsz
-	m.live[seg] = append(m.live[seg], uint32((offset-seg*m.segsz)/blockAlign))
+	if seg >= uint64(len(m.segs)) {
+		return fmt.Errorf("mark: the block ID %#x is past the end of the disk", id)
+	}
+
+	sg := &m.segs[seg]
+	if sg.dropped {
+		sg.count++
+		return nil
+	}
+
+	if len(sg.starts) == cap(sg.starts) {
+		// The list grows much as append would grow it, by a known
+		// amount, and only if the limit has room for that.
+		n := cap(sg.starts)
+		switch {
+		case n == 0:
+			n = 16
+		case n < 256:
+			n *= 2
+		default:
+			n += n / 4
+		}
+
+		more := 4 * uint64(n-cap(sg.starts))
+		for m.limit != 0 && m.bytes+more > m.limit {
+			full := m.fullest(seg)
+			m.drop(full)
+			if full == seg {
+				sg.count++
+				return nil
+			}
+		}
+
+		starts := make([]uint32, len(sg.starts), n)
+		copy(starts, sg.starts)
+		sg.starts = starts
+		m.bytes += more
+		if m.bytes > m.Memory {
+			m.Memory = m.bytes
+		}
+	}
+
+	sg.starts = append(sg.starts, uint32((offset-seg*m.segsz)/blockAlign))
+	return nil
+}
+
+// fullest returns the number of the segment with the longest list, or
+// seg, which has a list, if none is longer than its own. A long list
+// takes the most memory, and its segment has the least to give a sweep.
+func (m *Mark) fullest(seg uint64) uint64 {
+	for i := range m.segs {
+		if len(m.segs[i].starts) > len(m.segs[seg].starts) {
+			seg = uint64(i)
+		}
+	}
+
+	return seg
+}
+
+// drop gives up the list of the segment numbered seg, and keeps its
+// length as the segment's count.
+func (m *Mark) drop(seg uint64) {
+	sg := &m.segs[seg]
+	m.bytes -= 4 * uint64(cap(sg.starts))
+	sg.count = uint64(len(sg.starts))
+	sg.starts = nil
+	sg.dropped = true
+	m.Dropped++
 }
 
 // Segments returns the numbers of the segments that hold live blocks, in
 // order. Segment n starts at the disk offset n times the segment size.
 func (m *Mark) Segments() []uint64 {
-	segs := make([]uint64, 0, len(m.live))
-	for seg := range m.live {
-		segs = append(segs, seg)
+	var segs []uint64
+	for i := range m.segs {
+		if m.Count(uint64(i)) != 0 {
+			segs = append(segs, uint64(i))
+		}
 	}
 
-	sort.Slice(segs, func(i, j int) bool { return segs[i] < segs[j] })
 	return segs
 }
 
 // Count returns the number of live blocks in the segment numbered seg.
+// If the mark dropped the segment's list, it is the number of IDs met
+// that name blocks there, which is no less.
 func (m *Mark) Count(seg uint64) int {
-	return len(m.live[seg])
+	if seg >= uint64(len(m.segs)) {
+		return 0
+	}
+
+	if sg := &m.segs[seg]; sg.dropped {
+		return int(sg.count)
+	}
+
+	return len(m.segs[seg].starts)
 }
 
 // Starts returns the disk offsets at which the live blocks of the segment
-// numbered seg start, in order.
-func (m *Mark) Starts(seg uint64) []uint64 {
-	offsets := make([]uint64, len(m.live[seg]))
-	for i, st := range m.live[seg] {
+// numbered seg start, in order. It returns false if the mark dropped the
+// segment's list: the segment has live blocks, and the mark cannot tell
+// where.
+func (m *Mark) Starts(seg uint64) ([]uint64, bool) {
+	if seg >= uint64(len(m.segs)) {
+		return nil, true
+	}
+
+	sg := &m.segs[seg]
+	if sg.dropped {
+		return nil, false
+	}
+
+	offsets := make([]uint64, len(sg.starts))
+	for i, st := range sg.starts {
 		offsets[i] = seg*m.segsz + uint64(st)*blockAlign
 	}
 
-	return offsets
+	return offsets, true
 }
 
-// IsLive reports whether the block with the committed ID id is live.
+// IsLive reports whether the block with the committed ID id is live. It
+// reports true for any block of a segment whose list the mark dropped:
+// the block may be live.
 func (m *Mark) IsLive(id uint64) bool {
 	offset := idOffset(id)
 	seg := offset / m.segsz
-	starts := m.live[seg]
+	if seg >= uint64(len(m.segs)) {
+		return false
+	}
+
+	sg := &m.segs[seg]
+	if sg.dropped {
+		return true
+	}
+
 	st := uint32((offset - seg*m.segsz) / blockAlign)
-	i := sort.Search(len(starts), func(i int) bool { return starts[i] >= st })
-	return i < len(starts) && starts[i] == st
+	i := sort.Search(len(sg.starts), func(i int) bool { return sg.starts[i] >= st })
+	return i < len(sg.starts) && sg.starts[i] == st
 }
 
 // freeze returns the committed IDs from which a mark starts: the root

@@ -42,9 +42,11 @@ Contents:
 - The free lists, the sweep and the allocator (fbca6a0; "The free
   list, the sweep and the allocator, as built", section 5). The disk
   format is version 3.
-- Committed with this revision of the note: a full disk no longer
-  stops the store ("A full disk, as built", section 5). No change to
-  the format.
+- A full disk no longer stops the store (823371d; "A full disk, as
+  built", section 5). No change to the format.
+- Committed with this revision of the note: the limit on the mark's
+  memory, and the sizes in navafs's statfs ("The mark's memory limit
+  and the sizes, as built", section 5). No change to the format.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -215,14 +217,18 @@ free block: | header 16 | ... |
   away keeps its entry with `IDNull`.
 - **The collector.** `Collect` marks the blocks that the held roots and
   the last commit's root table reach, and puts on each segment's list
-  the gaps between them.
+  the gaps between them. The mark keeps four bytes for each live
+  block. Past `Config.Markmem` (64 MB by default) it keeps only a
+  count for the segments with the most live blocks, and the pass
+  leaves those as they are.
 - **A full disk.** A write that finds no room fails with `ErrFull` and
   changes nothing; the store goes on working. A write that makes its
   file longer must leave the reserve (`Config.Reserve`, 16 MB by
   default) free. A write that does not may use it, since removing a
   file, cutting one short and changing one in place all need room for
   new blocks. Before it refuses a write the store commits, and runs a
-  pass of the collector if one may find room.
+  pass of the collector if one may find room. `Space` reports the
+  size of the disk, what is free, and what is free to longer files.
 - **Offset order is no longer time order.** A block's address says
   nothing of its age once space is reused. The fragment number is the
   order of writing.
@@ -467,8 +473,9 @@ All were in the original code.
   not mounted navafs: that needs root.
 - Limits: navafs keeps every file it has looked up in memory until it is
   removed or the server restarts; it checks no permissions, which the
-  Linux client's default `access=client` checks itself; its statfs
-  reports no sizes.
+  Linux client's default `access=client` checks itself. Its statfs
+  reported no sizes; it does now ("The mark's memory limit and the
+  sizes, as built").
 
 ### Entry leaves, as built
 
@@ -532,7 +539,8 @@ read-only; nothing uses its result yet. The two fixes below are commit
   node, and leaves the block cache and the disk cache as they are.
 - The result gives, for each segment, the offsets at which live blocks
   start, in order, and the counts of blocks found and read.
-- Not built: the limit on the mark's memory.
+- The limit on the mark's memory came later ("The mark's memory limit
+  and the sizes, as built").
 - Measured on the copy of Go's source tree in navafs (10,703 files in
   1,219 directories, 113 MB): 13,119 live blocks in 7 segments; 1,518
   blocks read, 0.99 MB, which is 0.9% of the data; 2.7 ms with the disk
@@ -776,8 +784,9 @@ describes the disk as it is now.
 - *The sweep takes every segment it may*, not only enough to reach an
   amount asked for.
 - *Not built:* the pass that starts when free space falls below a
-  mark; the limit on the mark's memory. The reserve came later
-  ("A full disk, as built").
+  mark. The reserve came later ("A full disk, as built"), and so did
+  the limit on the mark's memory ("The mark's memory limit and the
+  sizes, as built").
 
 **Two steps of the design that turned out not to carry safety.** The
 fault injections showed it: with either one removed, no crash state
@@ -959,7 +968,7 @@ hold is given up. Nothing in a read.
 - A write that names a range far past the end of its file, to replace
   the whole of it, is judged by the bytes the file holds. A caller
   cannot get into the reserve by naming a long range.
-- navafs does not report sizes in statfs.
+- navafs did not report sizes in statfs. It does now (below).
 
 **Verified.**
 
@@ -988,6 +997,124 @@ hold is given up. Nothing in a read.
   disk's were missed at first, and the tests named above for the room
   during a commit, the dropped block, the first write and the count of
   uncommitted bytes were written for them.
+
+### The mark's memory limit and the sizes, as built
+
+The disk format does not change.
+
+**The limit** (`mark.go`).
+
+- `Config.Markmem` is the most that the mark's lists of live blocks
+  may take, in bytes. `DefaultConfig` has 64 MB, which is the lists
+  of 16 million live blocks. Zero is no limit.
+- The mark keeps one list for each segment and grows it itself, by
+  the steps that `append` would take, so it knows what the lists
+  take. When a list must grow and the limit has no room for the
+  step, the mark drops the longest list it has at that moment, which
+  is the growing one if none is longer. It keeps the length as the
+  segment's count, and from then on counts the blocks it meets in
+  that segment without listing them.
+- That is the rule of section 7: the segments with the most live
+  blocks are the ones least worth sweeping.
+- The sweep leaves a segment without a list as it is. `Starts`
+  returns false for one, so that no caller takes a missing list for
+  an empty one, and `IsLive` calls every block of it live.
+- The count of a segment without a list is of IDs met, not of
+  blocks: a block that two blocks name is counted twice, there and
+  in `Mark.Blocks`.
+- `Mark.Memory` is the most that the lists took, and `Mark.Dropped`
+  the number of lists dropped.
+- The mark now refuses an ID past the end of the disk. Before, it
+  recorded one that named plain data without looking.
+
+**Limits of the limit.**
+
+- It covers the lists only. The mark also keeps the set of the
+  blocks it has read, one entry for each index node and entry leaf,
+  and 40 bytes for each segment, which is 2.6 MB for a terabyte.
+  When a list grows, the array it leaves is Go's garbage until the
+  collector of the Go runtime takes it.
+- "Longest at that moment" depends on the order of the walk. A
+  segment that ends with the most live blocks keeps its list if the
+  mark meets its blocks late, after it has dropped others.
+- The count is of blocks, not of bytes. A segment of many small live
+  blocks with large gaps between them loses its list before a
+  segment of a few large blocks and no gap. On a store whose live
+  blocks need more than the limit, such a segment is never swept.
+  No workload has been measured for it.
+- The default is a guess.
+- The lists take more than four bytes for each live block. A list
+  holds a block once for each ID met that names it, until the mark
+  ends and sorts it; and a list's capacity runs ahead of its length
+  by up to a quarter. On the copy of Go's source tree, read back
+  through navafs, the lists took 104 KB for 13,120 live blocks, eight
+  bytes each: navafs holds every file it has looked up, so the mark
+  meets each file's root twice, as a held root and in its directory.
+  After the removal of 4,796 names the figures were 65 KB for 7,823
+  blocks. No list was dropped in either.
+
+**The sizes** (`Store.Space`, and `Statfs` in navafs).
+
+- `Space` returns three numbers of bytes. `Total` is the segments
+  less their headers. `Free` is what lies in free blocks less the
+  blocks not yet committed, which is the figure that a write is
+  checked against. `Avail` is `Free` less the reserve: what a write
+  that makes its file longer may use.
+- A store that has not counted its free space does so for the first
+  call, as it does for the first write.
+- navafs reports them in blocks of 4,096 bytes as the blocks of the
+  file system, those free, and those available. It reports no count
+  of files: it has no limit on them.
+
+**What the sizes leave out.**
+
+- Space that files on the disk gave up is not free until a pass of
+  the collector lists it, and a pass runs only when a write finds no
+  room. After files are removed, `df` shows the room they left only
+  after the next pass. A program that asks before it writes may be
+  told of less room than a write would find. The pass that starts
+  when free space runs low, which is not built, would narrow this.
+- Until the next commit, the uncommitted blocks that later writes
+  replaced count as taken. In the test, a 1 MB file written through
+  9P took 5 MB from the free figure until the commit, and 1 MB after
+  it. The same count decides whether a write is let in; there the
+  store commits before it refuses.
+
+**Verified.**
+
+- `mark_test.go`. `TestMarkLimit`: on a store of eight segments with
+  6 to 48 live blocks each among garbage, marks with six limits,
+  from one that every list fits to one that none does. Each keeps
+  within its limit, reads the same blocks as a mark with no limit,
+  has the same lists for the segments it kept, and has a count no
+  less than the live blocks for the others. `TestMarkDrop` drives the
+  lists directly: the longest is the one dropped; the growing one,
+  when it is the longest; the blocks met afterwards are counted; an
+  ID past the last segment is refused.
+- `sweep_test.go`. `TestCollectLimit`: a pass with half the memory
+  that the lists need sweeps the segments whose lists it kept and
+  leaves the free lists of the others as they were. A second pass
+  with no limit sweeps those. The blocks read the same after a
+  restart.
+- `full_test.go`. `TestSpace`: a new disk is all free; a file takes
+  its room when it is written; when a longer file is refused, less
+  than it needs is available and the reserve is free; what is let go
+  is free after a pass; a store that was just opened reads the lists
+  to answer.
+- navafs. `TestDotlMisc` checks the three figures of statfs on an
+  empty disk, after a 1 MB file is written, and after it is
+  committed. `TestDiskFull` checks that the full disk reports nothing
+  available and no more than the reserve free.
+- The four new tests of the store passed 200 runs in a row.
+- All tests pass under the race detector. `TestCrash` seeds 1–40
+  pass. The copy of Go's source tree, the two experiments, `navafsx`
+  and `navatest` pass as before.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 27 of the mark, 13 of them for the limit; 29
+  of the full disk, 4 of them for `Space`; 40 of navafs, 4 of them
+  for statfs; and as before 28 of the sweep and the allocator, 18 of
+  the chain, 17 of the hold rule, 13 of entry leaves, 9 of the
+  format.
 
 ## 6. The cleaner
 
@@ -1490,8 +1617,9 @@ The block header and the ID do not change.
 - **The smallest listed gap.** One largest block is simple and fits the
   maps of section 6. A store of small files may strand more space in
   smaller gaps. The file-system workloads must be measured for it.
-- **The mark's memory limit**, and what a pass costs on a hundred
-  million files, which is arithmetic so far.
+- **The mark's memory limit** is built (section 5); its default, 64
+  MB, is a guess. What a pass costs on a hundred million files is
+  arithmetic so far.
 - **The interval between checkpoints**, which bounds the chain that
   recovery follows.
 - **Reading every segment header at mount**: 65,536 small reads for a
@@ -1508,9 +1636,8 @@ The block header and the ID do not change.
 2. The root table, the chain, the checkpoint and the hold rule.
    **Built (section 5).**
 3. The free list, the sweep and the allocator. **Built (section 5)**,
-   but for the pass that starts when free space runs low and the limit
-   on the mark's memory. Section 5 lists where the build departs from
-   the text above.
+   but for the pass that starts when free space runs low. Section 5
+   lists where the build departs from the text above.
 
 ### No pointer to a reused extent (decided; the hold rule is built, section 5)
 
@@ -1782,12 +1909,12 @@ author on 2026-12-09.
 | `crash_test.go`, `disk_test.go`, `navawi_test.go` | The tests of steps 1 and 4 |
 | `entries_test.go` | The tests of entry leaves |
 | `format_test.go` | The tests of the block ID, the alignment and the format version |
-| `mark.go`, `mark_test.go` | The read-only mark and its tests |
+| `mark.go`, `mark_test.go` | The mark, with the limit on its memory, and its tests |
 | `segment.go`, `chain_test.go` | The segments, their free lists, the allocator, the chain of fragments and the checkpoint; the tests of the chain |
 | `roots.go`, `roots_test.go` | The root table and `Ref`, and their tests |
 | `hold_test.go` | The tests of the hold rule |
 | `sweep.go`, `sweep_test.go` | The collector's pass and sweep, and the tests of the free lists, the allocator and the reuse of space |
-| `full_test.go` | The tests of a full disk: what is refused, what goes on, and when the store looks for room |
+| `full_test.go` | The tests of a full disk: what is refused, what goes on, when the store looks for room, and what `Space` reports |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |

@@ -928,8 +928,36 @@ func TestDotlMisc(t *testing.T) {
 	c := tf.mount()
 	writeFile(t, c, "/a", nil)
 	st, err := c.Statfs(c.Root)
-	if err != nil || st.Type != v9fsMagic {
+	if err != nil || st.Type != v9fsMagic || st.Bsize != blockSize {
 		t.Fatalf("statfs: %+v, %v", st, err)
+	}
+
+	// The sizes: the disk less a few headers; what is free, of which
+	// the reserve is not available. A file takes its room when it is
+	// written, and until the commit so do the blocks that its later
+	// writes replaced.
+	reserve := testConfig.Reserve / blockSize
+	if st.Blocks > testDiskSize/blockSize || st.Blocks < testDiskSize/blockSize-8 {
+		t.Errorf("statfs: %d blocks on a disk of %d", st.Blocks, testDiskSize/blockSize)
+	}
+	if st.Bfree > st.Blocks || st.Bfree < st.Blocks-8 || st.Bavail > st.Bfree-reserve || st.Bavail < st.Bfree-reserve-1 {
+		t.Errorf("statfs on an empty disk: %d blocks, %d free, %d available, with %d in reserve", st.Blocks, st.Bfree, st.Bavail, reserve)
+	}
+	writeFile(t, c, "/big", make([]byte, 1<<20))
+	written, err := c.Statfs(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := st.Bfree - written.Bfree; used < 1<<20/blockSize || st.Bavail-written.Bavail != used {
+		t.Errorf("statfs after a file of 1 MB was written: %+v; before it: %+v", written, st)
+	}
+	syncStore(t)
+	after, err := c.Statfs(c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := st.Bfree - after.Bfree; used < 1<<20/blockSize || used > 1<<20/blockSize+8 || st.Bavail-after.Bavail != used || after.Blocks != st.Blocks {
+		t.Errorf("statfs after a file of 1 MB was committed: %+v; before it: %+v", after, st)
 	}
 	if _, err := c.Getxattr(mustWalk(t, c, "/a"), "user.x"); errno(err) != ninep.EOPNOTSUPP {
 		t.Fatalf("getxattr: %v", err)
@@ -1145,6 +1173,11 @@ func TestDiskFull(t *testing.T) {
 	}
 	check()
 	syncStore(t)
+
+	// Nothing is reported as available, and the reserve as free.
+	if st, err := c.Statfs(c.Root); err != nil || st.Bavail != 0 || st.Bfree == 0 || st.Bfree > testConfig.Reserve/blockSize {
+		t.Errorf("statfs on the full disk: %+v, %v", st, err)
+	}
 
 	// What needs more room is refused, and changes nothing.
 	if err := tryWriteFile(c, "/new", []byte("x")); errno(err) != uint32(syscall.ENOSPC) {

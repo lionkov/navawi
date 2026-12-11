@@ -38,8 +38,10 @@ type sweep struct {
 // written while it runs.
 //
 // A segment that the allocator writes into during the pass, or that the
-// chain of fragments ends in, is left for a later pass. A gap smaller
-// than the smallest free block that the store uses is not listed.
+// chain of fragments ends in, is left for a later pass. So is a segment
+// whose list of live blocks the mark dropped to keep within
+// Config.Markmem. A gap smaller than the smallest free block that the
+// store uses is not listed.
 //
 // A crash during a pass loses no data. It can leave the space of a
 // segment off the lists until the next pass.
@@ -63,14 +65,6 @@ func (s *Store) Collect() (*Collection, error) {
 // collect is Collect. The caller holds s.gc.
 func (s *Store) collect() (*Collection, error) {
 	sm := s.sm
-	sm.Lock()
-	err := sm.load()
-	nseg := uint64(len(sm.listed))
-	sm.Unlock()
-	if err != nil {
-		return nil, err
-	}
-
 	m, err := s.mark(true)
 	if err != nil {
 		return nil, err
@@ -85,7 +79,7 @@ func (s *Store) collect() (*Collection, error) {
 	}
 
 	// The segments with the fewest live blocks have the most to give.
-	segs := make([]uint64, nseg)
+	segs := make([]uint64, len(m.segs))
 	for i := range segs {
 		segs[i] = uint64(i)
 	}
@@ -95,11 +89,14 @@ func (s *Store) collect() (*Collection, error) {
 	r := &markReader{disk: s.disk, ahead: BTHeaderSize}
 	var sweeps []sweep
 	for _, seg := range segs {
-		if !sm.beginSweep(seg) {
+		// Without the list of a segment's live blocks, nothing in
+		// the segment can be called free.
+		starts, ok := m.Starts(seg)
+		if !ok || !sm.beginSweep(seg) {
 			continue
 		}
 
-		gaps, err := s.gaps(r, seg, m.Starts(seg))
+		gaps, err := s.gaps(r, seg, starts)
 		if err != nil {
 			sm.endSweep(seg, false, 0)
 			for _, sw := range sweeps {

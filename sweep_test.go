@@ -68,7 +68,11 @@ func freeLists(st *Store, crashed bool) (map[uint64][]extent, error) {
 func liveExtents(st *Store, m *Mark, seg uint64) ([]extent, error) {
 	var live []extent
 	hdr := make([]byte, BTHeaderSize)
-	for _, start := range m.Starts(seg) {
+	starts, ok := m.Starts(seg)
+	if !ok {
+		return nil, fmt.Errorf("the mark has no list for segment %d", seg)
+	}
+	for _, start := range starts {
 		if _, err := st.disk.ReadAt(hdr, int64(start)); err != nil {
 			return nil, err
 		}
@@ -185,6 +189,23 @@ func wantLists(t *testing.T, st *Store, busy map[uint64]bool) map[uint64][]exten
 	return want
 }
 
+// blockImage returns the contents of the committed blocks that the file
+// root reaches, by their IDs.
+func blockImage(t *testing.T, st *Store, root uint64) map[uint64][]byte {
+	t.Helper()
+	blocks := map[uint64]uint32{}
+	reach(t, st, root, blocks)
+	data := map[uint64][]byte{}
+	for id := range blocks {
+		b, err := st.bc.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[id] = append([]byte(nil), b.Data...)
+	}
+	return data
+}
+
 // A pass lists exactly the gaps between live blocks that are large
 // enough, in every segment but the one the allocator writes into. The
 // files read as before, from the disk and after a restart, and a second
@@ -199,17 +220,7 @@ func TestCollect(t *testing.T) {
 	}
 	image := func() map[uint64][]byte {
 		t.Helper()
-		blocks := map[uint64]uint32{}
-		reach(t, st, root, blocks)
-		data := map[uint64][]byte{}
-		for id := range blocks {
-			b, err := st.bc.Get(id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			data[id] = append([]byte(nil), b.Data...)
-		}
-		return data
+		return blockImage(t, st, root)
 	}
 	before := image()
 
@@ -920,4 +931,105 @@ func TestSweepKeepsAllocatorOut(t *testing.T) {
 		t.Fatalf("after the sweep %d fragments were written, and the chain ends at %d", len(states), states[len(states)-1].tip)
 	}
 	checkListOrder(t, d, 0, segsz)
+}
+
+// A pass whose mark dropped the lists of some segments leaves the free
+// lists of those segments as they were, and sweeps the others. A later
+// pass, with memory for every list, sweeps them.
+func TestCollectLimit(t *testing.T) {
+	st, d, root := limitStore(t)
+	if err := st.SetRoot("records", root); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sync(root); err != nil {
+		t.Fatal(err)
+	}
+	image := blockImage(t, st, root)
+	all, err := st.Mark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := freeLists(st, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st.conf.Markmem = all.Memory / 2
+	c, err := st.Collect()
+	st.conf.Markmem = 0
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := c.Mark
+	if m.Dropped < 2 || m.Dropped > len(all.Segments())-2 || m.Memory > all.Memory/2 {
+		t.Fatalf("the mark dropped %d lists of %d and took %d bytes of %d", m.Dropped, len(all.Segments()), m.Memory, all.Memory/2)
+	}
+	if c.Swept < 2 || c.Gained == 0 {
+		t.Fatalf("the pass: %+v", *c)
+	}
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// The lists of the segments that the mark kept are those that the
+	// live blocks call for; the others are as they were.
+	check := func(st *Store, dropped func(seg uint64) bool) {
+		t.Helper()
+		tipseg := st.sm.tip / st.sm.segsz
+		lists, err := freeLists(st, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := wantLists(t, st, map[uint64]bool{tipseg: true})
+		for seg := uint64(0); seg < uint64(len(st.sm.listed)); seg++ {
+			switch {
+			case seg == tipseg:
+			case dropped(seg):
+				if fmt.Sprint(lists[seg]) != fmt.Sprint(before[seg]) {
+					t.Errorf("segment %d, which the mark had no list for: the free list %v; it was %v", seg, lists[seg], before[seg])
+				}
+				if fmt.Sprint(lists[seg]) == fmt.Sprint(want[seg]) {
+					t.Errorf("segment %d, which the mark had no list for, has nothing to sweep", seg)
+				}
+			case fmt.Sprint(lists[seg]) != fmt.Sprint(want[seg]):
+				t.Errorf("segment %d: the free list %v, want %v", seg, lists[seg], want[seg])
+			}
+		}
+	}
+	check(st, func(seg uint64) bool {
+		_, ok := m.Starts(seg)
+		return !ok
+	})
+
+	c, err = st.Collect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Mark.Dropped != 0 || c.Swept < m.Dropped-1 || c.Gained == 0 {
+		t.Fatalf("the pass with no limit: %+v, %d lists dropped", *c, c.Mark.Dropped)
+	}
+	check(st, func(uint64) bool { return false })
+
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = OpenDisk(d, testConfig); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if root, err = st.Root("records"); err != nil {
+		t.Fatal(err)
+	}
+	got := blockImage(t, st, root)
+	if len(got) != len(image) {
+		t.Fatalf("after a restart the root reaches %d blocks; it reached %d", len(got), len(image))
+	}
+	for id, data := range got {
+		if !bytes.Equal(data, image[id]) {
+			t.Fatalf("after a restart the block %#x changed", id)
+		}
+	}
 }

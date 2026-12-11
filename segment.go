@@ -293,6 +293,20 @@ func (sm *SegmentManager) freeBytes() (uint64, bool) {
 	return free, true
 }
 
+// bodyBytes returns the size of all the segments less their headers. The
+// lists have been read.
+func (sm *SegmentManager) bodyBytes() uint64 {
+	sm.Lock()
+	defer sm.Unlock()
+	total := uint64(0)
+	for seg := range sm.listed {
+		start, end := sm.body(uint64(seg) * sm.segsz)
+		total += end - start
+	}
+
+	return total
+}
+
 // rootTable returns the ID of the root table as of the last fragment.
 func (sm *SegmentManager) rootTable() uint64 {
 	sm.Lock()

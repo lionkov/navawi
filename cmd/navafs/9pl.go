@@ -25,8 +25,25 @@ const (
 var errNoXattrs error = &ninep.Error{Err: "extended attributes not supported", Errornum: ninep.EOPNOTSUPP}
 var errNotSymlink error = &ninep.Error{Err: "not a symbolic link", Errornum: ninep.EINVAL}
 
+// Statfs reports the sizes that the store gives, in blocks of blockSize
+// bytes: the free space, and under "available" the part of it that new
+// and longer files may take. navafs has no limit on the number of files
+// and reports none.
 func (*Fs) Statfs(req *srv.Req) {
-	req.RespondRstatfs(&ninep.Statfs{Type: v9fsMagic, Bsize: blockSize, Namelen: 255})
+	sp, err := store.Space()
+	if err != nil {
+		req.RespondError(storeErr(err))
+		return
+	}
+
+	req.RespondRstatfs(&ninep.Statfs{
+		Type:    v9fsMagic,
+		Bsize:   blockSize,
+		Blocks:  sp.Total / blockSize,
+		Bfree:   sp.Free / blockSize,
+		Bavail:  sp.Avail / blockSize,
+		Namelen: 255,
+	})
 }
 
 func (*Fs) Lopen(req *srv.Req) {

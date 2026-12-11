@@ -756,3 +756,114 @@ func TestFirstWrite(t *testing.T) {
 		t.Fatalf("read %d bytes, error %v", len(got), err)
 	}
 }
+
+// Space reports the size of the segments less their headers, the free
+// blocks less what is not committed, and the part of that which the
+// reserve leaves to longer files.
+func TestSpace(t *testing.T) {
+	const nseg = 8
+	const reserve = 100 * 1024
+
+	conf := testConfig
+	conf.Maxuncommitted = 4 * 1024 * 1024
+	conf.Reserve = reserve
+	st, d := newTestStore(t, nseg*int(conf.Segmentsz), conf)
+	space := func() Space {
+		t.Helper()
+		sp, err := st.Space()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.sm.Lock()
+		listed := st.sm.listed != nil
+		st.sm.Unlock()
+		free, _ := st.sm.freeBytes()
+		st.bc.Lock()
+		free -= uint64(st.bc.ucsize)
+		st.bc.Unlock()
+		if !listed || sp.Free != free {
+			t.Fatalf("%d bytes are reported free; the lists are read: %v, and the free blocks less the uncommitted have %d", sp.Free, listed, free)
+		}
+		if sp.Free > sp.Total || (sp.Free >= reserve && sp.Avail != sp.Free-reserve) || (sp.Free < reserve && sp.Avail != 0) {
+			t.Fatalf("the space: %+v", sp)
+		}
+		return sp
+	}
+
+	// On a new disk all is free but the headers of the free blocks'
+	// segments, and the store asks the disk before any write does.
+	sp := space()
+	total := uint64(nseg*(conf.Segmentsz-SGHeaderSize) - (3*CKSize - SGHeaderSize))
+	if sp.Total != total || sp.Free != total {
+		t.Fatalf("a new disk: %+v, want %d bytes in all, and free", sp, total)
+	}
+
+	// A file takes its room when it is written, not when it is
+	// committed.
+	data := bytes.Repeat([]byte("space "), 2000)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.bc.Lock()
+	ucsize := uint64(st.bc.ucsize)
+	st.bc.Unlock()
+	written := space()
+	if ucsize < uint64(len(data)) || written.Free != sp.Free-ucsize {
+		t.Fatalf("after a write of %d bytes in blocks, %d are free; %d were", ucsize, written.Free, sp.Free)
+	}
+	if err := st.Sync(root); err != nil {
+		t.Fatal(err)
+	}
+	if synced := space(); synced.Free > written.Free || synced.Free+1024 < written.Free {
+		t.Fatalf("after the commit %d bytes are free; %d were before it", synced.Free, written.Free)
+	}
+
+	// When a longer file is refused, less than it needs is available.
+	roots := []uint64{root}
+	for {
+		root, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err == ErrFull {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots = append(roots, root)
+	}
+	full := space()
+	if full.Avail >= ucsize || full.Free < reserve {
+		t.Fatalf("on a disk with no room for a file of %d bytes in blocks: %+v", ucsize, full)
+	}
+
+	// What is let go is free after a pass of the collector.
+	for _, root := range roots[1:] {
+		if err := st.Forget(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if sp := space(); sp.Avail < 2*uint64(conf.Segmentsz) {
+		t.Fatalf("after the files were let go and a pass: %+v", sp)
+	}
+
+	// A store that was just opened reads the lists to answer.
+	if err := st.SetRoot("file", roots[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = OpenDisk(d, conf); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if sp := space(); sp.Avail < 2*uint64(conf.Segmentsz) {
+		t.Fatalf("after a restart: %+v", sp)
+	}
+}

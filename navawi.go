@@ -21,6 +21,11 @@ type Config struct {
 	// for the writes that do not: those that remove, cut short or
 	// change in place. They too need room for their new blocks.
 	Reserve		uint64
+	// The most memory, in bytes, that a mark of the collector uses for
+	// its lists of live blocks, four bytes a block. Past it the mark
+	// drops the lists of the segments with the most live blocks, and
+	// the pass does not sweep them. Zero is no limit.
+	Markmem		uint64
 	Committime	time.Duration	// time between periodic commits
 }
 
@@ -33,6 +38,7 @@ var DefaultConfig = Config {
 	Bcachesz:	16*1024,
 	Maxuncommitted:	64*1024*1024,
 	Reserve:	16*1024*1024,
+	Markmem:	64*1024*1024,
 	Committime:	30*time.Second,
 }
 
@@ -175,6 +181,51 @@ func (s *Store) HandleStats(mux *http.ServeMux) {
 
 func (s *Store) Stats() string {
 	return s.bc.Stats()
+}
+
+// A Space is the room on a store's disk, in bytes.
+type Space struct {
+	// Total is the size of the segments less their headers.
+	Total	uint64
+
+	// Free is what lies in free blocks, less the blocks that are not
+	// committed yet; until the next commit drops them, those include
+	// the blocks that later writes replaced. What files on the disk
+	// gave up since the last pass of the collector is not in it until
+	// a pass finds it.
+	Free	uint64
+
+	// Avail is the part of Free that a write which makes its file
+	// longer may use: Free less the reserve.
+	Avail	uint64
+}
+
+// Space reports the room on the disk. The first call after the store is
+// opened, if no Write came before it, reads the header of every segment.
+func (s *Store) Space() (Space, error) {
+	bc := s.bc
+	bc.Lock()
+	err, known := bc.err, bc.freeKnown
+	bc.Unlock()
+	if err==nil && !known {
+		err = s.countFree()
+	}
+
+	if err!=nil {
+		return Space{}, err
+	}
+
+	sp := Space{Total: s.sm.bodyBytes()}
+	bc.Lock()
+	if n := uint64(bc.ucsize); bc.free > n {
+		sp.Free = bc.free - n
+	}
+
+	if sp.Free > bc.reserve {
+		sp.Avail = sp.Free - bc.reserve
+	}
+	bc.Unlock()
+	return sp, nil
 }
 
 // countFree counts the free space on the disk, for the first write since

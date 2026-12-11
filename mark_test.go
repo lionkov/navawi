@@ -69,8 +69,8 @@ func checkMark(t *testing.T, st *Store, m *Mark, want map[uint64]uint32) {
 	n := 0
 	last := uint64(0)
 	for _, seg := range m.Segments() {
-		starts := m.Starts(seg)
-		if len(starts) != m.Count(seg) || len(starts) == 0 {
+		starts, ok := m.Starts(seg)
+		if !ok || len(starts) != m.Count(seg) || len(starts) == 0 {
 			t.Fatalf("segment %d: %d starts, count %d", seg, len(starts), m.Count(seg))
 		}
 		for _, offset := range starts {
@@ -413,5 +413,196 @@ func TestMarkConcurrent(t *testing.T) {
 	case err := <-failed:
 		t.Fatal(err)
 	default:
+	}
+}
+
+// limitStore makes a store whose segments hold different numbers of live
+// blocks, among garbage: eight groups of small files, each larger than
+// the one before, with a segment's worth of garbage after each. It
+// returns the root of a file of records that names the files, which is
+// committed and is the only root held.
+func limitStore(t *testing.T) (*Store, *memDisk, uint64) {
+	t.Helper()
+	st, d := newTestStore(t, 2*1024*1024, testConfig)
+	var files []uint64
+	for group := 1; group <= 8; group++ {
+		for i := 0; i < 6*group; i++ {
+			data := []byte(fmt.Sprintf("file %d of group %d", i, group))
+			id, err := st.Write(0, 0, 0, len(data), data, BTData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, id)
+		}
+		for i := 0; i < 7; i++ {
+			id, err := st.Write(0, 0, 0, 8192, bytes.Repeat([]byte{byte(i)}, 8192), BTData)
+			if err == nil {
+				err = st.Sync(id)
+			}
+			if err == nil {
+				err = st.Forget(id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	data := records(files...)
+	root, err := st.Write(0, 0, 0, len(data), data, btTestRecords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range files {
+		if err := st.Forget(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Sync(root); err != nil {
+		t.Fatal(err)
+	}
+	return st, d, root
+}
+
+// A mark with a limit on its memory keeps its lists within the limit. It
+// drops the lists of some segments and keeps a count for each; the lists
+// that it keeps are those of a mark with no limit, and it reads the same
+// blocks.
+func TestMarkLimit(t *testing.T) {
+	st, _, root := limitStore(t)
+	defer st.Close()
+	want := map[uint64]uint32{}
+	reach(t, st, root, want)
+	reach(t, st, st.bc.roottab, want)
+	all, err := st.Mark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMark(t, st, all, want)
+	segs := all.Segments()
+	if all.Dropped != 0 || all.Memory < 16*4*uint64(len(segs)) || len(segs) < 6 {
+		t.Fatalf("the mark with no limit: %d lists dropped, %d bytes, %d segments", all.Dropped, all.Memory, len(segs))
+	}
+
+	for _, limit := range []uint64{all.Memory, all.Memory - 1, all.Memory / 2, all.Memory / 4, 64, 63} {
+		st.conf.Markmem = limit
+		m, err := st.Mark()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Memory > limit {
+			t.Errorf("limit %d: the lists took %d bytes", limit, m.Memory)
+		}
+		switch {
+		case limit == all.Memory:
+			if m.Dropped != 0 {
+				t.Errorf("limit %d, which every list fits: %d lists dropped", limit, m.Dropped)
+			}
+			checkMark(t, st, m, want)
+		case limit < 64:
+			if m.Dropped != len(segs) || m.Memory != 0 {
+				t.Errorf("limit %d, which no list fits: %d lists dropped of %d, %d bytes", limit, m.Dropped, len(segs), m.Memory)
+			}
+		case m.Dropped == 0 || m.Dropped >= len(segs):
+			t.Errorf("limit %d: %d lists dropped of %d", limit, m.Dropped, len(segs))
+		}
+		if m.Read != all.Read || m.ReadBytes != all.ReadBytes {
+			t.Errorf("limit %d: the mark read %d blocks of %d bytes; with no limit, %d of %d", limit, m.Read, m.ReadBytes, all.Read, all.ReadBytes)
+		}
+		if fmt.Sprint(m.Segments()) != fmt.Sprint(segs) {
+			t.Errorf("limit %d: live blocks in the segments %v, want %v", limit, m.Segments(), segs)
+		}
+
+		dropped, blocks := 0, 0
+		for _, seg := range segs {
+			wantStarts, _ := all.Starts(seg)
+			starts, ok := m.Starts(seg)
+			if ok {
+				if fmt.Sprint(starts) != fmt.Sprint(wantStarts) || m.Count(seg) != len(starts) {
+					t.Errorf("limit %d, segment %d: the list %v, count %d, want %v", limit, seg, starts, m.Count(seg), wantStarts)
+				}
+				if m.IsLive(wantStarts[0] + blockAlign) {
+					t.Errorf("limit %d, segment %d: a block that is not live is called live", limit, seg)
+				}
+				blocks += len(starts)
+				continue
+			}
+
+			dropped++
+			blocks += m.Count(seg)
+			if starts != nil || m.Count(seg) < len(wantStarts) {
+				t.Errorf("limit %d, segment %d, whose list was dropped: the list %v, count %d; %d blocks are live", limit, seg, starts, m.Count(seg), len(wantStarts))
+			}
+			if !m.IsLive(wantStarts[0]) || !m.IsLive(wantStarts[0]+blockAlign) {
+				t.Errorf("limit %d, segment %d, whose list was dropped: a block is called dead", limit, seg)
+			}
+		}
+		if dropped != m.Dropped || m.Blocks != uint64(blocks) || m.Blocks < all.Blocks {
+			t.Errorf("limit %d: %d lists dropped, %d segments without one; %d blocks, the segments have %d, and %d are live", limit, m.Dropped, dropped, m.Blocks, blocks, all.Blocks)
+		}
+	}
+}
+
+// When a list must grow past the limit, the mark drops the longest list
+// and keeps its length. The blocks met later in that segment are counted.
+// A list that is itself the longest is the one dropped.
+func TestMarkDrop(t *testing.T) {
+	const segsz = 1 << 16
+	m := &Mark{segsz: segsz, limit: 4 * (128 + 16 + 16), segs: make([]segMark, 4)}
+	next := make([]uint64, 4)
+	add := func(seg uint64, n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			if err := m.add(seg*segsz + 4096 + next[seg]*blockAlign); err != nil {
+				t.Fatal(err)
+			}
+			next[seg]++
+		}
+	}
+	check := func(when string, bytes uint64, dropped int, counts ...int) {
+		t.Helper()
+		if m.bytes != bytes || m.Dropped != dropped {
+			t.Fatalf("%s: the lists take %d bytes and %d are dropped, want %d and %d", when, m.bytes, m.Dropped, bytes, dropped)
+		}
+		for seg, n := range counts {
+			if m.Count(uint64(seg)) != n {
+				t.Fatalf("%s: segment %d has the count %d, want %d", when, seg, m.Count(uint64(seg)), n)
+			}
+		}
+	}
+
+	add(1, 100)
+	add(2, 10)
+	add(3, 16)
+	check("at the limit", 4*(128+16+16), 0, 0, 100, 10, 16)
+
+	add(3, 1)
+	check("past the limit", 4*(16+32), 1, 0, 100, 10, 17)
+	if _, ok := m.Starts(1); ok {
+		t.Fatal("the longest list was not the one dropped")
+	}
+	add(1, 1)
+	check("after a block in the segment without a list", 4*(16+32), 1, 0, 101, 10, 17)
+
+	add(3, 111)
+	check("at the limit again", 4*(16+128), 1, 0, 101, 10, 128)
+	add(3, 1)
+	check("past the limit again", 4*16, 2, 0, 101, 10, 129)
+	if _, ok := m.Starts(3); ok {
+		t.Fatal("the list that grew, the longest, was not the one dropped")
+	}
+	if m.Memory != 4*(128+16+16) {
+		t.Errorf("the lists took %d bytes at the most, want %d", m.Memory, 4*(128+16+16))
+	}
+
+	starts, ok := m.Starts(2)
+	if !ok || len(starts) != 10 || starts[0] != 2*segsz+4096 || starts[9] != 2*segsz+4096+9*blockAlign {
+		t.Errorf("the list that was kept: %v, %v", starts, ok)
+	}
+	if starts, ok := m.Starts(0); !ok || len(starts) != 0 {
+		t.Errorf("the segment with no live block: %v, %v", starts, ok)
+	}
+	if err := m.add(4*segsz + 4096); err == nil {
+		t.Error("the mark took a block past the last segment")
 	}
 }
