@@ -156,6 +156,8 @@ func (f *File) Read(offset uint64, buf []byte) (int, error) {
 
 	count, err, _ := store.Read(root, offset, buf, true)
 	release(root)
+	counters.reads.Add(1)
+	counters.read.Add(uint64(count))
 	return count, err
 }
 
@@ -188,6 +190,8 @@ func (f *File) Write(offset uint64, data []byte, appending bool) (int, error) {
 		return 0, err
 	}
 
+	counters.writes.Add(1)
+	counters.written.Add(uint64(len(data)))
 	return len(data), nil
 }
 
@@ -557,6 +561,7 @@ func syncFs() error {
 
 	err := store.Sync(id)
 	release(id)
+	counters.syncs.Add(1)
 	return storeErr(err)
 }
 

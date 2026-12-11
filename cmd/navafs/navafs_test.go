@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,6 +36,7 @@ type testFs struct {
 	path    string
 	disk    *crashDisk
 	version string // the dialect that mount asks for
+	conf    navawi.Config
 	clients []*clnt.Clnt
 }
 
@@ -69,7 +73,13 @@ var dialects = []string{"9P2000.u", "9P2000.L"}
 
 func newTestFs(t *testing.T, version string) *testFs {
 	t.Helper()
-	tf := &testFs{t: t, path: filepath.Join(t.TempDir(), "disk"), version: version}
+	return newTestFsConf(t, version, testConfig)
+}
+
+// newTestFsConf is newTestFs with the store opened as conf says.
+func newTestFsConf(t *testing.T, version string, conf navawi.Config) *testFs {
+	t.Helper()
+	tf := &testFs{t: t, path: filepath.Join(t.TempDir(), "disk"), version: version, conf: conf}
 	f, err := os.Create(tf.path)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +114,7 @@ func (tf *testFs) start() {
 		tf.t.Fatal(err)
 	}
 	tf.disk = &crashDisk{File: f}
-	if err := setup(tf.disk, testConfig); err != nil {
+	if err := setup(tf.disk, tf.conf); err != nil {
 		tf.t.Fatal(err)
 	}
 }
@@ -158,9 +168,14 @@ func (tf *testFs) crash() *clnt.Clnt {
 // mount connects a client that asks for the testFs's dialect.
 func (tf *testFs) mount() *clnt.Clnt {
 	tf.t.Helper()
+	return tf.mountAs(ninep.OsUsers.Uid2User(os.Geteuid()))
+}
+
+// mountAs connects a client that attaches as user.
+func (tf *testFs) mountAs(user ninep.User) *clnt.Clnt {
+	tf.t.Helper()
 	sc, cc := net.Pipe()
 	fs.NewConn(sc)
-	user := ninep.OsUsers.Uid2User(os.Geteuid())
 	c, err := clnt.MountConnVersion(cc, "", 8192, user, tf.version)
 	if err != nil {
 		tf.t.Fatal(err)
@@ -749,6 +764,64 @@ func TestDotlAttr(t *testing.T) {
 	check()
 	c = tf.restart()
 	check()
+}
+
+// An attachUser is a user as a Tattach names one: by name, by number, or
+// by both.
+type attachUser struct {
+	name string
+	id   uint32
+}
+
+func (u attachUser) Name() string              { return u.name }
+func (u attachUser) Id() int                   { return int(u.id) }
+func (u attachUser) Groups() []ninep.Group     { return nil }
+func (u attachUser) IsMember(ninep.Group) bool { return false }
+
+// A file belongs to the user of the attach it was made over, and to the
+// group that the request names. The Linux client names the user by number
+// alone when it attaches for a user, as access=user has it do. It names
+// "nobody", with no number, when it attaches for the mount, and with
+// access=any every user works over that attach.
+func TestDotlAttachOwner(t *testing.T) {
+	nobody := ninep.OsUsers.Uname2User("nobody")
+	if nobody == nil {
+		t.Skip("this system has no user nobody")
+	}
+	tf := newTestFs(t, "9P2000.L")
+	uid := uint32(os.Geteuid())
+	for _, tc := range []struct {
+		name  string
+		user  attachUser
+		owner uint32
+	}{
+		{"number", attachUser{"", uid}, uid},
+		{"nobody", attachUser{"nobody", ninep.NOUID}, uint32(nobody.Id())},
+	} {
+		c := tf.mountAs(tc.user)
+		if _, err := c.Mkdir(c.Root, tc.name, 0755, 77); err != nil {
+			t.Fatal(err)
+		}
+		dir := mustWalk(t, c, "/"+tc.name)
+		a, err := c.Getattr(dir, ninep.GABASIC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Uid != tc.owner || a.Gid != 77 {
+			t.Errorf("a directory made over an attach as %+v belongs to %d:%d, want %d:77", tc.user, a.Uid, a.Gid, tc.owner)
+		}
+
+		if err := c.Lcreate(dir, "f", uint32(os.O_WRONLY), 0644, 78); err != nil {
+			t.Fatal(err)
+		}
+		a, err = c.Getattr(dir, ninep.GABASIC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Uid != tc.owner || a.Gid != 78 {
+			t.Errorf("a file made over an attach as %+v belongs to %d:%d, want %d:78", tc.user, a.Uid, a.Gid, tc.owner)
+		}
+	}
 }
 
 // Rename and Renameat move files between directories and replace what
@@ -1519,5 +1592,135 @@ func TestBadDirectory(t *testing.T) {
 	}
 	if _, err := readDir(plain); err != errBadEntry {
 		t.Errorf("listing of a directory of 10 bytes: %v", err)
+	}
+}
+
+// The statistics count what the clients write, read and sync, and give
+// the store's counters with them, so that the bytes the store wrote can
+// be set against the bytes it was given. The server reports them as JSON.
+func TestStats(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	st, err := stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Writes != 0 || st.WrittenBytes != 0 || st.Reads != 0 || st.Syncs != 0 || st.Config != testConfig {
+		t.Fatalf("a server just started: %+v", st)
+	}
+
+	const size = 300000
+	data := make([]byte, size)
+	rand.New(rand.NewSource(11)).Read(data)
+	for i := 0; i < 4; i++ {
+		writeFile(t, c, fmt.Sprintf("/f%d", i), data)
+	}
+	if got := readFile(t, c, "/f2"); !bytes.Equal(got, data) {
+		t.Fatal("the file read differs from the file written")
+	}
+	syncStore(t)
+
+	st, err = stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.WrittenBytes != 4*size || st.Writes < 4 || st.ReadBytes != size || st.Reads == 0 || st.Syncs != 2 {
+		t.Errorf("after 4 files of %d bytes, one read back, and 2 syncs: %d bytes in %d writes, %d bytes in %d reads, %d syncs", size, st.WrittenBytes, st.Writes, st.ReadBytes, st.Reads, st.Syncs)
+	}
+
+	// The store wrote the data, in blocks no longer than its leaves,
+	// and little else.
+	sc := st.Store
+	if sc.DataBytes < 4*size || sc.DataBytes > 4*size+4*size/100 || sc.FragmentBytes < sc.DataBytes || sc.FragmentBytes > sc.DataBytes+sc.DataBytes/10 || sc.NodeBytes == 0 || sc.EntryBytes == 0 {
+		t.Errorf("the store wrote %d bytes in fragments: %d of data, %d of entries, %d of index nodes", sc.FragmentBytes, sc.DataBytes, sc.EntryBytes, sc.NodeBytes)
+	}
+	if st.Space.Total == 0 || st.Space.Free+sc.FragmentBytes > st.Space.Total {
+		t.Errorf("the space: %+v, with %d bytes written", st.Space, sc.FragmentBytes)
+	}
+
+	rec := httptest.NewRecorder()
+	serveStats(rec, httptest.NewRequest(http.MethodGet, "/navafs/stats", nil))
+	var got Stats
+	if rec.Code != http.StatusOK {
+		t.Fatalf("the statistics over HTTP: status %d: %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("the statistics over HTTP: %v: %s", err, rec.Body)
+	}
+	if got.WrittenBytes != st.WrittenBytes || got.Store.FragmentBytes != sc.FragmentBytes || got.Config != testConfig || got.Space.Total != st.Space.Total {
+		t.Errorf("the statistics over HTTP: %+v, want %+v", got, *st)
+	}
+}
+
+// The file system works with leaves of the sizes that the -leaf flag
+// allows, and the store writes no data block longer than a leaf.
+func TestLeafSizes(t *testing.T) {
+	for _, leaf := range []int{minLeaf, 16384, maxLeaf} {
+		t.Run(fmt.Sprint(leaf), func(t *testing.T) {
+			conf := testConfig
+			conf.Maxdatablocksz = leaf
+			tf := newTestFsConf(t, "9P2000.L", conf)
+			c := tf.mount()
+			rnd := rand.New(rand.NewSource(int64(leaf)))
+			want := map[string][]byte{}
+			mkdir(t, c, "/d")
+			for i, size := range []int{0, 1, leaf - 1, leaf, leaf + 1, 3*leaf + 17, 20 * leaf} {
+				data := make([]byte, size)
+				rnd.Read(data)
+				name := fmt.Sprintf("/d/file%d", i)
+				writeFile(t, c, name, data)
+				want[name] = data
+			}
+
+			// Changes in place, across the boundaries of leaves.
+			f, err := c.FOpen("/d/file6", ninep.OWRITE)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < 20; i++ {
+				chunk := make([]byte, 1+rnd.Intn(2*leaf))
+				rnd.Read(chunk)
+				off := rnd.Intn(20*leaf - len(chunk))
+				if _, err := f.Writen(chunk, uint64(off)); err != nil {
+					t.Fatal(err)
+				}
+				copy(want["/d/file6"][off:], chunk)
+			}
+			f.Close()
+
+			// A directory of many entries.
+			for i := 0; i < 300; i++ {
+				name := fmt.Sprintf("/d/a name long enough to need a continuation, number %d", i)
+				writeFile(t, c, name, []byte{byte(i)})
+				want[name] = []byte{byte(i)}
+			}
+			syncStore(t)
+			check := func(when string) {
+				t.Helper()
+				for name, data := range want {
+					if got := readFile(t, c, name); !bytes.Equal(got, data) {
+						t.Fatalf("%s: %s: %d bytes that differ from the %d written", when, name, len(got), len(data))
+					}
+				}
+			}
+			check("before a restart")
+
+			st, err := stats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Config.Maxdatablocksz != leaf {
+				t.Errorf("the store has leaves of %d bytes", st.Config.Maxdatablocksz)
+			}
+
+			// The largest file has 20 full leaves at the least: were
+			// its blocks any longer, they would be fewer than the
+			// counters show.
+			if st.Store.Blocks < 20+300 {
+				t.Errorf("the store wrote %d blocks", st.Store.Blocks)
+			}
+			c = tf.restart()
+			check("after a restart")
+		})
 	}
 }

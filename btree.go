@@ -1041,7 +1041,7 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 	}
 
 	if err!=nil {
-		bc.discard(newblocks)
+		bc.discard(newblocks, err==ErrFull)
 	}
 
 	return id, err

@@ -174,6 +174,11 @@ type SegmentManager struct {
 
 	// The segments whose lists the collector is writing.
 	sweeping map[uint64]bool
+
+	// For the counters, since the store was opened: the fragments
+	// written, their bytes, and the fragments that the next did not
+	// follow on the disk.
+	nfrag, nfragbytes, njumps uint64
 }
 
 // body returns the addresses between which the blocks and the free space
@@ -1025,6 +1030,12 @@ func (sm *SegmentManager) writeFragment(raw []byte, next, roottab uint64) error 
 
 	if err!=nil {
 		return err
+	}
+
+	sm.nfrag++
+	sm.nfragbytes += uint64(len(raw))
+	if next != sm.tip + uint64(len(raw)) {
+		sm.njumps++
 	}
 
 	seg := sm.tip / sm.segsz

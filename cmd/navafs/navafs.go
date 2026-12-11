@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -8,19 +9,54 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"github.com/lionkov/navawi"
 	"github.com/lionkov/ninep"
 )
 
 var addr = flag.String("addr", ":5640", "network address")
+var statsaddr = flag.String("stats", ":6060", "network address of the statistics, over HTTP")
 var debug = flag.Int("d", 0, "print debug messages")
 var disk *string = flag.String("disk", "godisk", "navawi disk")
+
+// The settings of the store that measurements vary.
+var leaf = flag.Int("leaf", navawi.DefaultConfig.Maxdatablocksz, "largest data block, in bytes")
+var reserve = flag.Uint64("reserve", navawi.DefaultConfig.Reserve, "free space kept from longer files, in bytes")
+var lowwater = flag.Uint64("lowwater", navawi.DefaultConfig.Lowwater, "room below which the collector runs in the background, in bytes; 0 for never")
+var markmem = flag.Uint64("markmem", navawi.DefaultConfig.Markmem, "limit on the memory of the collector's mark, in bytes; 0 for none")
+
 var fs *Fs
 var store *navawi.Store
+var conf navawi.Config	// what the store was opened with
+
+// What the clients have done since the server started.
+var counters struct {
+	writes, written	atomic.Uint64	// writes, and their bytes
+	reads, read	atomic.Uint64	// reads, and the bytes returned
+	syncs		atomic.Uint64	// requests to make the file system durable
+}
+
+// The largest and the smallest data block that the flag allows. A block's
+// length is 16 bits wide; no leaf smaller than half an index node has
+// been tried.
+const (
+	maxLeaf = 65535
+	minLeaf = 4096
+)
 
 func main() {
 	flag.Parse()
+	if *leaf < minLeaf || *leaf > maxLeaf {
+		log.Printf("-leaf %d: want %d to %d", *leaf, minLeaf, maxLeaf)
+		os.Exit(2)
+	}
+
+	c := navawi.DefaultConfig
+	c.Maxdatablocksz = *leaf
+	c.Reserve = *reserve
+	c.Lowwater = *lowwater
+	c.Markmem = *markmem
 
 	d, err := os.OpenFile(*disk, os.O_RDWR, 0666)
 	if err != nil {
@@ -28,7 +64,7 @@ func main() {
 		return
 	}
 
-	err = setup(d, navawi.DefaultConfig)
+	err = setup(d, c)
 	if err != nil {
 		log.Println(err)
 		return
@@ -48,22 +84,80 @@ func main() {
 	}()
 
 	store.HandleStats(http.DefaultServeMux)
-	go http.ListenAndServe(":6060", nil)
+	http.HandleFunc("/navafs/stats", serveStats)
+	go func() {
+		if err := http.ListenAndServe(*statsaddr, nil); err != nil {
+			log.Println(err)
+		}
+	}()
 	err = fs.StartNetListener("tcp", *addr)
 	if err != nil {
 		log.Println(err)
 	}
 }
 
-// setup opens the store on the disk d, reads the file system it holds,
-// or makes one if it holds none, and readies the 9P server fs.
-func setup(d navawi.Disk, conf navawi.Config) error {
+// A Stats is what /navafs/stats reports: the settings of the store, the
+// room on its disk, its counters, and what the clients have done. The
+// write amplification is Store.FragmentBytes over WrittenBytes.
+type Stats struct {
+	Config	navawi.Config
+	Space	navawi.Space
+	Store	navawi.Counters
+
+	Writes, WrittenBytes	uint64
+	Reads, ReadBytes	uint64
+	Syncs			uint64
+}
+
+func stats() (*Stats, error) {
+	sp, err := store.Space()
+	if err != nil {
+		return nil, err
+	}
+
+	return &Stats{
+		Config:		conf,
+		Space:		sp,
+		Store:		store.Counters(),
+		Writes:		counters.writes.Load(),
+		WrittenBytes:	counters.written.Load(),
+		Reads:		counters.reads.Load(),
+		ReadBytes:	counters.read.Load(),
+		Syncs:		counters.syncs.Load(),
+	}, nil
+}
+
+// serveStats writes the statistics as JSON.
+func serveStats(w http.ResponseWriter, r *http.Request) {
+	st, err := stats()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.Encode(st)
+}
+
+// setup opens the store on the disk d, with the settings c, reads the
+// file system it holds, or makes one if it holds none, and readies the 9P
+// server fs.
+func setup(d navawi.Disk, c navawi.Config) error {
 	var err error
 
-	store, err = navawi.OpenDisk(d, conf)
+	store, err = navawi.OpenDisk(d, c)
 	if err != nil {
 		return err
 	}
+
+	conf = c
+	counters.writes.Store(0)
+	counters.written.Store(0)
+	counters.reads.Store(0)
+	counters.read.Store(0)
+	counters.syncs.Store(0)
 
 	fs = new(Fs)
 	fs.Dotu = true

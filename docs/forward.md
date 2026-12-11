@@ -47,10 +47,15 @@ Contents:
 - The limit on the mark's memory, and the sizes in navafs's statfs
   (1469600; "The mark's memory limit and the sizes, as built",
   section 5). No change to the format.
-- Committed with this revision of the note: the pass of the
-  collector that begins in the background when room runs low ("The
-  pass in the background, as built", section 5). No change to the
-  format.
+- The pass of the collector that begins in the background when room
+  runs low (8074499; "The pass in the background, as built", section
+  5). No change to the format.
+- Committed with this revision of the note: what the kernel mount
+  needs ("Preparation for the mount, as built", section 5). No
+  change to the format. On the author's mount the seven phases
+  have passed at three leaf sizes ("The whole run", section 5). The
+  kernel's write-back cache returns wrong data, and the script does
+  not use it ("The first runs", section 5).
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -265,7 +270,7 @@ records it, and a fragment that does not holds the one before.
 | Tool | Purpose |
 |---|---|
 | `cmd/navafmt` | Format a disk |
-| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`); block and disk cache statistics on `:6060` |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters and the clients' writes, reads and syncs, as JSON |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
 | `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
@@ -475,11 +480,17 @@ All were in the original code.
   crash states for seed 1. A copy of Go's source tree (10,703 files in
   1,219 directories, the largest of 868 entries) read back intact after
   a restart, and again after a directory was moved and another tree of
-  4,796 names removed as `rm -rf` does. The Linux kernel's client has
-  not mounted navafs: that needs root.
+  4,796 names removed as `rm -rf` does. The Linux kernel's client had
+  not mounted navafs then: that needs root.
 - Limits: navafs keeps every file it has looked up in memory until it is
-  removed or the server restarts; it checks no permissions, which the
-  Linux client's default `access=client` checks itself. Its statfs
+  removed or the server restarts; it checks no permissions. An
+  earlier revision of this note said that the Linux client's default,
+  `access=client`, makes the checks itself. That was wrong: by the
+  kernel's documentation the default is `access=user`, an attach for
+  each user, and `access=client` is a mode to ask for. The first run
+  on a mount ("Preparation for the mount, as built") is consistent
+  with the kernel's checking the owner and the mode that navafs
+  reports. Its statfs
   reported no sizes; it does now ("The mark's memory limit and the
   sizes, as built").
 
@@ -1236,6 +1247,268 @@ the error.
   the disk, and `TestSweepLeavesTaken` holds a pass in its mark
   while commits fill two segments. Each now fails every time.
 
+### Preparation for the mount, as built
+
+The disk format does not change. The author ran the script several
+times on a mount, which needs root. The kernel's write-back cache had
+to be given up ("The first runs", below); without it the seven phases
+passed at three leaf sizes ("The whole run", below).
+
+**navafs.**
+
+- Flags for what the runs vary: `-leaf` (`Maxdatablocksz`, 4,096 to
+  65,535), `-reserve`, `-lowwater` and `-markmem`, in bytes; and
+  `-stats` for the address of the statistics.
+- `/navafs/stats` gives, as JSON, the settings, `Space`, the store's
+  counters, and what the clients have done: writes and their bytes,
+  reads and theirs, and syncs. navafs counts these with three atomic
+  additions for a write and two for a read.
+
+**The store's counters** (`counters.go`, `Store.Counters`), since the
+store was opened.
+
+- What the commits wrote: fragments, their bytes, and the fragments
+  that the next did not follow on the disk, which gives the mean run
+  of a write; the blocks, and the space of the plain data, of the
+  leaves of entries and of the index nodes.
+- The passes: how many, how many began in the background, their
+  time, what the marks read, the bytes gained, and the last pass in
+  full, with the segments that hold no live block and the bytes in
+  gaps too small to list.
+- Writes that found no room and looked for it, and for how long;
+  writes refused; commits that found no free block and waited.
+- Reads and writes pay nothing for them. The commit counts blocks in
+  the loop that copies them, a pass counts once at its end, and the
+  waits and refusals are counted where a write already waits or
+  fails.
+
+**The scripts** (`workloads/`; its `README.md` has the particulars).
+
+- `run.sh` formats a disk, starts navafs, mounts it, runs the phases
+  and saves the statistics after each, for each leaf size. The
+  phases: unpack a source tree; build Go's standard library on the
+  mount; clone a git repository and check out its history; SQLite
+  with a sync at every commit; unpack and remove the tree in rounds;
+  four writers at once; fill the disk, remove half, fill it again.
+- `report.py` gives, for each phase and leaf size, the write
+  amplification, the mean run of a write, the shares of index nodes
+  and entries, the passes and what they gained, and the writes that
+  waited or were refused.
+- Of the numbers that section 9 asks for, these cover the write
+  amplification, the mean write run, the index share, the time of a
+  mark, and the segments with no live block. They do not cover the
+  mean file extent, which needs a walk of every file's leaves, or the
+  tips per commit, which is one while there is one log.
+
+**A fault in the original code**, found by running navafs with the
+largest leaf. A block's length is 16 bits, and `NewBlock` added the
+header's 16 bytes to it in 16 bits: a block longer than 65,519 bytes
+got a buffer of a few bytes, and the store stopped with a panic. The
+default leaf, 57,344 bytes, is below that. `TestLargestBlock` writes,
+changes, collects and reads back a file with leaves of 65,535 bytes.
+
+**Limits.**
+
+- The mount options in `run.sh` are composed from the kernel's
+  documentation. Those of the first run were wrong; those that
+  replace them have carried the whole run. `README.md` lists what
+  else may go wrong: the client's cache mode and its message size.
+- navafs finds the user of an attach in the password file of its own
+  machine and refuses a number that is not there, so a client on
+  another machine must have the same users.
+- The script mounts with `cache=none`: each write reaches the store
+  as the program makes it, cut at the client's message size. The
+  kernel's write-back cache (`cache=mmap`, `cache=loose`) returned
+  wrong data ("The first runs", below), so what the store would see
+  through it is not measured.
+- The write amplification counts the fragments. The checkpoints and
+  the headers of free blocks, a few kilobytes for each pass and each
+  segment entered, are left out.
+- The counters start at zero when the store is opened.
+
+**Verified.**
+
+- `counters_test.go`. `TestCounters` compares the fragments, their
+  bytes and the jumps with what the disk received, the bytes of the
+  blocks with the bytes of the fragments less their headers, and the
+  counters of a pass with what `Collect` returned. `TestCountersFull`
+  fills a disk and checks the waits, the refusals and the pass in
+  the background. Two tests of the background pass now also check
+  the wait of a commit and the wait of a write.
+- navafs. `TestStats` reads `/navafs/stats` after writes, reads and
+  a sync, and `TestLeafSizes` writes and reads back files with
+  leaves of 4,096, 16,384 and 65,535 bytes.
+- `TestLargestBlock` fails without the change to `NewBlock`.
+- All tests pass, also under the race detector. The crash test
+  passes for seeds 1–40, and the short suite passed 40 runs in a
+  row. The copy of Go's source tree, the two experiments, `navafsx`
+  and `navatest` pass as before.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 17 of the counters, and as before 49 of the
+  full disk, 28 of the sweep and the allocator, 27 of the mark, 18
+  of the chain, 17 of the hold rule, 13 of entry leaves, 9 of the
+  format; 47 of navafs, 7 of them new.
+- `run.sh` ran with `NOMOUNT=1`, which puts a plain directory in
+  place of the mount: every phase but `full` passed, and a phase
+  made to fail printed its log and stopped the run. This tries the
+  scripts and the report, not navafs.
+
+**The first runs.** The author ran `run.sh` on a mount. It mounted,
+the sync of the mount point reached navafs, and `unpack` failed.
+
+- The cause is on the disk that the run left: `src` and the tree's
+  top directory, both owned by user 65534, `nobody`, and nothing
+  inside. The script mounted with `access=any`, under which the
+  kernel makes one attach, as `nobody`, for every user, and navafs
+  makes a file the property of the user of its attach. tar made the
+  top directory with mode 0755 and could not write into it. That the
+  kernel refused tar is inferred: the run kept no output.
+- The script now mounts with `access=user`: the kernel attaches once
+  for each user, by number. `TestDotlAttachOwner` makes a directory
+  and a file over each kind of attach and reads their owners. After
+  mounting, the script makes a file and stops if it is not the
+  user's.
+- The run showed a second fault, which it had not reached. The
+  author's `go` takes its toolchain from the module cache, where
+  every directory is read-only; the tree was packed so, and the
+  phases that remove their copies would have failed. The tree is now
+  packed with its owner allowed to write. With `NOMOUNT=1` and that
+  tree, `unpack`, `build`, `git`, `sqlite`, `churn` and `writers`
+  pass; the tree as the first run packed it cannot be removed.
+- The script now keeps what each phase prints, and `TRACE=1` has
+  navafs log every 9P message.
+- The second run, with the new options: `unpack` alone, at a leaf of
+  4,096 bytes, passed in 11 s. The kernel sent 221 MB in 11,917
+  writes, about one for each of the tree's 10,751 files, and the
+  store wrote 224 MB in 27 fragments: a write amplification of 1.01,
+  with the index nodes and the leaves of entries at 0.4 % each. No
+  pass ran and no write waited. This shows that the mount works; one
+  phase that only appends says nothing of the thresholds.
+- The third run, all phases at a leaf of 4,096 bytes. `unpack` (12
+  s), `build` (13 s; 156 MB sent, 158 MB written) and `git` (7 s; 20
+  MB sent, 9 MB written, since what is replaced before a commit
+  never reaches the disk) passed. `sqlite` failed at its second
+  statement: "file is not a database".
+- What is known of that failure. The disk the run left, served again,
+  holds the database whole: two pages, the first with SQLite's
+  header. A replay of the commit through ninep's client, with the
+  two pages written together, in order and in reverse, reads back
+  right before the sync, after it, and after the journal is removed.
+- The fourth run, `sqlite` alone with `TRACE=1`, shows that navafs
+  was never asked. SQLite's first commit arrives as one write of
+  8,192 bytes and a sync, and navafs then reports the size as 8,192.
+  For the second statement the kernel sends locks and getattrs and
+  no read: it answers SQLite's reads itself, and SQLite finds no
+  header. The fault is in the kernel's cache under `cache=mmap`, or
+  in something navafs reports that misleads it; which, is not found.
+- What the kernel's source says (mainline v7.0; the author's kernel
+  is 7.0.0-1025-nvidia). On taking a lock, as SQLite does at every
+  statement, the client writes back and drops the file's cached
+  pages (`v9fs_file_lock_dotl`). A read at or above the inode's
+  `zero_point` is filled with zeros without a message to the server
+  (`netfs_read_to_pagecache`), and for a file created empty that
+  point starts at 0. Dropping a page should raise it
+  (`netfs_release_folio`). That it was not raised here is an
+  inference from the missing read, and why is not found.
+- A report of December 2025 on the kernel's list describes corrupt
+  data under `cache=mmap` with PostgreSQL on 6.18.1, by another
+  sequence.
+- `sqlite` under each cache mode, at a leaf of 4,096 bytes. It
+  passes with `cache=none` (47 s) and `cache=readahead` (43 s), and
+  fails as before with `cache=mmap`. The two modes that pass send
+  writes straight to the server; the two that add the write-back
+  cache are `mmap` and `loose`. `loose` failed too, but its output
+  was overwritten by the next run, which began in the same second
+  and so in the same directory; the script now gives each run its
+  own. The default is now `cache=none`.
+- The first figures that bear on a threshold, from `sqlite` at a
+  leaf of 4,096 bytes; they are the same under `none` and
+  `readahead`. SQLite made 144,102 writes, 281 MB, and 16,009 syncs.
+  The store wrote 547 MB in 12,074 fragments: a write amplification
+  of 1.95, with index nodes 24.8 % of the bytes and leaves of
+  entries 0.9 %. No pass ran. One leaf size gives no comparison.
+
+**The whole run** (2026-12-11; its files are in
+`navafs-runs/20261211-124338`, outside the repository). All seven
+phases passed at leaves of 4,096, 16,384 and 57,344 bytes, with
+`cache=none`, on a disk of 2 GB in a file on an NVMe drive, the
+reserve at 16 MB and the collector's mark at 128 MB. The tree is the
+toolchain of Go 1.24.0, 221 MB in 10,751 files. The repository for
+`git` is one of the author's, of 3,555 commits, cloned whole, with
+its last 200 commits checked out in turn. A leaf size took 18 to 20
+minutes.
+
+Write amplification: the bytes of the fragments over the bytes that
+the clients wrote.
+
+| Phase | Clients wrote | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|---|
+| `unpack` | 221 MB | 1.01 | 1.01 | 1.01 |
+| `build` | 156 MB | 1.01 | 1.00 | 1.00 |
+| `git` | 552 MB | 0.60 | 0.58 | 0.58 |
+| `sqlite` | 281 MB | 1.96 | 3.21 | 7.06 |
+| `churn` | 1,324 MB | 1.01 | 1.01 | 1.01 |
+| `writers` | 850 MB | 1.47 | 1.94 | 3.34 |
+| `full` | about 2,000 MB | 1.01 | 1.01 | 1.01 |
+| all | about 5,390 MB | 1.09 | 1.23 | 1.65 |
+
+- Where files are written whole, the leaf size costs nothing:
+  `unpack`, `build`, `churn` and `full` are at 1.00 or 1.01 at each
+  size. `git` is below 1, since what is replaced or removed before a
+  commit never reaches the disk.
+- The leaf size decides the cost of small changes made durable one
+  at a time. SQLite synced 16,009 times, having written 18 KB before
+  each on average, and for each sync the store wrote 35 KB, 58 KB
+  and 127 KB at the three sizes. At 4,096 bytes a quarter of that is
+  index nodes (24.7 % of the bytes, 8.7 KB a sync). At 57,344 bytes
+  the index is 1.1 %, and nearly all the rest is leaves rewritten
+  whole: 1,983 MB written for 281 MB, on a disk of 2 GB, which a
+  pass had to free once on the way. No pass copies a block, so the
+  whole of this is the cost that step 1 of section 10 asked about.
+- Several writers at once cost 11 to 12 % more than the same work
+  done in turn. `writers` wrote 124, 177 and 280 MB more than two
+  `unpack`, one `sqlite` and its copies, counted at 1.01, would have
+  written alone. The leaves of entries are most of the difference:
+  111, 151 and 194 MB, against about 10 MB for the parts. A sync
+  commits the whole file system, so each sync of SQLite's wrote
+  again the leaves of the directories that the other writers had
+  changed since the last.
+- Outside `full`, every pass began in the background: one or two in
+  `churn`, one to six in `writers`, one in `sqlite` at the largest
+  leaf. Each took 0.04 to 0.19 s, and no write and no commit waited:
+  on this disk the mark of 128 MB was enough.
+- The cost of a pass. In `full`, with the disk nearly all live, a
+  pass took 0.09 to 0.30 s and its mark read 17,000 to 40,000
+  blocks, 8 to 15 MB. The last pass found 125,000 live blocks at the
+  largest leaf and 576,000 at the smallest, and its lists took 0.9
+  and 2.7 MB of the 64 MB allowed. Nothing was dropped.
+- A full disk. The disk took five or six copies of the tree and part
+  of another; three whole copies were removed; and three went back.
+  tar goes on to its next file after a refusal, so 12,616 to 23,900
+  writes were refused. Each of them commits before it gives up
+  (`makeRoom`), which took 5 to 8 ms: 72 to 139 s of the phase's 354
+  to 468 s. The passes took 5 to 12 s of it.
+- The free space under reuse. At the last pass 7, 3 and 6 of the 128
+  segments held no live block. The gaps too small to list held 8.7,
+  21.6 and 35.5 MB, which is 0.4, 1.1 and 1.7 % of the disk; they
+  grow with the leaf, since the smallest free block must hold the
+  largest block. The mean run of a write was 16 MB on the empty
+  disk, 1.1 to 5.1 MB in `churn`, and 170 to 480 KB in `full`.
+- The times of a phase differ among the leaf sizes by a third at
+  most, from one run each. That is no evidence of an effect of the
+  leaf size.
+- The run stopped three times for the password, for 31, 30 and 13
+  minutes: sudo had forgotten it by the time each leaf size came to
+  its umount, and sudo's log puts the umount at the end of each
+  pause. No measurement includes the pauses. The script now asks
+  once and renews sudo's record each minute; the renewal was tried
+  with a stand-in for sudo, not with sudo.
+- Not measured: the extent of a file on the disk, and so the
+  locality of reads; the speed of reading; a disk larger than 2 GB,
+  or one in use for longer than twenty minutes; a hard disk; the
+  cache modes that write back; other leaf sizes; other values of
+  the reserve, the collector's mark and the mark's memory.
+
 ## 6. The cleaner
 
 ### The question
@@ -1932,7 +2205,12 @@ needs. Nothing requires it now.
   the assignment rule, the commit record, the call to hold a root.
 - **Leaf rewriting.** No cleaner removes the cost of rewriting a 57 KB
   leaf for a small change. Reducing it would lower the cleaner's load
-  more than any policy.
+  more than any policy. Measured (section 5, "The whole run"): SQLite
+  with a sync at each commit has a write amplification of 7.06 at
+  leaves of 57,344 bytes, 3.21 at 16,384 and 1.96 at 4,096; files
+  written whole are at 1.01 at every size. What a small leaf costs
+  elsewhere is known only in part: more index nodes, and more blocks
+  for the mark to list. The leaf size to choose is open.
 - **Read locality** under hole reuse, on hard disks above all.
 - **The checkpoint** of step 2 is undesigned. It must hold the format
   version, the named roots, each log's tip, the commit number and the
@@ -1949,8 +2227,8 @@ Candidate workloads, most realistic first:
    real programs (unpack and build a source tree, git operations,
    SQLite); or navawi as a block device under ext4 or XFS, which needs
    the NBD front end of step 6. Both are practical on Linux: the
-   kernel's 9P client can mount navafs over 9P2000.L. No such mount has
-   been tried.
+   kernel's 9P client can mount navafs over 9P2000.L. The first is
+   done (`workloads/`; section 5, "The whole run").
 2. **Git-history replay.** Checking out successive commits of a large
    repository reproduces years of real create, rewrite and delete
    activity; Conway et al. aged file systems this way. A harness can
@@ -1983,9 +2261,12 @@ Numbers to compare: write amplification, mean write run, mean file
 extent, segments that die whole, tips per commit, the index share of
 bytes written, and the time of a mark.
 
-The workloads so far cannot test the several-logs design. They have one
-large file, or files written whole and one at a time. That design needs
-traces with concurrent writers.
+The workloads before the mount could not test the several-logs design.
+They had one large file, or files written whole and one at a time. That
+design needs traces with concurrent writers. The `writers` phase of
+`workloads/` has four writers at once. It gives what they cost in bytes
+written (section 5, "The whole run"), not how their files lie on the
+disk, which is what several logs would change.
 
 ## 10. Next steps
 
@@ -1995,7 +2276,11 @@ author on 2026-12-09.
 1. Mount navafs with the Linux kernel's client and drive it with real
    programs. Run each workload at several leaf sizes
    (`Maxdatablocksz`): rewriting a 57 KB leaf for a small change may
-   cost more than any cleaner (section 6).
+   cost more than any cleaner (section 6). **Done (section 5, "The
+   whole run"): seven phases at three leaf sizes, on a disk of 2 GB.
+   The leaf size is the largest cost found: SQLite's write
+   amplification is 7.06 at 57 KB and 1.96 at 4 KB. The extents of
+   files were not measured.**
 2. Design the format in one piece, since each change breaks old disks:
    the ID format of section 7, 8-byte block alignment, the entry leaves
    of section 7, a commit number in the block header, and a format
@@ -2020,7 +2305,8 @@ author on 2026-12-09.
    **Built (section 5)**, but for the commit record, which only
    commits across several logs need.
 5. Build hole reuse with one log. Measure at steady state on flash.
-   **Built (section 5); not measured.**
+   **Built (section 5). Measured through the mount on a file of
+   2 GB (section 5, "The whole run"), which is not a steady state.**
 6. Decide, from those measurements, whether to build several logs and
    how much of evacuation.
 
@@ -2040,6 +2326,8 @@ author on 2026-12-09.
 | `sweep.go`, `sweep_test.go` | The collector's pass and sweep, and the tests of the free lists, the allocator and the reuse of space |
 | `full_test.go` | The tests of a full disk: what is refused, what goes on, when the store looks for room, and what `Space` reports |
 | `background_test.go` | The tests of the pass in the background: when it begins, who waits for it, how it stops and fails |
+| `counters.go`, `counters_test.go` | The store's counters, for measurements, and their tests |
+| `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
 | `experiments/gcsim/` | The policy simulator. `go run ./experiments/gcsim -nseg 128 -passes 3` reproduces the table above in about three minutes. |

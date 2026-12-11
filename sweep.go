@@ -3,12 +3,15 @@ package navawi
 import (
 	"fmt"
 	"sort"
+	"time"
 )
 
 // A Collection is the result of a pass of the garbage collector.
 type Collection struct {
-	// Mark is the mark that the pass began with.
+	// Mark is the mark that the pass began with, and Time how long
+	// the pass took.
 	Mark *Mark
+	Time time.Duration
 
 	// Swept is the number of segments whose free lists the pass wrote,
 	// Blocks the number of free blocks on those lists, and Listed
@@ -55,8 +58,14 @@ func (s *Store) Collect() (*Collection, error) {
 // closed before the pass writes its lists, the pass ends with errStopped
 // and has written no list.
 func (s *Store) pass(stop <-chan struct{}) (*Collection, error) {
+	start := time.Now()
 	c, err := s.collect(stop)
 	s.bc.passEnded(err)
+	if err == nil {
+		c.Time = time.Since(start)
+		s.bc.countPass(c, stop != nil)
+	}
+
 	return c, err
 }
 

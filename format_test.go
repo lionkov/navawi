@@ -3,6 +3,7 @@ package navawi
 import (
 	"bytes"
 	"errors"
+	"math/rand"
 	"strings"
 	"testing"
 )
@@ -159,4 +160,74 @@ func TestFormatVersion(t *testing.T) {
 		t.Errorf("writing into a segment of another format version: %v", err)
 	}
 	st.Close()
+}
+
+// A block may be as long as its 16-bit length allows: with its header it
+// is longer than 64 KB.
+func TestLargestBlock(t *testing.T) {
+	conf := testConfig
+	conf.Maxdatablocksz = 65535
+	conf.Segmentsz = 1 << 20
+	st, d := newTestStore(t, 8<<20, conf)
+	data := make([]byte, 5*65535+100)
+	rand.New(rand.NewSource(3)).Read(data)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longest := 0
+	bp, err := st.find(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for moved := true; moved; {
+		if e := &bp.entries[0]; e.Block != nil && len(e.Data) > longest {
+			longest = len(e.Data)
+		}
+		if moved, err = bp.next(0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bp.Release()
+	if longest != 65535 {
+		t.Fatalf("the longest leaf of the file has %d bytes, want 65535", longest)
+	}
+
+	// A change in place of a whole leaf and more.
+	chunk := make([]byte, 70000)
+	rand.New(rand.NewSource(4)).Read(chunk)
+	nroot, err := st.Write(root, 60000, 130000, len(chunk), chunk, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(data[60000:], chunk)
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRoot("file", nroot); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Sync(nroot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, err = OpenDisk(d, conf); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if root, err = st.Root("file"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("after a restart: read %d bytes, error %v", len(got), err)
+	}
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
 }

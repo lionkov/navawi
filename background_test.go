@@ -488,6 +488,9 @@ func TestCommitWaitsForPass(t *testing.T) {
 	if n := passCount(st) - passes; n != 1 {
 		t.Errorf("%d passes ran, want the one in the background", n)
 	}
+	if c := st.Counters(); c.CommitWaits != 1 || c.CommitWaitTime <= 0 {
+		t.Errorf("%d commits are counted as having waited, for %v", c.CommitWaits, c.CommitWaitTime)
+	}
 	if got, err := readFile(st, root); err != nil || len(got) == 0 {
 		t.Fatalf("the file: read %d bytes, error %v", len(got), err)
 	}
@@ -603,5 +606,8 @@ func TestBackgroundPassFails(t *testing.T) {
 	size := int(sp.Avail) + 10*lowFile
 	if _, err := st.Write(0, 0, 0, size, make([]byte, size), BTData); err == nil || err == ErrFull || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("a write that needs the room of the files let go: %v", err)
+	}
+	if c := st.Counters(); c.Refused != 0 || c.WriteWaits != 1 {
+		t.Errorf("the write failed, and not for want of room: %d writes are counted as refused, %d as having waited", c.Refused, c.WriteWaits)
 	}
 }

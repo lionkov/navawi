@@ -273,6 +273,7 @@ func (s *Store) countFree() error {
 // collector that is under way, if one is, and a pass follows if one may
 // find more than the last did.
 func (s *Store) makeRoom() error {
+	defer s.bc.countWait(time.Now(), true)
 	err := s.bc.Commit(1)
 	if err!=nil && err!=ErrFull {
 		return err

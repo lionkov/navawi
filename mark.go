@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"time"
 )
 
 // A Mark is what a mark of the store found: the committed blocks that
@@ -17,6 +18,9 @@ type Mark struct {
 	Blocks    uint64
 	Read      uint64
 	ReadBytes uint64
+
+	// Time is how long the mark took.
+	Time time.Duration
 
 	// Memory is the most that the lists of live blocks took during
 	// the mark, in bytes. Dropped is the number of segments whose
@@ -89,6 +93,7 @@ func (s *Store) mark(pass bool, stop <-chan struct{}) (*Mark, error) {
 		return nil, err
 	}
 
+	start := time.Now()
 	stack, err := s.bc.freeze(pass)
 	if err != nil {
 		return nil, err
@@ -173,6 +178,7 @@ func (s *Store) mark(pass bool, stop <-chan struct{}) (*Mark, error) {
 		m.Blocks += uint64(n)
 	}
 
+	m.Time = time.Since(start)
 	return m, nil
 }
 

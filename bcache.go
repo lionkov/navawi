@@ -178,6 +178,7 @@ type BlockCache struct {
 	nhits		uint64
 	nmisses		uint64
 	ndrops		uint64
+	cnt		Counters	// but for the fragments, which the segment manager counts
 }
 
 // isNode reports whether blktype is that of an index node.
@@ -315,11 +316,14 @@ func (bc *BlockCache) commitproc() {
 			if err==ErrFull && onFull!=nil && garbage {
 				// The commit changed nothing. Let the collector
 				// find space, and try once more.
+				start := time.Now()
 				if cerr := onFull(); cerr!=nil {
 					err = fmt.Errorf("no free block, and the collector failed: %v", cerr)
 				} else {
 					err = bc.commit(force)
 				}
+
+				bc.countWait(start, false)
 			}
 
 			// A commit that finds no free block changes nothing and
@@ -736,10 +740,15 @@ func (bc *BlockCache) passEnded(err error) {
 // The error of StoreBlocks before the first count of the free space.
 var errFreeUnknown = errors.New("the free space is not counted")
 
-// discard drops blocks that a Write made and will not store.
-func (bc *BlockCache) discard(bs []*Block) {
+// discard drops blocks that a Write made and will not store. If full is
+// set, the Write was refused for want of room.
+func (bc *BlockCache) discard(bs []*Block, full bool) {
 	bc.Lock()
 	defer bc.Unlock()
+	if full {
+		bc.cnt.Refused++
+	}
+
 	for _, b := range bs {
 		if b.ucprev != nil {
 			b.ucprev.ucnext = b.ucnext
@@ -1069,12 +1078,19 @@ again:
 	// now replace the uncommitted IDs in the blocks and copy the data
 	buf := frag.Data
 	p := buf
+	var nblocks, ndata, nentry, nnode uint64	// for the counters
 	for bb:=sb; bb!=b; bb = bb.ucnext {
 		// the only place where the content of a block can change
 		ok := true
 		esize := EntrySize(bb.Type())
+		nblocks++
 		if isNode(bb.Type()) {
 			esize = BTEntrySize
+			nnode += uint64(blockSpace(bb.Length))
+		} else if esize!=0 {
+			nentry += uint64(blockSpace(bb.Length))
+		} else {
+			ndata += uint64(blockSpace(bb.Length))
 		}
 
 		if esize!=0 {
@@ -1105,6 +1121,10 @@ again:
 	bc.Lock()
 	bc.committing = false
 	bc.commitdone.Broadcast()
+	bc.cnt.Blocks += nblocks
+	bc.cnt.DataBytes += ndata
+	bc.cnt.EntryBytes += nentry
+	bc.cnt.NodeBytes += nnode
 
 	// first make sure that c1 is the min of the rest of the coffset for the uncommitted blocks
 	for b := bc.ucfirst; b != nil; b = b.ucnext {
@@ -1152,7 +1172,7 @@ func (bc *BlockCache) NewBlock(blktype uint16, root bool, length uint16) *Block 
 	}
 
 	b := new(Block)
-	b.raw = make([]byte, length + BTHeaderSize)
+	b.raw = make([]byte, int(length) + BTHeaderSize)	// more than 16 bits
 	b.Length = length
 	b.blktype = blktype
 	if root {
