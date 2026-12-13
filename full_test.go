@@ -80,12 +80,15 @@ func TestFullStore(t *testing.T) {
 	if err := st.bc.Commit(1); err != nil {
 		t.Fatalf("a commit on the full store: %v", err)
 	}
-	free, err := checkFree(st, false)
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+	sp, err := st.Space()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if free < conf.Reserve || free > 2*conf.Reserve {
-		t.Errorf("%d bytes are free on the full disk, with a reserve of %d", free, conf.Reserve)
+	if sp.Free < conf.Reserve || sp.Free > 2*conf.Reserve {
+		t.Errorf("%d bytes are free in large free blocks on the full disk, with a reserve of %d", sp.Free, conf.Reserve)
 	}
 
 	// A write that does not make its file longer goes into the reserve.
@@ -374,12 +377,14 @@ func TestGrowth(t *testing.T) {
 // it go. A write is let in only if the free blocks are sure to have room
 // for its blocks, so the test lets in a file by the count of free bytes,
 // which takes no account of the headers of fragments: one whose blocks
-// just fit it cannot be committed whole.
+// just fit it cannot be committed whole. The store uses no small free
+// blocks here, in which such a file would find room after all.
 func TestCommitFull(t *testing.T) {
 	const disksz = 8 * 64 * 1024
 
 	quiet := testConfig
 	quiet.Maxuncommitted = 4 * 1024 * 1024
+	quiet.floor = quiet.minGap()
 	st, d := newTestStore(t, disksz, quiet)
 	rnd := rand.New(rand.NewSource(8))
 	want := map[string][]byte{}
@@ -1193,7 +1198,7 @@ func TestFullOfHoles(t *testing.T) {
 			t.Fatal(err)
 		}
 		st.sm.Lock()
-		holes := len(st.sm.held)
+		holes := len(heldBlocks(st.sm))
 		for _, n := range st.sm.nlisted {
 			holes += int(n)
 		}
@@ -1306,18 +1311,18 @@ func TestRoomOfFreeBlocks(t *testing.T) {
 	// The second segment's list has three small free blocks, one of
 	// them of the smallest size.
 	blocks := []extent{{segsz + 4096, segsz + 4096 + mingap}, {segsz + 16384, segsz + 20000}, {segsz + 40000, segsz + 42000}}
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap, mingap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := sm.writeFreeBlocks(segsz, blocks); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sm.writeList(segsz, blocks); err != nil {
+	if err := sm.writeList(segsz, blocks); err != nil {
 		t.Fatal(err)
 	}
 
-	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap); err != nil {
+	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap, mingap); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok := sm.freeBytes(); ok {
@@ -1353,7 +1358,7 @@ func TestRoomOfFreeBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("a fragment allocated", free-uint64(fragmentSize(5000)), room-uint64(fragmentSize(5000)))
-	if err := sm.CommitFragment(frag, 3000, 1000*blockAlign); err != nil {
+	if err := sm.CommitFragment(frag, 3000, 1000*blockAlign, 0); err != nil {
 		t.Fatal(err)
 	}
 	free -= uint64(fragmentSize(3000))
@@ -1369,7 +1374,7 @@ func TestRoomOfFreeBlocks(t *testing.T) {
 
 	// A store whose smallest free block is larger finds on the second
 	// segment's list no room at all, and not less than none.
-	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, 4*mingap); err != nil {
+	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, 4*mingap, 4*mingap); err != nil {
 		t.Fatal(err)
 	}
 	sm.Lock()

@@ -18,7 +18,9 @@ sizes. The store has since been changed to prevent it, and `full` and
 minutes a leaf size, for a change that spares a full disk two
 thirds of its passes of the collector ("The pass that a commit
 makes needless, as built"), and again for statfs after a removal
-("The space after a removal, as built"). `sqlite` fails with
+("The space after a removal, as built"). `full` and `holes` ran
+again, in 9 to 13 minutes a leaf size, for the allocator that fits
+blocks to gaps ("Blocks fitted to gaps, as built"). `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
 `Documentation/filesystems/9p.rst`.
@@ -162,13 +164,20 @@ How they bear on what is open:
   lie among each other, and the line `holes:` under the table tells
   how much could be written where so much was removed. The rest waits
   for neighbours to die, or for evacuation.
-- **The smallest free block.** The same line gives the megabytes
-  that the last pass on the full disk found in gaps too small to
-  list; the line for the last pass of the run gives the same after
-  `full`. The megabytes that the full disk still had free, beyond
-  the reserve, are what the store would not promise: a write is let
-  in only for room that the free blocks are sure to have, and each
-  is counted for one smallest free block less than its size.
+- **Small free blocks.** The store lists free blocks from 4,152
+  bytes and puts each block into the smallest that holds it; it
+  promises room only in those that hold any block, the large ones
+  (`docs/forward.md`, section 5, "Blocks fitted to gaps, as built").
+  The column `small MB` gives the bytes of the fragments that went
+  into small free blocks, and the line `holes:` how much of the
+  phase's writing did. The same line gives the megabytes that the
+  last pass on the full disk found in gaps too small to list; the
+  line for the last pass of the run gives the same after `full`,
+  with what the pass listed in small free blocks. The megabytes
+  that the full disk still had free, beyond the reserve, are what
+  the store would not promise: a write is let in only for room that
+  the large free blocks are sure to have, and each is counted for
+  one smallest large block less than its size.
 - **The reserve.** In `full`, refusals of writes that do not lengthen
   a file would show a reserve too small. The script does not tell them
   from refusals of longer files: look at what failed in its output.

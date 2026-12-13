@@ -15,24 +15,30 @@ type Collection struct {
 
 	// Swept is the number of segments whose free lists the pass wrote,
 	// Blocks the number of free blocks on those lists, and Listed
-	// their bytes. Gained is how much more those lists hold than they
-	// did before.
+	// the bytes in the large ones: those that hold any block, in which
+	// the store promises room. Gained is how much more the large ones
+	// hold than they did before. Small is the bytes in the others,
+	// which take the blocks that fit them.
 	Swept  int
 	Blocks int
 	Listed uint64
 	Gained uint64
+	Small  uint64
 
 	// Stranded is the bytes of the swept segments that no live block
 	// covers and that are in gaps too small to list.
 	Stranded uint64
 }
 
-// A segment's part of a pass: the free blocks to put on its list, and
-// their bytes.
+// A segment's part of a pass: the free blocks to put on its list; the
+// bytes in the large ones and their number; and the bytes in the small
+// ones.
 type sweep struct {
 	seg    uint64
 	blocks []extent
 	free   uint32
+	count  uint32
+	small  uint32
 }
 
 // Collect runs a pass of the garbage collector: a mark from the roots
@@ -45,6 +51,9 @@ type sweep struct {
 // whose list of live blocks the mark dropped to keep within
 // Config.Markmem. A gap smaller than the smallest free block that the
 // store uses is not listed.
+//
+// The pass lets go of the small free blocks that the allocator holds
+// away from where it writes, and lists them again.
 //
 // A crash during a pass loses no data. It can leave the space of a
 // segment off the lists until the next pass.
@@ -150,7 +159,7 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 		select {
 		case <-stop:
 			for _, sw := range sweeps {
-				sm.endSweep(sw.seg, false, 0, 0)
+				sm.endSweep(sw.seg, false, 0, 0, 0)
 			}
 
 			return nil, errStopped
@@ -166,9 +175,9 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 
 		gaps, err := s.gaps(r, seg, starts)
 		if err != nil {
-			sm.endSweep(seg, false, 0, 0)
+			sm.endSweep(seg, false, 0, 0, 0)
 			for _, sw := range sweeps {
-				sm.endSweep(sw.seg, false, 0, 0)
+				sm.endSweep(sw.seg, false, 0, 0, 0)
 			}
 
 			return nil, fmt.Errorf("sweep of segment %d: %v", seg, err)
@@ -176,21 +185,24 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 
 		sw := sweep{seg: seg}
 		for _, g := range gaps {
-			if n := g.end - g.start; n >= uint64(sm.mingap) {
+			if n := g.end - g.start; n >= uint64(sm.floor) {
 				sw.blocks = append(sw.blocks, g)
-				sw.free += uint32(n)
 			} else {
 				c.Stranded += n
 			}
 		}
+		sw.free, sw.count, sw.small = sm.sizes(sw.blocks)
 
 		// Gaps only grow, so a list as long as the one on the disk
-		// is the one on the disk.
+		// is the one on the disk. A list read from the disk does not
+		// tell how long it is in small free blocks: one with small
+		// free blocks is written again by the first pass after a
+		// mount.
 		sm.Lock()
-		same := sw.free == sm.listed[seg]
+		same := sw.free == sm.listed[seg] && sw.small == sm.small[seg]
 		sm.Unlock()
 		if same {
-			sm.endSweep(seg, false, 0, 0)
+			sm.endSweep(seg, false, 0, 0, 0)
 			continue
 		}
 
@@ -211,7 +223,7 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 
 	done := func(wrote bool) {
 		for _, sw := range sweeps {
-			sm.endSweep(sw.seg, wrote, sw.free, uint32(len(sw.blocks)))
+			sm.endSweep(sw.seg, wrote, sw.free, sw.count, sw.small)
 		}
 	}
 	for _, sw := range sweeps {
@@ -231,13 +243,14 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 		sm.Lock()
 		before := sm.listed[sw.seg]
 		sm.Unlock()
-		if _, err = sm.writeList(sw.seg*sm.segsz, sw.blocks); err != nil {
+		if err = sm.writeList(sw.seg*sm.segsz, sw.blocks); err != nil {
 			break
 		}
 
 		c.Swept++
 		c.Blocks += len(sw.blocks)
 		c.Listed += uint64(sw.free)
+		c.Small += uint64(sw.small)
 		if sw.free > before {
 			c.Gained += uint64(sw.free - before)
 		}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"sort"
 	"sync"
 )
 
@@ -38,14 +39,24 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // the garbage collector puts on a segment's list the space that no live
 // block covers.
 //
+// The free blocks are of two kinds. A large one holds a fragment with the
+// largest block that the store writes, and the header of the next
+// fragment: any block fits it, and the store promises room only in
+// those (freeBytes). A small one holds some blocks and not others. The
+// record of a list counts its large blocks alone.
+//
 // A commit writes its blocks as a fragment, at the start of what is left
-// of a free block. The fragments form a chain: each has a number, one
-// more than the last, and names the address where the next will be
-// written. A checkpoint record says where the chain starts: it holds the
-// number and the address of a fragment, and every fragment before that
-// one is on the disk. Mount follows the chain from the newer of the two
-// checkpoint records to its end, which is the first address that does not
-// hold the fragment with the next number.
+// of a free block, and goes on there for as long as the next block fits.
+// For a block that does not, it takes the smallest free block held that
+// holds the block and the header of a fragment, in the segment that the
+// chain ends in if that has one; what was left of the other is lost until
+// the collector sweeps its segment. The fragments form a chain: each has
+// a number, one more than the last, and names the address where the next
+// will be written. A checkpoint record says where the chain starts: it
+// holds the number and the address of a fragment, and every fragment
+// before that one is on the disk. Mount follows the chain from the newer
+// of the two checkpoint records to its end, which is the first address
+// that does not hold the fragment with the next number.
 //
 // A fragment also holds the ID of the root table as of its commit, so that
 // the end of the chain gives the roots that the store has.
@@ -72,6 +83,17 @@ const (
 	FBMagic		= 0x6b1d3f52
 	FBHeaderSize	= 16
 
+	// The smallest free block that is listed and used, unless the
+	// largest block of the store makes a large free block smaller than
+	// this: the fragment of a block of 4,096 bytes. A gap below it is
+	// left for the collector to find again when its neighbours die.
+	minFree		= FGHeaderSize + 4096 + BTHeaderSize
+
+	// The most free blocks that the allocator holds beside those of the
+	// segment that it took last: a megabyte of memory. Past it, it lets
+	// go of the segments that it took first.
+	maxHeld		= 1 << 16
+
 	// The two checkpoint records lie in the first segment, each at the
 	// start of CKSize bytes of its own, so that the write of one cannot
 	// tear the other. The first segment's body starts after them.
@@ -89,10 +111,14 @@ const (
 //	reserved	uint32
 // and the record of the free list:
 //	first		uint32		// offset in the segment of the first free block, 0 if there is none
-//	free		uint32		// bytes in the free blocks of the list
-//	count		uint32		// the free blocks of the list
+//	free		uint32		// bytes in the large free blocks of the list
+//	count		uint32		// the large free blocks of the list
 //	checksum	uint32		// CRC-32C of the segment's address and the record
-// A record whose checksum fails is an empty list.
+// A record whose checksum fails is an empty list. The list may hold small
+// free blocks as well, which the record does not count. What is large
+// depends on the largest block of the store that wrote the list; a store
+// with another reads the record as it is, and promises no more room for
+// it than the list has.
 type Segment struct {
 	size		uint32
 	prev		uint64
@@ -145,12 +171,20 @@ type checkpoint struct {
 	roottab		uint64
 }
 
+// The free blocks of a segment that the allocator holds, by size and then
+// by address.
+type heldSegment struct {
+	seg	uint64
+	blocks	[]extent
+}
+
 type SegmentManager struct {
 	sync.Mutex
 	dc	*DiskCache	// for reading
 	disk	Disk		// for writing
 	segsz	uint64		// size of each segment
-	mingap	uint32		// the smallest free block that is used or listed: it holds a fragment with the largest block, and the header of the next fragment
+	mingap	uint32		// the smallest large free block: it holds a fragment with the largest block, and the header of the next fragment
+	floor	uint32		// the smallest free block that is used or listed; no larger than mingap
 
 	tip	uint64		// address of the next fragment
 	number	uint64		// number of the next fragment
@@ -159,17 +193,30 @@ type SegmentManager struct {
 	ck	checkpoint	// the newest checkpoint record on the disk
 	ckslot	int		// the checkpoint record to write next
 
-	// The free blocks that the allocator holds, in the order in which
-	// it will write into them. Those of one segment are together, in
-	// the order of their addresses. The first, if there is one, starts
-	// at tip.
-	held	[]extent
+	// The free block that the chain ends in runs from tip to tipend,
+	// once the allocator has looked for it (attached). It has room for
+	// the header of a fragment, or the chain could not go on from it;
+	// tipend is tip if the allocator found no free block there, and the
+	// room is then on the disk all the same. tipsmall tells that the
+	// free block was a small one when the chain came to it.
+	tipend	uint64
+	attached bool
+	tipsmall bool
 
-	// For each segment, by its number: the bytes on its list on the
-	// disk, and the free blocks that hold them. nil until the allocator
-	// or the collector needs it.
+	// The other free blocks that the allocator holds, by their
+	// segments, in the order in which it took those; and the most that
+	// it holds beside those of the segment that it took last.
+	held	[]heldSegment
+	maxheld	int
+
+	// For each segment, by its number: the bytes in the large free
+	// blocks on its list on the disk, and the number of those. nil
+	// until the allocator or the collector needs it. small is the
+	// bytes in the small free blocks of the list, as far as they are
+	// known: a list read from the disk does not tell.
 	listed	[]uint32
 	nlisted	[]uint32
+	small	[]uint32
 
 	// The segments, by their numbers, that the allocator has taken since
 	// the last pass of the collector began, or holds blocks of. A block
@@ -181,8 +228,10 @@ type SegmentManager struct {
 
 	// For the counters, since the store was opened: the fragments
 	// written, their bytes, and the fragments that the next did not
-	// follow on the disk.
+	// follow on the disk; and the fragments with blocks that were
+	// written into small free blocks, and their bytes.
 	nfrag, nfragbytes, njumps uint64
+	nfitted, nfittedbytes	uint64
 }
 
 // body returns the addresses between which the blocks and the free space
@@ -202,12 +251,15 @@ func segmentBody(offset, segsz uint64) (start, end uint64) {
 
 // NewSegmentManager finds the end of the chain of fragments. A crash can
 // leave a partly written fragment there; the next write replaces it.
-// mingap is the size of the smallest free block that the store uses.
-func NewSegmentManager(dc *DiskCache, disk Disk, mingap uint32) (*SegmentManager, error) {
+// mingap is the size of the smallest large free block, and floor the size
+// of the smallest free block that the store uses, which is no larger.
+func NewSegmentManager(dc *DiskCache, disk Disk, mingap, floor uint32) (*SegmentManager, error) {
 	sm := new(SegmentManager)
 	sm.dc = dc
 	sm.disk = disk
 	sm.mingap = mingap
+	sm.floor = min(floor, mingap)
+	sm.maxheld = maxHeld
 	sm.busy = make(map[uint64]bool)
 	sm.sweeping = make(map[uint64]bool)
 
@@ -280,19 +332,25 @@ func (sm *SegmentManager) tipSegment() uint64 {
 	return sm.tip / sm.segsz
 }
 
-// freeBytes returns the bytes in free blocks, those on the lists and those
-// that the allocator holds, and the room that they are sure to have for
+// freeBytes returns the bytes in the large free blocks, those on the lists
+// and those that the allocator holds, with what is left of the free block
+// that the chain ends in; and the room that they are sure to have for
 // blocks. It returns false if the lists have not been read.
 //
 // The room is less than the bytes, because a commit cannot use all of a
-// free block. It writes one fragment there, and goes on to the next free
+// free block. It writes one fragment there, and goes on to another free
 // block when the fragment does not hold the next block; in the last free
 // block the fragment also leaves room for the header of the one to come.
-// So the blocks that it puts in a free block take all of it but the
+// So the blocks that it puts in a large free block take all of it but the
 // headers of two fragments and less than the space of the largest block:
-// all but mingap bytes at the most. Blocks whose space comes to no more
-// than the bytes of the free blocks, less mingap for each, therefore find
-// room in them, whatever their sizes.
+// all but mingap bytes at the most. And a block is turned away from what
+// is left of a free block only when that is less than mingap, so nothing
+// counted here is left behind. Blocks whose space comes to no more than
+// the bytes of the large free blocks, less mingap for each, therefore
+// find room in them, whatever their sizes and whatever their order.
+//
+// The small free blocks are not counted. What a commit puts there is room
+// that the large ones keep.
 func (sm *SegmentManager) freeBytes() (free, room uint64, ok bool) {
 	sm.Lock()
 	defer sm.Unlock()
@@ -308,14 +366,23 @@ func (sm *SegmentManager) freeBytes() (free, room uint64, ok bool) {
 		}
 	}
 
-	for i, e := range sm.held {
-		// A fragment that is being written takes its place at the
-		// start of the first.
-		if i==0 && sm.frag!=nil {
-			e.start = sm.frag.offset + uint64(sm.frag.size)
+	for _, h := range sm.held {
+		for _, e := range h.blocks {
+			if n := e.end - e.start; n >= gap {
+				free += n
+				room += n - gap
+			}
 		}
+	}
 
-		n := e.end - e.start
+	// A fragment that is being written has taken its place where the
+	// chain ends.
+	start := sm.tip
+	if sm.frag!=nil {
+		start = sm.frag.offset + uint64(sm.frag.size)
+	}
+
+	if n := sm.tipend - min(sm.tipend, start); n > 0 && !sm.tipsmall {
 		free += n
 		if n > gap {
 			room += n - gap
@@ -366,7 +433,8 @@ func addrChecksum(addr uint64, p []byte) uint32 {
 
 // listRecord returns the record of a free list for the header of the
 // segment at offset: the list starts with the free block at first, an
-// offset in the segment, and holds free bytes in count free blocks.
+// offset in the segment, and its large free blocks hold free bytes in
+// count free blocks.
 func listRecord(offset uint64, first, free, count uint32) []byte {
 	rec := make([]byte, sgListSize)
 	p := pint32(first, rec)
@@ -483,8 +551,8 @@ func readSegmentHeader(dc *DiskCache, offset uint64) (*Segment, error) {
 
 // readList returns the record of the free list in the header of the
 // segment at offset: the offset in the segment of the first free block,
-// the bytes on the list, and the free blocks that hold them. All are zero
-// if the record is not whole.
+// the bytes in the large free blocks of the list, and the number of
+// those. All are zero if the record is not whole.
 func readList(dc *DiskCache, offset uint64) (first, free, count uint32, err error) {
 	rec, err := dc.ReadAll(offset + sgListAt, sgListSize)
 	if err!=nil {
@@ -557,22 +625,33 @@ func (sm *SegmentManager) writeFreeBlocks(offset uint64, blocks []extent) error 
 	return nil
 }
 
+// sizes returns the bytes in the large free blocks among blocks and the
+// number of those, and the bytes in the small ones.
+func (sm *SegmentManager) sizes(blocks []extent) (free, count, small uint32) {
+	for _, e := range blocks {
+		if n := uint32(e.end - e.start); n >= sm.mingap {
+			free += n
+			count++
+		} else {
+			small += n
+		}
+	}
+
+	return free, count, small
+}
+
 // writeList writes the record of the free list of the segment at offset:
-// the list is blocks, whose headers are on the disk and durable. It
-// returns the bytes on the list.
-func (sm *SegmentManager) writeList(offset uint64, blocks []extent) (uint32, error) {
-	first, free := uint32(0), uint32(0)
+// the list is blocks, whose headers are on the disk and durable.
+func (sm *SegmentManager) writeList(offset uint64, blocks []extent) error {
+	first := uint32(0)
 	if len(blocks) > 0 {
 		first = uint32(blocks[0].start - offset)
 	}
 
-	for _, e := range blocks {
-		free += uint32(e.end - e.start)
-	}
-
-	_, err := sm.disk.WriteAt(listRecord(offset, first, free, uint32(len(blocks))), int64(offset + sgListAt))
+	free, count, _ := sm.sizes(blocks)
+	_, err := sm.disk.WriteAt(listRecord(offset, first, free, count), int64(offset + sgListAt))
 	sm.dc.Discard(offset + sgListAt, offset + SGHeaderSize)
-	return free, err
+	return err
 }
 
 // load reads the record of the free list of every segment.
@@ -605,13 +684,14 @@ func (sm *SegmentManager) load() error {
 
 	sm.listed = listed
 	sm.nlisted = nlisted
+	sm.small = make([]uint32, len(listed))
 	return nil
 }
 
 // take takes the free list of the segment with the number seg: it empties
 // the list on the disk, makes that durable, and returns the free blocks
-// that are large enough to use. The others are lost to the list until
-// the collector sweeps the segment.
+// that are large enough to use, in the order of their addresses. The
+// others are lost to the list until the collector sweeps the segment.
 // called with sm locked
 func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 	offset := seg * sm.segsz
@@ -621,7 +701,7 @@ func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 	}
 
 	// A crash must not find on the list a block that holds new data.
-	_, err = sm.writeList(offset, nil)
+	err = sm.writeList(offset, nil)
 	if err==nil {
 		err = sm.disk.Sync()
 	}
@@ -632,6 +712,7 @@ func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 
 	sm.listed[seg] = 0
 	sm.nlisted[seg] = 0
+	sm.small[seg] = 0
 	sm.busy[seg] = true
 	blocks, err := sm.readFreeBlocks(offset, first)
 	if err!=nil {
@@ -640,7 +721,7 @@ func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 
 	n := 0
 	for _, e := range blocks {
-		if e.end-e.start >= uint64(sm.mingap) {
+		if e.end-e.start >= uint64(sm.floor) {
 			blocks[n] = e
 			n++
 		}
@@ -649,9 +730,156 @@ func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 	return blocks[0:n], nil
 }
 
+// hold adds blocks, of the segment with the number seg, to the free
+// blocks that the allocator holds. If it then holds more than maxheld
+// beside them, it lets go of the segments that it took first, but for
+// the one that the chain ends in. What it lets go of is lost until the
+// collector sweeps those segments. No large free block is among it: the
+// allocator takes a segment only when no block that it holds has room
+// for the block to be written, and a large one has room for any.
+// called with sm locked
+func (sm *SegmentManager) hold(seg uint64, blocks []extent) {
+	if len(blocks) == 0 {
+		return
+	}
+
+	h := heldSegment{seg, nil}
+	for i := range sm.held {
+		if sm.held[i].seg == seg {
+			h.blocks = sm.held[i].blocks
+			sm.held = append(sm.held[:i], sm.held[i+1:]...)
+			break
+		}
+	}
+
+	h.blocks = append(h.blocks, blocks...)
+	sort.Slice(h.blocks, func(i, j int) bool {
+		a, b := h.blocks[i], h.blocks[j]
+		if na, nb := a.end-a.start, b.end-b.start; na != nb {
+			return na < nb
+		}
+
+		return a.start < b.start
+	})
+
+	n := 0
+	for _, o := range sm.held {
+		n += len(o.blocks)
+	}
+
+	tipseg := sm.tip / sm.segsz
+	for i := 0; n > sm.maxheld && i < len(sm.held); {
+		if sm.held[i].seg == tipseg {
+			i++
+			continue
+		}
+
+		n -= len(sm.held[i].blocks)
+		sm.held = append(sm.held[:i], sm.held[i+1:]...)
+	}
+
+	sm.held = append(sm.held, h)
+}
+
+// nheld returns the number of free blocks that the allocator holds beside
+// the one that the chain ends in.
+// called with sm locked
+func (sm *SegmentManager) nheld() int {
+	n := 0
+	for _, h := range sm.held {
+		n += len(h.blocks)
+	}
+
+	return n
+}
+
+// fit takes, from the free blocks that the allocator holds, the smallest
+// of at least size bytes: of the segment that the chain ends in, if that
+// has one, so that the chain stays in the segment and needs no
+// checkpoint; and otherwise of any segment. It returns false if no free
+// block held is that large.
+// called with sm locked
+func (sm *SegmentManager) fit(size uint64) (extent, bool) {
+	tipseg := sm.tip / sm.segsz
+	best, at := -1, 0
+	for i, h := range sm.held {
+		j := sort.Search(len(h.blocks), func(j int) bool { return h.blocks[j].end-h.blocks[j].start >= size })
+		if j == len(h.blocks) {
+			continue
+		}
+
+		if h.seg == tipseg {
+			best, at = i, j
+			break
+		}
+
+		if best < 0 {
+			best, at = i, j
+			continue
+		}
+
+		b, e := sm.held[best].blocks[at], h.blocks[j]
+		if e.end-e.start < b.end-b.start {
+			best, at = i, j
+		}
+	}
+
+	if best < 0 {
+		return extent{}, false
+	}
+
+	return sm.unhold(best, at), true
+}
+
+// largest takes the largest free block that the allocator holds. It
+// returns false if the allocator holds none.
+// called with sm locked
+func (sm *SegmentManager) largest() (extent, bool) {
+	best := -1
+	for i, h := range sm.held {
+		if best < 0 {
+			best = i
+			continue
+		}
+
+		b, e := sm.held[best].blocks, h.blocks
+		if lb, le := b[len(b)-1], e[len(e)-1]; le.end-le.start > lb.end-lb.start {
+			best = i
+		}
+	}
+
+	if best < 0 {
+		return extent{}, false
+	}
+
+	return sm.unhold(best, len(sm.held[best].blocks)-1), true
+}
+
+// unhold takes the free block at the given place from those of a segment
+// that the allocator holds.
+// called with sm locked
+func (sm *SegmentManager) unhold(i, at int) extent {
+	h := &sm.held[i]
+	e := h.blocks[at]
+	h.blocks = append(h.blocks[:at], h.blocks[at+1:]...)
+	if len(h.blocks) == 0 {
+		sm.held = append(sm.held[:i], sm.held[i+1:]...)
+	}
+
+	return e
+}
+
+// moveTo makes e the free block that the chain ends in. What was left of
+// the one before is lost until the collector sweeps its segment.
+// called with sm locked
+func (sm *SegmentManager) moveTo(e extent) {
+	sm.tipend = e.end
+	sm.tipsmall = e.end-e.start < uint64(sm.mingap)
+}
+
 // more adds free blocks to those that the allocator holds: those of the
-// segment with the most space on its list. It returns false if no
-// segment has a free block to give.
+// segment with the most space in the large free blocks of its list. It
+// returns false if no segment has a large free block to give.
 // called with sm locked
 func (sm *SegmentManager) more() (bool, error) {
 	err := sm.load()
@@ -677,20 +905,44 @@ func (sm *SegmentManager) more() (bool, error) {
 		}
 
 		if len(blocks) > 0 {
-			sm.held = append(sm.held, blocks...)
+			sm.hold(uint64(best), blocks)
 			return true, nil
 		}
 	}
 }
 
-// attach makes the place of the next fragment a free block that the
-// allocator holds. After a mount it holds none. If the store was closed,
-// the list of the segment that the chain ends in starts at the end of
-// the chain, with what the allocator held then. Otherwise the chain is
-// led from its end to a free block of another list.
+// find takes the smallest free block of at least size bytes that the
+// allocator holds, and takes the lists of more segments until it holds
+// one. It fails with ErrFull if no list gives one.
+// called with sm locked
+func (sm *SegmentManager) find(size uint64) (extent, error) {
+	for {
+		e, ok := sm.fit(size)
+		if ok {
+			return e, nil
+		}
+
+		ok, err := sm.more()
+		if err!=nil {
+			return extent{}, err
+		}
+
+		if !ok {
+			debug("** storage full\n")
+			return extent{}, ErrFull
+		}
+	}
+}
+
+// attach finds the free block that the chain ends in. After a mount the
+// allocator holds none. If the store was closed, the list of the segment
+// that the chain ends in has a free block at the end of the chain, with
+// what the allocator held of the segment then. Otherwise the chain ends
+// where a fragment left room for the header of the next and no more,
+// and AllocFragment leads it from there to a free block of some list.
 // called with sm locked
 func (sm *SegmentManager) attach() error {
-	if len(sm.held) > 0 {
+	if sm.attached {
 		return nil
 	}
 
@@ -700,50 +952,72 @@ func (sm *SegmentManager) attach() error {
 	}
 
 	seg := sm.tip / sm.segsz
-	first, _, _, err := readList(sm.dc, seg*sm.segsz)
-	if err!=nil {
-		return err
-	}
-
-	if first != 0 && seg*sm.segsz + uint64(first) == sm.tip && !sm.sweeping[seg] {
-		sm.held, err = sm.take(seg)
+	if !sm.sweeping[seg] {
+		first, _, _, err := readList(sm.dc, seg*sm.segsz)
 		if err!=nil {
 			return err
 		}
 
-		if len(sm.held) > 0 && sm.held[0].start == sm.tip {
-			return nil
-		}
-	}
-
-	if len(sm.held) == 0 {
-		ok, err := sm.more()
+		blocks, err := sm.readFreeBlocks(seg*sm.segsz, first)
 		if err!=nil {
 			return err
 		}
 
-		if !ok {
-			debug("** storage full\n")
-			return ErrFull
+		at := sort.Search(len(blocks), func(i int) bool { return blocks[i].start >= sm.tip })
+		if at < len(blocks) && blocks[at].start == sm.tip && blocks[at].end-sm.tip >= uint64(sm.floor) {
+			blocks, err = sm.take(seg)
+			if err!=nil {
+				return err
+			}
+
+			for i, e := range blocks {
+				if e.start == sm.tip {
+					sm.moveTo(e)
+					blocks = append(blocks[:i], blocks[i+1:]...)
+					break
+				}
+			}
+
+			sm.hold(seg, blocks)
 		}
 	}
 
-	// Whoever named the end of the chain as the place of a fragment left
-	// room there for the header of one.
-	return sm.writeFragment(make([]byte, FGHeaderSize), sm.held[0].start, sm.roottab)
+	if sm.tipend == 0 {
+		sm.tipend = sm.tip
+	}
+
+	sm.attached = true
+	return nil
 }
 
 // startPass notes that a pass of the collector begins: a block written
 // from now on lies in a segment that the allocator holds blocks of now,
 // or takes later.
+//
+// The allocator lets go of the small free blocks that it holds in
+// segments where it holds no large one, but for the segment that the
+// chain ends in. The pass may then sweep those segments, and lists the
+// blocks again; held, they would keep their segments from every pass.
+// No room that is promised goes with them.
 func (sm *SegmentManager) startPass() {
 	sm.Lock()
 	defer sm.Unlock()
+	tipseg := sm.tip / sm.segsz
 	sm.busy = make(map[uint64]bool)
-	sm.busy[sm.tip / sm.segsz] = true
-	for _, e := range sm.held {
-		sm.busy[e.start / sm.segsz] = true
+	sm.busy[tipseg] = true
+	n := 0
+	for _, h := range sm.held {
+		// The largest is the last.
+		if e := h.blocks[len(h.blocks)-1]; h.seg != tipseg && e.end-e.start < uint64(sm.mingap) {
+			continue
+		}
+
+		sm.busy[h.seg] = true
+		sm.held[n] = h
+		n++
 	}
+
+	sm.held = sm.held[0:n]
 }
 
 // beginSweep reports whether the collector may write the list of the
@@ -764,15 +1038,17 @@ func (sm *SegmentManager) beginSweep(seg uint64) bool {
 }
 
 // endSweep lets the allocator take the segment with the number seg. If
-// the collector wrote the segment's list, free is the bytes on it, in
-// count free blocks.
-func (sm *SegmentManager) endSweep(seg uint64, wrote bool, free, count uint32) {
+// the collector wrote the segment's list, free is the bytes in its large
+// free blocks, count the number of those, and small the bytes in the
+// others.
+func (sm *SegmentManager) endSweep(seg uint64, wrote bool, free, count, small uint32) {
 	sm.Lock()
 	defer sm.Unlock()
 	delete(sm.sweeping, seg)
 	if wrote {
 		sm.listed[seg] = free
 		sm.nlisted[seg] = count
+		sm.small[seg] = small
 	}
 }
 
@@ -782,36 +1058,38 @@ func (sm *SegmentManager) release() error {
 	sm.Lock()
 	defer sm.Unlock()
 
-	// A block too small to use stays off the lists, as at take.
-	type list struct {
-		offset	uint64
-		blocks	[]extent
+	// What is left of the free block that the chain ends in goes with
+	// those of its segment. A block too small to use stays off the
+	// lists, as at take.
+	lists := make(map[uint64][]extent)
+	if sm.tipend - min(sm.tipend, sm.tip) >= uint64(sm.floor) {
+		lists[sm.tip - sm.tip%sm.segsz] = []extent{{sm.tip, sm.tipend}}
 	}
 
-	var lists []list
-	for _, e := range sm.held {
-		if e.end-e.start < uint64(sm.mingap) {
-			continue
-		}
-
-		offset := e.start - e.start%sm.segsz
-		if n := len(lists); n == 0 || lists[n-1].offset != offset {
-			lists = append(lists, list{offset, nil})
-		}
-
-		l := &lists[len(lists)-1]
-		l.blocks = append(l.blocks, e)
+	for _, h := range sm.held {
+		offset := h.seg * sm.segsz
+		lists[offset] = append(lists[offset], h.blocks...)
 	}
 
 	sm.held = nil
+	sm.tipend = 0
+	sm.attached = false
 	if len(lists) == 0 {
 		return nil
 	}
 
+	var offsets []uint64
+	for offset, blocks := range lists {
+		sort.Slice(blocks, func(i, j int) bool { return blocks[i].start < blocks[j].start })
+		offsets = append(offsets, offset)
+	}
+
+	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
+
 	// The same two steps as a sweep: the headers of the free blocks,
 	// and when they are durable the records that name them.
-	for _, l := range lists {
-		if err := sm.writeFreeBlocks(l.offset, l.blocks); err!=nil {
+	for _, offset := range offsets {
+		if err := sm.writeFreeBlocks(offset, lists[offset]); err!=nil {
 			return err
 		}
 	}
@@ -820,14 +1098,13 @@ func (sm *SegmentManager) release() error {
 		return err
 	}
 
-	for _, l := range lists {
-		free, err := sm.writeList(l.offset, l.blocks)
-		if err!=nil {
+	for _, offset := range offsets {
+		if err := sm.writeList(offset, lists[offset]); err!=nil {
 			return err
 		}
 
-		sm.listed[l.offset / sm.segsz] = free
-		sm.nlisted[l.offset / sm.segsz] = uint32(len(l.blocks))
+		seg := offset / sm.segsz
+		sm.listed[seg], sm.nlisted[seg], sm.small[seg] = sm.sizes(lists[offset])
 	}
 
 	return sm.disk.Sync()
@@ -966,8 +1243,11 @@ func fragmentSize(datasz uint32) uint32 {
 }
 
 // AllocFragment gives the place of the next fragment, with room for at
-// least minsz bytes of data and at most datasz. It fails with ErrFull,
-// and changes nothing, if no free block has the room.
+// least minsz bytes of data, which is the first block, and at most
+// datasz. The place is the end of the chain, if the first block fits
+// what is left of the free block there, and otherwise the smallest free
+// block that holds it. It fails with ErrFull if no free block has the
+// room.
 func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error) {
 //	debug("SegmentManager.AllocFragment minsz %d datasz %d\n", minsz, datasz)
 	// add the space for the header and the padding
@@ -990,39 +1270,40 @@ func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error)
 		return nil, err
 	}
 
+	if sm.tipend - sm.tip < uint64(minsz) {
+		// The chain must lead to the free block of the fragment: an
+		// empty fragment here says so. Whoever named the end of the
+		// chain as the place of a fragment left room there for the
+		// header of one.
+		e, err := sm.find(uint64(minsz))
+		if err!=nil {
+			return nil, err
+		}
+
+		sm.moveTo(e)
+		err = sm.writeFragment(make([]byte, FGHeaderSize), e.start, sm.roottab)
+		if err!=nil {
+			return nil, err
+		}
+	}
+
 	// The fragment after this one needs a place that this one can name:
 	// the rest of the free block, if the header of a fragment fits
-	// there, or else the next free block. Without a next free block,
-	// this fragment must leave that room.
-	room := sm.held[0].end - sm.tip
-	if room < uint64(datasz) + FGHeaderSize && len(sm.held) < 2 {
+	// there, or else another free block. Without another, this fragment
+	// must leave that room.
+	room := sm.tipend - sm.tip
+	if room < uint64(datasz) + FGHeaderSize && sm.nheld() == 0 {
 		_, err = sm.more()
 		if err!=nil {
 			return nil, err
 		}
 	}
 
-	if len(sm.held) < 2 {
+	if sm.nheld() == 0 {
 		room -= FGHeaderSize
 		if room < uint64(minsz) {
 			debug("** storage full\n")
 			return nil, ErrFull
-		}
-	} else if room < uint64(minsz) {
-		// The fragment goes to the next free block, and the chain
-		// must lead there: an empty fragment here says so.
-		next := sm.held[1].start
-		sm.held = sm.held[1:]
-		err = sm.writeFragment(make([]byte, FGHeaderSize), next, sm.roottab)
-		if err!=nil {
-			return nil, err
-		}
-
-		// A whole free block has room for any fragment and for the
-		// header of the next.
-		room = sm.held[0].end - sm.tip
-		if len(sm.held) < 2 {
-			room -= FGHeaderSize
 		}
 	}
 
@@ -1089,7 +1370,12 @@ func (sm *SegmentManager) writeFragment(raw []byte, next, roottab uint64) error 
 
 // CommitFragment writes the first datasz bytes of the fragment's data,
 // with the ID of the root table as of the commit, and makes them durable.
-func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab uint64) error {
+// nextsz is the size of the block that the fragment after this one will
+// begin with, or zero if no block waits. The fragment names the place of
+// the next: after itself, if that block and the header of a fragment fit
+// there, and otherwise the smallest free block held that they fit. If
+// none does, the chain stays here and AllocFragment leads it on.
+func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab uint64, nextsz uint32) error {
 	datasz = fragmentSize(datasz)
 	if datasz > frag.size {
 		return errors.New(fmt.Sprintf("data size exceeds initial allocation allocated %d requested %d", frag.size, datasz))
@@ -1100,16 +1386,40 @@ func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab 
 	defer sm.Unlock()
 	sm.frag = nil
 
-	// The next fragment goes after this one if the header of a fragment
-	// fits there, and otherwise to the next free block, which
-	// AllocFragment made sure of.
 	next := frag.offset + uint64(datasz)
-	if sm.held[0].end - next >= FGHeaderSize {
-		sm.held[0].start = next
-	} else {
-		sm.held = sm.held[1:]
-		next = sm.held[0].start
+	rest := sm.tipend - next
+	need := uint64(0)
+	if nextsz != 0 {
+		need = uint64(fragmentSize(nextsz))
 	}
 
-	return sm.writeFragment(frag.raw[0:datasz], next, roottab)
+	small := sm.tipsmall
+	if rest < need || rest < FGHeaderSize {
+		e, ok := extent{}, false
+		if need != 0 {
+			e, ok = sm.fit(need)
+		}
+
+		if !ok && rest < FGHeaderSize {
+			// Any free block will do, and the largest has room for
+			// most. AllocFragment made sure that one is held.
+			e, ok = sm.largest()
+			if !ok {
+				return errors.New(fmt.Sprintf("no place for the fragment after the one at offset %d", frag.offset))
+			}
+		}
+
+		if ok {
+			sm.moveTo(e)
+			next = e.start
+		}
+	}
+
+	err := sm.writeFragment(frag.raw[0:datasz], next, roottab)
+	if err==nil && small {
+		sm.nfitted++
+		sm.nfittedbytes += uint64(datasz)
+	}
+
+	return err
 }

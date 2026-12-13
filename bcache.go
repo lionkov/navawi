@@ -1076,7 +1076,11 @@ again:
 		}
 	}
 
+	// The fragment after this one begins with the block that did not
+	// fit this one, if there is such a block.
+	nextsz := uint32(0)
 	if b!=nil {
+		nextsz = blockSpace(b.Length)
 		b.ucprev = nil
 		bc.ucfirst = b
 		b.ucprev = nil
@@ -1159,7 +1163,7 @@ again:
 		p = p[blockSpace(bb.Length):]
 	}
 
-	err = bc.sm.CommitFragment(frag, n, roottab)
+	err = bc.sm.CommitFragment(frag, n, roottab, nextsz)
 	if err != nil {
 		return err
 	}

@@ -14,6 +14,9 @@ the statistics after the phase and those before it:
   entry %   the share of the leaves of entries: directories, the super,
             the root table
   frags     fragments written
+  small MB  the bytes of the fragments that went into small free blocks:
+            those that hold some blocks and not the largest, in which
+            the store promises no room
   syncs     the clients' requests to make the file system durable
   passes    passes of the collector, and how many began in the background
   pass s    the time they took
@@ -27,8 +30,8 @@ the read phase, and its counters with it. The phase named pairs is what
 the holes phase begins from: the disk filled with copies of the tree
 written two at once, and one of each two removed. Under the table, for
 the holes phase, how much was written into the room of what was removed,
-and whether the store was stuck at the end: whether it refused to remove
-the copies.
+how much of that went into small free blocks, and whether the store was
+stuck at the end: whether it refused to remove the copies.
 
 Then the last pass of the run; how the files lie on the disk, from the
 measurements that the phases asked for:
@@ -95,7 +98,7 @@ def ratio(a, b):
 
 # The counters of the store whose growth over a phase the table shows.
 KEYS = ["FragmentBytes", "Jumps", "DataBytes", "EntryBytes", "NodeBytes", "Fragments", "Passes",
-        "BackgroundPasses", "PassTime", "Gained", "WriteWaits", "WriteWaitTime", "Refused"]
+        "BackgroundPasses", "PassTime", "Gained", "WriteWaits", "WriteWaitTime", "Refused", "FittedBytes"]
 
 
 def deltas(snaps, secs):
@@ -104,7 +107,8 @@ def deltas(snaps, secs):
     for (_, a), (name, b) in zip(snaps, snaps[1:]):
         if name == "restart":
             continue
-        d = {key: b["Store"][key] - a["Store"][key] for key in KEYS}
+        # A run of a store older than a counter has it as zero.
+        d = {key: b["Store"].get(key, 0) - a["Store"].get(key, 0) for key in KEYS}
         d.update(phase=name, secs=secs.get(name, 0), user=b["WrittenBytes"] - a["WrittenBytes"],
                  syncs=b["Syncs"] - a["Syncs"], free=b["Space"]["Free"])
         out.append(d)
@@ -132,6 +136,7 @@ def row(d):
         "index": "%.1f" % (100 * d["NodeBytes"] / blocks) if blocks else "-",
         "entry": "%.1f" % (100 * d["EntryBytes"] / blocks) if blocks else "-",
         "frags": d["Fragments"],
+        "small": "%.0f" % (d["FittedBytes"] / MB),
         "syncs": d["syncs"],
         "passes": "%d (%d)" % (d["Passes"], d["BackgroundPasses"]),
         "pass_s": "%.2f" % (d["PassTime"] / NS),
@@ -225,7 +230,8 @@ def read_times(leafdir, snaps):
 
 def holes(leafdir, snaps):
     """For the holes phase: the bytes removed before it, the bytes written
-    in it, and the statistics of the full disk; or None if it did not run."""
+    in it, the bytes of the fragments that went into small free blocks,
+    and the statistics of the full disk; or None if it did not run."""
     try:
         with open(os.path.join(leafdir, "holes-removed")) as f:
             removed = int(f.read())
@@ -235,13 +241,15 @@ def holes(leafdir, snaps):
         return None
     for name, a in snaps:
         if name == "pairs":
-            return removed, filled["WrittenBytes"] - a["WrittenBytes"], filled
+            fitted = filled["Store"].get("FittedBytes", 0) - a["Store"].get("FittedBytes", 0)
+            return removed, filled["WrittenBytes"] - a["WrittenBytes"], fitted, filled
     return None
 
 
 COLUMNS = [
     ("phase", "phase"), ("secs", "secs"), ("user", "user MB"), ("disk", "disk MB"), ("wa", "WA"),
-    ("run", "run KB"), ("index", "index %"), ("entry", "entry %"), ("frags", "frags"), ("syncs", "syncs"),
+    ("run", "run KB"), ("index", "index %"), ("entry", "entry %"), ("frags", "frags"), ("small", "small MB"),
+    ("syncs", "syncs"),
     ("passes", "passes"), ("pass_s", "pass s"), ("gain", "gain MB"), ("waits", "waits"),
     ("refused", "refused"), ("free", "free MB"),
 ]
@@ -294,10 +302,11 @@ def main():
 
         h = holes(leafdir, snaps)
         if h:
-            removed, written, filled = h
-            print("holes: %.0f MB written where %.0f MB had been removed, %.0f %%; the disk then had %.0f MB free, "
+            removed, written, fitted, filled = h
+            print("holes: %.0f MB written where %.0f MB had been removed, %.0f %%, %.0f MB of it in fragments "
+                  "in small free blocks; the disk then had %.0f MB free, "
                   "and its last pass found %.0f MB in gaps too small to list" % (
-                      written / MB, removed / MB, 100 * written / removed if removed else 0,
+                      written / MB, removed / MB, 100 * written / removed if removed else 0, fitted / MB,
                       filled["Space"]["Free"] / MB, filled["Store"]["LastPass"]["Stranded"] / MB))
             if os.path.exists(os.path.join(leafdir, "stuck")):
                 print("holes: the store was then stuck: it refused to remove the copies")
@@ -307,10 +316,11 @@ def main():
         if last["Store"]["Passes"]:
             print("the last pass: %.2f s, %.2f s of it the mark, which read %d blocks, %.1f MB; "
                   "%d live blocks in %d segments, %d segments with none; lists of %.1f MB, %d dropped; "
-                  "%d segments swept, %.0f MB listed in %d free blocks, %.1f MB in gaps too small to list" % (
+                  "%d segments swept, %d free blocks listed, %.0f MB in large ones and %.1f MB in small, "
+                  "%.1f MB in gaps too small to list" % (
                       p["Time"] / NS, p["MarkTime"] / NS, p["MarkReads"], p["MarkReadBytes"] / MB,
                       p["LiveBlocks"], p["Segments"], p["EmptySegments"], p["MarkMemory"] / MB, p["Dropped"],
-                      p["Swept"], p["Listed"] / MB, p["Blocks"], p["Stranded"] / MB))
+                      p["Swept"], p["Blocks"], p["Listed"] / MB, p.get("Small", 0) / MB, p["Stranded"] / MB))
 
         ls = layouts(leafdir)
         if ls:

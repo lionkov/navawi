@@ -34,6 +34,10 @@ type Config struct {
 	// space.
 	Lowwater	uint64
 	Committime	time.Duration	// time between periodic commits
+
+	// For the tests, whose blocks are small: the smallest free block
+	// that the store uses or lists, if not minFree.
+	floor		uint32
 }
 
 var DefaultConfig = Config {
@@ -81,9 +85,9 @@ type Store struct {
 	gcexited	chan struct{}	// closed when the goroutine returns
 }
 
-// minGap returns the size of the smallest free block that a store with
-// this configuration uses or lists: one that holds a fragment with the
-// largest block the store writes, and the header of the next fragment.
+// minGap returns the size of the smallest large free block of a store
+// with this configuration: one that holds a fragment with the largest
+// block the store writes, and the header of the next fragment.
 func (conf *Config) minGap() uint32 {
 	max := conf.Maxblocksz
 	if max < conf.Maxdatablocksz {
@@ -100,6 +104,16 @@ func (conf *Config) minGap() uint32 {
 	}
 
 	return 2*FGHeaderSize + blockSpace(uint16(max))
+}
+
+// minFree returns the size of the smallest free block that a store with
+// this configuration uses or lists.
+func (conf *Config) minFree() uint32 {
+	if conf.floor != 0 {
+		return conf.floor
+	}
+
+	return minFree
 }
 
 // Open opens the store in the named file or device.
@@ -128,7 +142,7 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 	s.conf = conf
 	s.disk = d
 	s.dc = NewDiskCache(d, conf.Dcacheblksz, conf.Dcachesz)
-	s.sm, err = NewSegmentManager(s.dc, d, conf.minGap())
+	s.sm, err = NewSegmentManager(s.dc, d, conf.minGap(), conf.minFree())
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,11 @@ var testConfig = Config{
 	Bcachesz:       128,
 	Maxuncommitted: 4 * 1024,
 	Committime:     time.Hour,
+
+	// The largest block has 1,024 bytes, and a large free block 1,120.
+	// As in a store of the default configuration, free blocks of a
+	// quarter of that and more are used.
+	floor: 256,
 }
 
 type diskWrite struct {

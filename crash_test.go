@@ -161,6 +161,115 @@ func (f *crashFile) randomUpdate(rnd *rand.Rand, maxsize int) error {
 	return f.update(start, end, count, data)
 }
 
+// Small files beside the data file, each under its own name, are written
+// and removed as the workload goes. Those written together lie together
+// on the disk, and the removal of one among the others leaves a small
+// free block, which later commits write into: a pebble is two leaves and
+// a node, more than a full leaf and less than a large free block. A
+// pebble has the content that its number gives, so that a store which
+// recovers can be checked: each pebble is there whole, or not at all.
+const npebbles = 48
+
+func pebbleName(i int) string { return fmt.Sprintf("pebble %d", i) }
+
+func pebbleData(i int) []byte {
+	return bytes.Repeat([]byte{byte(i + 1)}, 520+i*53%380)
+}
+
+// togglePebble writes pebble i if it is not there, and removes it if it
+// is. there tells which are.
+func togglePebble(st *Store, i int, there []bool) error {
+	if there[i] {
+		if err := st.SetRoot(pebbleName(i), IDNull); err != nil {
+			return err
+		}
+	} else {
+		data := pebbleData(i)
+		root, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err != nil {
+			return err
+		}
+
+		err = st.SetRoot(pebbleName(i), root)
+		if ferr := st.Forget(root); err == nil {
+			err = ferr
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	there[i] = !there[i]
+	return nil
+}
+
+// layPebbles writes every pebble and makes them durable, and then a file
+// that leads the chain out of their segment, which the collector does
+// not sweep while the chain ends there. It removes that file and every
+// second pebble, and has the collector list the small free blocks that
+// those leave among the others. A second file then takes most of the
+// large free blocks that the allocator comes to before those of the
+// pebbles' segment, so that the workload soon writes among the pebbles.
+func layPebbles(st *Store, there []bool) error {
+	filler := func() error {
+		data := make([]byte, testConfig.Segmentsz)
+		root, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err == nil {
+			err = st.Sync(root)
+		}
+		if err == nil {
+			err = st.Forget(root)
+		}
+		return err
+	}
+
+	for i := range there {
+		if err := togglePebble(st, i, there); err != nil {
+			return err
+		}
+	}
+	if err := st.bc.Commit(1); err != nil {
+		return err
+	}
+	if err := filler(); err != nil {
+		return err
+	}
+
+	for i := 0; i < len(there); i += 2 {
+		if err := togglePebble(st, i, there); err != nil {
+			return err
+		}
+	}
+	if err := st.bc.Commit(1); err != nil {
+		return err
+	}
+	if _, err := st.Collect(); err != nil {
+		return err
+	}
+	return filler()
+}
+
+// checkPebbles checks that every pebble the store names has its content.
+func checkPebbles(st *Store) error {
+	for i := 0; i < npebbles; i++ {
+		root, err := st.Root(pebbleName(i))
+		if err == syscall.ENOENT {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("pebble %d: Root: %v", i, err)
+		}
+
+		got, err := readFile(st, root)
+		if ferr := st.Forget(root); err == nil {
+			err = ferr
+		}
+		if err != nil || !bytes.Equal(got, pebbleData(i)) {
+			return fmt.Errorf("pebble %d: %d bytes, error %v", i, len(got), err)
+		}
+	}
+	return nil
+}
+
 // openCrashFile finds the super file that the store's root table names and
 // checks the data file that it names. The file has generation 0 if the
 // store has no super file.
@@ -382,6 +491,11 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 		return fmt.Errorf("generation %d: wrong content", f.gen)
 	}
 
+	if err = checkPebbles(st); err != nil {
+		st.Close()
+		return fmt.Errorf("generation %d: %v", f.gen, err)
+	}
+
 	if !again {
 		return st.Close()
 	}
@@ -436,17 +550,33 @@ func checkCrash(data []byte, min uint64, contents [][]byte, again bool) error {
 // TestCrash runs a workload, then crashes it at every write and checks
 // the store that recovers.
 func TestCrash(t *testing.T) {
-	// The disk is small enough for the workload to write over it more
-	// than once, into the space that the collector finds.
-	const (
-		disksz  = 5 * 64 * 1024
-		maxsize = 12 * 1024
-	)
-
 	gens := 500
 	if testing.Short() {
 		gens = 50
 	}
+	crashTest(t, gens, 5, false)
+}
+
+// TestCrashFitted is TestCrash with a shorter workload that writes and
+// removes small files beside the data file, so that commits write into
+// small free blocks: the chain leads into them and out of them, the
+// lists hold them, and the allocator holds and lets go of them.
+func TestCrashFitted(t *testing.T) {
+	gens := 100
+	if testing.Short() {
+		gens = 20
+	}
+	crashTest(t, gens, 3, true)
+}
+
+// crashTest runs a workload of gens generations of the data file on a
+// disk of nseg segments, with the pebbles beside it if pebbled is set,
+// then crashes it at every write and checks the store that recovers.
+func crashTest(t *testing.T, gens, nseg int, pebbled bool) {
+	// The disk is small enough for the workload to write over it more
+	// than once, into the space that the collector finds.
+	const maxsize = 12 * 1024
+	disksz := nseg * 64 * 1024
 
 	rnd := rand.New(rand.NewSource(*crashSeed))
 	st, d := newTestStore(t, disksz, testConfig)
@@ -484,7 +614,7 @@ func TestCrash(t *testing.T) {
 			st.bc.Unlock()
 			st.sm.Lock()
 			held := uint64(0)
-			for _, e := range st.sm.held {
+			for _, e := range heldBlocks(st.sm) {
 				if size := e.end - e.start; size > 1024 {
 					held += size - 1024
 				}
@@ -506,12 +636,24 @@ func TestCrash(t *testing.T) {
 		}
 	}
 
+	pebbles := make([]bool, npebbles)
+	if pebbled {
+		if err = layPebbles(st, pebbles); err != nil {
+			t.Fatalf("pebbles: %v", err)
+		}
+	}
+
 	for i := 0; i < gens; i++ {
 		if err = f.randomUpdate(rnd, maxsize); err != nil {
 			t.Fatalf("generation %d: %v", f.gen, err)
 		}
 
 		contents = append(contents, f.content)
+		if pebbled && rnd.Intn(2) == 0 {
+			if err = togglePebble(st, rnd.Intn(npebbles), pebbles); err != nil {
+				t.Fatalf("generation %d: pebbles: %v", f.gen, err)
+			}
+		}
 		if rnd.Intn(4) == 0 {
 			if err = st.Sync(f.super); err != nil {
 				t.Fatalf("generation %d: Sync: %v", f.gen, err)
@@ -549,13 +691,16 @@ func TestCrash(t *testing.T) {
 		}
 	}
 
-	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, %d fragments, %d passes of the collector, %d of them with a commit in the sweep",
-		gens, len(syncs), len(writes), len(dsyncs), st.sm.number, passes, inPass)
+	t.Logf("%d generations, %d Syncs, %d disk writes, %d disk syncs, %d fragments, %d of them in small free blocks, %d passes of the collector, %d of them with a commit in the sweep",
+		gens, len(syncs), len(writes), len(dsyncs), st.sm.number, st.sm.nfitted, passes, inPass)
 
+	// With the pebbles the disk is fuller, and what checkCrash writes
+	// to a store that recovered makes passes of the collector and many
+	// states of its own. It writes only where the crash tore nothing.
 	ncrashes := 0
 	crashStates(initial, writes, dsyncs, true, rnd, func(what string, n int, state []byte) bool {
 		ncrashes++
-		err := checkCrash(state, mingen(syncs, n), contents, true)
+		err := checkCrash(state, mingen(syncs, n), contents, !pebbled || what == "writes complete")
 		if err != nil {
 			t.Errorf("crash at write %d of %d, %s: %v", n, len(writes), what, err)
 		}
@@ -564,4 +709,7 @@ func TestCrash(t *testing.T) {
 	})
 
 	t.Logf("%d crashes", ncrashes)
+	if pebbled && st.sm.nfitted == 0 && !testing.Short() {
+		t.Errorf("no fragment went into a small free block; the test is of those that do")
+	}
 }

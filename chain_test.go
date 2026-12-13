@@ -59,7 +59,7 @@ func stateOf(sm *SegmentManager) chainState {
 // ends.
 func mountChain(data []byte) (chainState, error) {
 	d := &memDisk{data: data}
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap, chainGap)
 	if err != nil {
 		return chainState{}, err
 	}
@@ -116,7 +116,7 @@ func writeChain(t *testing.T, d *memDisk, sm *SegmentManager, sizes []uint32) (s
 		if uint32(len(frag.Data)) < size {
 			t.Fatalf("fragment %d: room for %d bytes, asked for %d", i, len(frag.Data), size)
 		}
-		if err := sm.CommitFragment(frag, size, uint64(1000+i)*blockAlign); err != nil {
+		if err := sm.CommitFragment(frag, size, uint64(1000+i)*blockAlign, 0); err != nil {
 			t.Fatal(err)
 		}
 
@@ -140,7 +140,7 @@ func TestChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap, chainGap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestChain(t *testing.T) {
 
 	// The full disk mounts, refuses a write, and is as it was.
 	before := append([]byte(nil), d.data...)
-	sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
+	sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap, chainGap)
 	if err != nil || stateOf(sm) != last {
 		t.Fatalf("the full disk: chain %+v, error %v; want %+v", stateOf(sm), err, last)
 	}
@@ -256,7 +256,7 @@ func TestChainCrash(t *testing.T) {
 	nformat := len(d.writes)
 	d.syncs = nil
 
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, chainGap, chainGap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestLastFreeBlock(t *testing.T) {
 	if err := FormatDisk(d, segsz, segsz); err != nil {
 		t.Fatal(err)
 	}
-	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap)
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap, mingap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestLastFreeBlock(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return sm.CommitFragment(frag, size, IDNull)
+		return sm.CommitFragment(frag, size, IDNull, 0)
 	}
 	for _, size := range []uint32{23000, 10000} {
 		if err := write(size); err != nil {

@@ -13,10 +13,14 @@ type Counters struct {
 	// the padding; the checkpoints and the headers of free blocks,
 	// which are small, are not in it. Jumps is the number of fragments
 	// that the next one did not follow on the disk, so the mean run
-	// of a write is FragmentBytes over Jumps+1.
+	// of a write is FragmentBytes over Jumps+1. Fitted is the number
+	// of fragments with blocks that went into small free blocks, in
+	// which the store promises no room, and FittedBytes their bytes.
 	Fragments     uint64
 	FragmentBytes uint64
 	Jumps         uint64
+	Fitted        uint64
+	FittedBytes   uint64
 
 	// The blocks that the commits wrote, and the space on the disk of
 	// each kind: plain data, leaves of entries, and index nodes.
@@ -80,6 +84,7 @@ type PassCounters struct {
 	Blocks   int
 	Listed   uint64
 	Gained   uint64
+	Small    uint64
 	Stranded uint64
 }
 
@@ -94,6 +99,7 @@ func (s *Store) Counters() Counters {
 	s.dc.Unlock()
 	s.sm.Lock()
 	c.Fragments, c.FragmentBytes, c.Jumps = s.sm.nfrag, s.sm.nfragbytes, s.sm.njumps
+	c.Fitted, c.FittedBytes = s.sm.nfitted, s.sm.nfittedbytes
 	s.sm.Unlock()
 	return c
 }
@@ -117,6 +123,7 @@ func (bc *BlockCache) countPass(c *Collection, background bool) {
 		Blocks:        c.Blocks,
 		Listed:        c.Listed,
 		Gained:        c.Gained,
+		Small:         c.Small,
 		Stranded:      c.Stranded,
 	}
 
