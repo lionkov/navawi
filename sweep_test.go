@@ -22,6 +22,7 @@ func freeLists(st *Store, crashed bool) (map[uint64][]extent, error) {
 	sm.Lock()
 	err := sm.load()
 	listed := append([]uint32(nil), sm.listed...)
+	nlisted := append([]uint32(nil), sm.nlisted...)
 	held := append([]extent(nil), sm.held...)
 	sm.Unlock()
 	if err != nil {
@@ -31,7 +32,7 @@ func freeLists(st *Store, crashed bool) (map[uint64][]extent, error) {
 	lists := map[uint64][]extent{}
 	for seg := range listed {
 		offset := uint64(seg) * sm.segsz
-		first, free, err := readList(st.dc, offset)
+		first, free, count, err := readList(st.dc, offset)
 		if err != nil {
 			return nil, err
 		}
@@ -43,8 +44,8 @@ func freeLists(st *Store, crashed bool) (map[uint64][]extent, error) {
 		for _, e := range blocks {
 			sum += e.end - e.start
 		}
-		if sum != uint64(free) && !crashed || free != listed[seg] {
-			return nil, fmt.Errorf("segment %d: %d bytes on the list, %d in its record, %d in memory", seg, sum, free, listed[seg])
+		if (sum != uint64(free) || len(blocks) != int(count)) && !crashed || free != listed[seg] || count != nlisted[seg] {
+			return nil, fmt.Errorf("segment %d: %d bytes in %d blocks on the list, %d in %d in its record, %d in %d in memory", seg, sum, len(blocks), free, count, listed[seg], nlisted[seg])
 		}
 		if len(blocks) > 0 {
 			lists[uint64(seg)] = blocks
@@ -625,13 +626,13 @@ func TestFreeList(t *testing.T) {
 		t.Fatal(err)
 	}
 	// a store that has read nothing of the disk
-	list := func(seg uint64) ([]extent, uint32) {
+	list := func(seg uint64) ([]extent, uint32, uint32) {
 		t.Helper()
 		sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, 1024)
 		if err != nil {
 			t.Fatal(err)
 		}
-		first, free, err := readList(sm.dc, seg*segsz)
+		first, free, count, err := readList(sm.dc, seg*segsz)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -639,11 +640,11 @@ func TestFreeList(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return blocks, free
+		return blocks, free, count
 	}
 	check := func(what string, want []extent, wantFree uint32) {
 		t.Helper()
-		if got, free := list(1); fmt.Sprint(got) != fmt.Sprint(want) || free != wantFree {
+		if got, free, _ := list(1); fmt.Sprint(got) != fmt.Sprint(want) || free != wantFree {
 			t.Errorf("%s: the list %v with %d bytes in its record, want %v with %d", what, got, free, want, wantFree)
 		}
 	}
@@ -651,8 +652,8 @@ func TestFreeList(t *testing.T) {
 	// A formatted segment's body is one free block.
 	for seg := uint64(0); seg < 2; seg++ {
 		start, end := segmentBody(seg*segsz, segsz)
-		if got, free := list(seg); len(got) != 1 || got[0] != (extent{start, end}) || uint64(free) != end-start {
-			t.Fatalf("segment %d after the format: the list %v, %d bytes", seg, got, free)
+		if got, free, count := list(seg); len(got) != 1 || got[0] != (extent{start, end}) || uint64(free) != end-start || count != 1 {
+			t.Fatalf("segment %d after the format: the list %v, %d bytes in %d blocks", seg, got, free, count)
 		}
 	}
 
@@ -669,6 +670,9 @@ func TestFreeList(t *testing.T) {
 		t.Fatalf("writeList: %d bytes, error %v", free, err)
 	}
 	check("the list as written", blocks, total)
+	if _, _, count := list(1); count != 3 {
+		t.Errorf("the record of a list of 3 free blocks says %d", count)
+	}
 
 	good := append([]byte(nil), d.data...)
 	second := blocks[1].start
@@ -690,7 +694,7 @@ func TestFreeList(t *testing.T) {
 	})
 	damage("a record with a wrong byte", nil, 0, func() { d.data[segsz+sgListAt+1] ^= 1 })
 	damage("the record of another segment", nil, 0, func() {
-		copy(d.data[segsz+sgListAt:], listRecord(0, 4096, total))
+		copy(d.data[segsz+sgListAt:], listRecord(0, 4096, total, 3))
 	})
 	check("the list restored", blocks, total)
 }
@@ -902,7 +906,7 @@ func TestSweepLeavesHeld(t *testing.T) {
 	if !sm.beginSweep(2) {
 		t.Error("the collector may not sweep a segment that nothing uses")
 	}
-	sm.endSweep(2, false, 0)
+	sm.endSweep(2, false, 0, 0)
 
 	// A segment that the allocator takes during the pass is left alone
 	// too, though the allocator has gone on from it when the collector
@@ -956,7 +960,7 @@ func TestSweepKeepsAllocatorOut(t *testing.T) {
 		t.Fatalf("%d fragments were written, and the chain ends at %d", len(states), states[len(states)-1].tip)
 	}
 
-	sm.endSweep(1, false, 0)
+	sm.endSweep(1, false, 0, 0)
 	states, _, _ = writeChain(t, d, sm, sizes[:3])
 	if len(states) != 3 || states[2].tip < segsz {
 		t.Fatalf("after the sweep %d fragments were written, and the chain ends at %d", len(states), states[len(states)-1].tip)

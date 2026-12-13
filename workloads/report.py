@@ -22,8 +22,46 @@ the statistics after the phase and those before it:
   refused   writes refused for want of room
   free MB   free space at the end of the phase
 
-Then the last pass of the run, and the write amplification of each phase
-side by side for the leaf sizes.
+A phase named restart is not a phase: the server started anew there, for
+the read phase, and its counters with it. The phase named pairs is what
+the holes phase begins from: the disk filled with copies of the tree
+written two at once, and one of each two removed. Under the table, for
+the holes phase, how much was written into the room of what was removed,
+and whether the store was stuck at the end: whether it refused to remove
+the copies.
+
+Then the last pass of the run; how the files lie on the disk, from the
+measurements that the phases asked for:
+
+  files     files with plain data under the path measured
+  MB        the space of their leaves on the disk
+  file KB   the mean of that for a file
+  ext KB    the mean extent: a run of a file's leaves, in the file's
+            order, with only index nodes of the file between them
+  ext/file  extents for each file; 1.00 is every file in one piece
+  long ...  the same for the files of two leaves or more
+
+where the next extent of a file lies, for the extents that have one:
+
+  ends      extents that another extent of their file follows
+  < 64 B    the share of them, in percent, with fewer than 64 bytes to
+            the next: the header of a fragment and nothing else
+  < 1 KB, < 8 KB, < 64 KB, < 1 MB, farther
+            the share with so much between, and no less than the
+            column before
+  back      the share whose next extent lies before them on the disk
+
+the readings of the read phase:
+
+  MB        the bytes read
+  secs      the time the reading took
+  MB/s      the first over the second
+  blocks    the blocks that the store did not have in its cache
+  disk MB   what it read from the disk for them
+  reads     in so many reads
+
+and the write amplification, the mean extent and the readings, side by
+side for the leaf sizes.
 """
 import glob
 import json
@@ -55,36 +93,150 @@ def ratio(a, b):
     return "%.2f" % (a / b) if b else "-"
 
 
-def rows(snaps, secs):
+# The counters of the store whose growth over a phase the table shows.
+KEYS = ["FragmentBytes", "Jumps", "DataBytes", "EntryBytes", "NodeBytes", "Fragments", "Passes",
+        "BackgroundPasses", "PassTime", "Gained", "WriteWaits", "WriteWaitTime", "Refused"]
+
+
+def deltas(snaps, secs):
+    """The growth of the counters over each phase, by the phase's name."""
     out = []
     for (_, a), (name, b) in zip(snaps, snaps[1:]):
-        sa, sb = a["Store"], b["Store"]
-
-        def d(key):
-            return sb[key] - sa[key]
-
-        user = b["WrittenBytes"] - a["WrittenBytes"]
-        disk = d("FragmentBytes")
-        blocks = d("DataBytes") + d("EntryBytes") + d("NodeBytes")
-        out.append({
-            "phase": name,
-            "secs": secs.get(name, 0),
-            "user": user,
-            "disk": disk,
-            "wa": ratio(disk, user),
-            "run": "%.0f" % (disk / (d("Jumps") + 1) / 1024) if disk else "-",
-            "index": "%.1f" % (100 * d("NodeBytes") / blocks) if blocks else "-",
-            "entry": "%.1f" % (100 * d("EntryBytes") / blocks) if blocks else "-",
-            "frags": d("Fragments"),
-            "syncs": b["Syncs"] - a["Syncs"],
-            "passes": "%d (%d)" % (d("Passes"), d("BackgroundPasses")),
-            "pass_s": "%.2f" % (d("PassTime") / NS),
-            "gain": "%.0f" % (d("Gained") / MB),
-            "waits": "%d, %.2f s" % (d("WriteWaits"), d("WriteWaitTime") / NS),
-            "refused": d("Refused"),
-            "free": "%.0f" % (b["Space"]["Free"] / MB),
-        })
+        if name == "restart":
+            continue
+        d = {key: b["Store"][key] - a["Store"][key] for key in KEYS}
+        d.update(phase=name, secs=secs.get(name, 0), user=b["WrittenBytes"] - a["WrittenBytes"],
+                 syncs=b["Syncs"] - a["Syncs"], free=b["Space"]["Free"])
+        out.append(d)
     return out
+
+
+def total(ds):
+    """The sum of the phases; the free space is that of the last."""
+    t = {key: sum(d[key] for d in ds) for key in KEYS + ["secs", "user", "syncs"]}
+    t.update(phase="all", free=ds[-1]["free"])
+    return t
+
+
+def row(d):
+    """A phase's line of the table."""
+    disk = d["FragmentBytes"]
+    blocks = d["DataBytes"] + d["EntryBytes"] + d["NodeBytes"]
+    return {
+        "phase": d["phase"],
+        "secs": d["secs"],
+        "user": "%.0f" % (d["user"] / MB),
+        "disk": "%.0f" % (disk / MB),
+        "wa": ratio(disk, d["user"]),
+        "run": "%.0f" % (disk / (d["Jumps"] + 1) / 1024) if disk else "-",
+        "index": "%.1f" % (100 * d["NodeBytes"] / blocks) if blocks else "-",
+        "entry": "%.1f" % (100 * d["EntryBytes"] / blocks) if blocks else "-",
+        "frags": d["Fragments"],
+        "syncs": d["syncs"],
+        "passes": "%d (%d)" % (d["Passes"], d["BackgroundPasses"]),
+        "pass_s": "%.2f" % (d["PassTime"] / NS),
+        "gain": "%.0f" % (d["Gained"] / MB),
+        "waits": "%d, %.2f s" % (d["WriteWaits"], d["WriteWaitTime"] / NS),
+        "refused": d["Refused"],
+        "free": "%.0f" % (d["free"] / MB),
+    }
+
+
+def layouts(leafdir):
+    """The measurements of extents that the phases saved, in their order."""
+    out = []
+    try:
+        with open(os.path.join(leafdir, "layouts")) as f:
+            names = f.read().split()
+    except OSError:
+        return out
+    for name in names:
+        with open(os.path.join(leafdir, "extents-%s.json" % name)) as f:
+            out.append((name, json.load(f)))
+    return out
+
+
+def layout_cells(l):
+    if not l["Files"]:
+        return [0, "-", "-", "-", "-"]
+    return [l["Files"], "%.0f" % (l["Bytes"] / MB), "%.0f" % (l["Bytes"] / l["Files"] / 1024),
+            "%.0f" % (l["Bytes"] / l["Extents"] / 1024), "%.2f" % (l["Extents"] / l["Files"])]
+
+
+# The classes of the gaps between the extents of a file: a title, and the
+# most bits of a gap of the class.
+GAPS = [("< 64 B", 6), ("< 1 KB", 10), ("< 8 KB", 13), ("< 64 KB", 16), ("< 1 MB", 20), ("farther", 64)]
+
+
+def gap_cells(e):
+    """The extents that have a next one, and the share of each class."""
+    gaps = e.get("Gaps") or []
+    back = e.get("Back", 0)
+    ends = sum(gaps) + back
+    if not ends:
+        return [0] + ["-"] * (len(GAPS) + 1)
+    cells, low = [ends], 0
+    for _, bits in GAPS:
+        cells.append("%.1f" % (100 * sum(gaps[low:bits + 1]) / ends))
+        low = bits + 1
+    return cells + ["%.1f" % (100 * back / ends)]
+
+
+def read_cost(a, b):
+    """What the store read between the statistics a and b."""
+    d = {key: b["Store"][key] - a["Store"][key] for key in ("BlockHits", "BlockMisses", "DiskReads")}
+    d["DiskBytes"] = d["DiskReads"] * b["Config"]["Dcacheblksz"]
+    return d
+
+
+def reads(snaps):
+    """What the store read in the read phase, or None if it was not counted."""
+    for (_, a), (name, b) in zip(snaps, snaps[1:]):
+        if name == "read" and "DiskReads" in b["Store"]:
+            return read_cost(a, b)
+    return None
+
+
+def read_times(leafdir, snaps):
+    """The readings of the read phase: name, megabytes, seconds, and what
+    the store read for it, or None if the statistics were not saved after
+    the reading."""
+    before = None
+    for (_, a), (name, _) in zip(snaps, snaps[1:]):
+        if name == "read":
+            before = a
+    out = []
+    try:
+        with open(os.path.join(leafdir, "read-times")) as f:
+            for line in f:
+                name, size, s = line.split()
+                cost = None
+                try:
+                    with open(os.path.join(leafdir, "read-%s.json" % name)) as g:
+                        after = json.load(g)
+                    cost, before = read_cost(before, after), after
+                except OSError:
+                    pass
+                out.append((name, int(size) / MB, float(s), cost))
+    except OSError:
+        pass
+    return out
+
+
+def holes(leafdir, snaps):
+    """For the holes phase: the bytes removed before it, the bytes written
+    in it, and the statistics of the full disk; or None if it did not run."""
+    try:
+        with open(os.path.join(leafdir, "holes-removed")) as f:
+            removed = int(f.read())
+        with open(os.path.join(leafdir, "holes-filled.json")) as f:
+            filled = json.load(f)
+    except (OSError, ValueError):
+        return None
+    for name, a in snaps:
+        if name == "pairs":
+            return removed, filled["WrittenBytes"] - a["WrittenBytes"], filled
+    return None
 
 
 COLUMNS = [
@@ -109,12 +261,19 @@ def main():
     if not leafdirs:
         sys.exit("report.py: no leaf-* directory under %s" % out)
 
-    wa = {}
-    phases = []
+    side = {}  # for the tables side by side: title -> row -> leaf -> cell
+    order = {}  # the rows of each, in the order met
+
+    def note(title, name, leaf, cell):
+        side.setdefault(title, {}).setdefault(name, {})[leaf] = cell
+        if name not in order.setdefault(title, []):
+            order[title].append(name)
+
     for leafdir in leafdirs:
         leaf = int(leafdir.rsplit("-", 1)[1])
         snaps, secs = load(leafdir)
-        if len(snaps) < 2:
+        ds = deltas(snaps, secs)
+        if not ds:
             print("leaf %d: no statistics\n" % leaf)
             continue
         conf, space = snaps[-1][1]["Config"], snaps[-1][1]["Space"]
@@ -126,21 +285,24 @@ def main():
             pass
         print("leaf %d bytes; disk %.0f MB; reserve %.0f MB; the collector starts below %.0f MB%s" % (
             conf["Maxdatablocksz"], space["Total"] / MB, conf["Reserve"] / MB, conf["Lowwater"] / MB, opts))
-        rs = rows(snaps, secs)
         lines = []
-        for r in rs:
-            line = dict(r, user="%.0f" % (r["user"] / MB), disk="%.0f" % (r["disk"] / MB))
-            lines.append([line[key] for key, _ in COLUMNS])
-            wa.setdefault(r["phase"], {})[leaf] = r["wa"]
-            if r["phase"] not in phases:
-                phases.append(r["phase"])
-        first, last = snaps[0][1], snaps[-1][1]
-        total = rows([("start", first), ("all", last)], {"all": sum(secs.values())})[0]
-        total = dict(total, user="%.0f" % (total["user"] / MB), disk="%.0f" % (total["disk"] / MB))
-        lines.append([total[key] for key, _ in COLUMNS])
-        wa.setdefault("all", {})[leaf] = total["wa"]
+        for d in ds + [total(ds)]:
+            r = row(d)
+            lines.append([r[key] for key, _ in COLUMNS])
+            note("write amplification", r["phase"], leaf, r["wa"])
         table([title for _, title in COLUMNS], lines)
 
+        h = holes(leafdir, snaps)
+        if h:
+            removed, written, filled = h
+            print("holes: %.0f MB written where %.0f MB had been removed, %.0f %%; the disk then had %.0f MB free, "
+                  "and its last pass found %.0f MB in gaps too small to list" % (
+                      written / MB, removed / MB, 100 * written / removed if removed else 0,
+                      filled["Space"]["Free"] / MB, filled["Store"]["LastPass"]["Stranded"] / MB))
+            if os.path.exists(os.path.join(leafdir, "stuck")):
+                print("holes: the store was then stuck: it refused to remove the copies")
+
+        last = snaps[-1][1]
         p = last["Store"]["LastPass"]
         if last["Store"]["Passes"]:
             print("the last pass: %.2f s, %.2f s of it the mark, which read %d blocks, %.1f MB; "
@@ -149,15 +311,50 @@ def main():
                       p["Time"] / NS, p["MarkTime"] / NS, p["MarkReads"], p["MarkReadBytes"] / MB,
                       p["LiveBlocks"], p["Segments"], p["EmptySegments"], p["MarkMemory"] / MB, p["Dropped"],
                       p["Swept"], p["Listed"] / MB, p["Blocks"], p["Stranded"] / MB))
+
+        ls = layouts(leafdir)
+        if ls:
+            print()
+            table(["files of", "files", "MB", "file KB", "ext KB", "ext/file",
+                   "long", "MB", "file KB", "ext KB", "ext/file"],
+                  [[name] + layout_cells(e["All"]) + layout_cells(e["Long"]) for name, e in ls])
+            for name, e in ls:
+                note("mean extent, KB", name, leaf, layout_cells(e["All"])[3])
+            if any("Gaps" in e for _, e in ls):
+                print()
+                table(["next extent", "ends"] + [title for title, _ in GAPS] + ["back"],
+                      [[name] + gap_cells(e) for name, e in ls])
+
+        rs = read_times(leafdir, snaps)
+        if rs and all(cost for _, _, _, cost in rs):
+            print()
+            table(["read back", "MB", "secs", "MB/s", "blocks", "disk MB", "reads"],
+                  [[name, "%.0f" % mb, "%.1f" % s, "%.1f" % (mb / s), cost["BlockMisses"],
+                    "%.0f" % (cost["DiskBytes"] / MB), cost["DiskReads"]] for name, mb, s, cost in rs])
+            for name, mb, s, cost in rs:
+                note("read back", "%s, MB/s" % name, leaf, "%.1f" % (mb / s))
+            for name, mb, s, cost in rs:
+                note("read back", "%s, MB read from the disk" % name, leaf, "%.0f" % (cost["DiskBytes"] / MB))
+        elif rs:
+            # a run from before the statistics were saved after each reading
+            print()
+            print("read back: " + "; ".join("%s, %.0f MB in %.1f s, %.1f MB/s" % (name, mb, s, mb / s) for name, mb, s, _ in rs))
+            for name, mb, s, _ in rs:
+                note("read back", "%s, MB/s" % name, leaf, "%.1f" % (mb / s))
+            rd = reads(snaps)
+            if rd:
+                print("the store was asked for %d blocks it did not have and %d it had, and read %.0f MB of the disk in %d reads" % (
+                    rd["BlockMisses"], rd["BlockHits"], rd["DiskBytes"] / MB, rd["DiskReads"]))
+                note("read back", "blocks not in the cache", leaf, rd["BlockMisses"])
+                note("read back", "MB read from the disk", leaf, "%.0f" % (rd["DiskBytes"] / MB))
         print()
 
-    if "all" not in phases:
-        phases.append("all")
-    leaves = sorted({leaf for per in wa.values() for leaf in per})
-    if leaves:
-        print("write amplification by leaf size")
-        table(["phase"] + [str(leaf) for leaf in leaves],
-              [[ph] + [wa.get(ph, {}).get(leaf, "-") for leaf in leaves] for ph in phases if ph in wa])
+    for title in side:
+        leaves = sorted({leaf for per in side[title].values() for leaf in per})
+        print("%s, by leaf size" % title)
+        table(["", *map(str, leaves)],
+              [[name] + [side[title][name].get(leaf, "-") for leaf in leaves] for name in order[title]])
+        print()
 
 
 if __name__ == "__main__":

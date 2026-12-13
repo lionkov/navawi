@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // refused checks that each call of the store that takes a root refuses
@@ -250,4 +251,128 @@ func TestRefDuringCommit(t *testing.T) {
 		t.Fatal(err)
 	default:
 	}
+}
+
+// ucacheHas reports whether the store still resolves the uncommitted ID,
+// and returns the number of IDs that the next commit will look at.
+func ucacheHas(st *Store, id uint64) (bool, int) {
+	st.bc.Lock()
+	defer st.bc.Unlock()
+	return st.bc.ucache[id] != 0, len(st.bc.ucpending)
+}
+
+// The uncommitted ID of a committed root resolves for as long as the root
+// is held, and a commit after the root is let go drops it. A commit looks
+// at an ID that is held once, and not again until it is let go.
+func TestUncommittedIDs(t *testing.T) {
+	st, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+	data := []byte("a file")
+	commit := func() uint64 {
+		t.Helper()
+		id, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err == nil {
+			err = st.Sync(id)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	root := commit()
+	for i := 0; i < 3; i++ {
+		commit()
+		if has, pending := ucacheHas(st, root); !has || pending != 0 {
+			t.Fatalf("after %d more commits the ID of a held root resolves: %v; %d IDs are left to look at", i+1, has, pending)
+		}
+	}
+	if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the held root: read %q, error %v", got, err)
+	}
+
+	if err := st.Forget(root); err != nil {
+		t.Fatal(err)
+	}
+	if has, pending := ucacheHas(st, root); !has || pending != 1 {
+		t.Fatalf("before the next commit the ID of the root let go resolves: %v; %d IDs are left to look at", has, pending)
+	}
+	commit()
+	if has, pending := ucacheHas(st, root); has || pending != 0 {
+		t.Errorf("after a commit the ID of the root let go resolves: %v; %d IDs are left to look at", has, pending)
+	}
+
+	// Nobody holds the leaves and the index nodes of a file: their IDs
+	// go with the commit after their own, and the roots' stay.
+	long := bytes.Repeat(data, 1000)
+	id, err := st.Write(0, 0, 0, len(long), long, BTData)
+	if err == nil {
+		err = st.Sync(id)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit()
+	st.bc.Lock()
+	n := len(st.bc.ucache)
+	st.bc.Unlock()
+	if held := heldRoots(st); n != held {
+		t.Errorf("%d uncommitted IDs resolve, and %d roots are held", n, held)
+	}
+}
+
+// A commit does not visit every root that is held. A file server holds
+// one for each file it knows, and with 200,000 held a commit that
+// visited each took 7 ms, two thousand times what it takes with none
+// held. The test allows twenty times, and a fifth of a second for what
+// else the machine is doing.
+func TestCommitManyHeld(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds 200,000 roots")
+	}
+
+	// commits returns the time of 400 commits beside held roots.
+	commits := func(held int) time.Duration {
+		// No pass of the collector begins by itself: it would take
+		// the time that the test measures.
+		conf := DefaultConfig
+		conf.Lowwater = 0
+		st, _ := newTestStore(t, 64*1024*1024, conf)
+		defer st.Close()
+		data := []byte("a small file")
+		write := func() uint64 {
+			t.Helper()
+			id, err := st.Write(0, 0, 0, len(data), data, BTData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}
+
+		for i := 0; i < held; i++ {
+			write()
+		}
+		if err := st.Sync(write()); err != nil {
+			t.Fatal(err)
+		}
+
+		start := time.Now()
+		for i := 0; i < 400; i++ {
+			id := write()
+			if err := st.Sync(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Forget(id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return time.Since(start)
+	}
+
+	alone := commits(0)
+	beside := commits(200000)
+	if beside > 20*alone+200*time.Millisecond {
+		t.Errorf("400 commits took %v beside 200,000 held roots, and %v beside none", beside, alone)
+	}
+	t.Logf("400 commits: %v beside 200,000 held roots, %v beside none", beside, alone)
 }

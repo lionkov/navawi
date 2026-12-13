@@ -162,11 +162,13 @@ func TestLowWater(t *testing.T) {
 	st.bc.Unlock()
 	room := func() uint64 {
 		t.Helper()
-		sp, err := st.Space()
-		if err != nil {
+		// Space counts the free blocks, if nothing has yet.
+		if _, err := st.Space(); err != nil {
 			t.Fatal(err)
 		}
-		return sp.Free
+		st.bc.Lock()
+		defer st.bc.Unlock()
+		return st.bc.room()
 	}
 	// file writes a file of size bytes and commits it.
 	file := func(size int) uint64 {
@@ -443,9 +445,8 @@ func TestCommitWaitsForPass(t *testing.T) {
 	st, d, roots, start := lowStore(t)
 	defer st.Close()
 
-	// With nothing for a pass to find, the longest file that is let
-	// in: its blocks take all but a few of the free bytes, and the
-	// headers of its fragments have no room.
+	// With nothing for a pass to find, a file of more blocks than the
+	// free blocks hold. The store would refuse it; the test lets it in.
 	if _, err := st.Collect(); err != nil {
 		t.Fatal(err)
 	}
@@ -453,20 +454,15 @@ func TestCommitWaitsForPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var root uint64
-	for n := int(sp.Free); ; n -= 8 {
-		if n <= 0 {
-			t.Fatal("no file is let in")
-		}
-		if root, err = st.Write(0, 0, 0, n, make([]byte, n), BTData); err == nil {
-			break
-		}
-		if err != ErrFull {
-			t.Fatal(err)
-		}
+	st.bc.Lock()
+	st.bc.usable = 2 * sp.Free
+	st.bc.Unlock()
+	root, err := st.Write(0, 0, 0, int(sp.Free), make([]byte, sp.Free), BTData)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sp, err = st.Space(); err != nil || sp.Free >= 2*FGHeaderSize {
-		t.Fatalf("the file leaves %d bytes of room, error %v", sp.Free, err)
+	if sp, err = st.Space(); err != nil || sp.Free != 0 {
+		t.Fatalf("the file leaves %d bytes free, error %v", sp.Free, err)
 	}
 
 	letGo(t, st, roots[:30])

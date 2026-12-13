@@ -12,7 +12,12 @@ func TestCounters(t *testing.T) {
 	st, d := newTestStore(t, 16*64*1024, testConfig)
 	defer st.Close()
 	nformat := len(d.writes)
-	if c := st.Counters(); c != (Counters{}) {
+	c := st.Counters()
+	if c.DiskReads == 0 || c.DiskReads != uint64(d.reads) {
+		t.Fatalf("a store just opened: %d reads of the disk are counted; the disk saw %d", c.DiskReads, d.reads)
+	}
+	c.DiskReads = 0
+	if c != (Counters{}) {
 		t.Fatalf("a store just opened: %+v", c)
 	}
 
@@ -58,7 +63,7 @@ func TestCounters(t *testing.T) {
 		}
 	}
 	d.Unlock()
-	c := st.Counters()
+	c = st.Counters()
 	if c.Fragments != frags || c.FragmentBytes != fragbytes || c.Jumps != jumps {
 		t.Errorf("%d fragments of %d bytes and %d jumps are counted; the disk saw %d of %d bytes, and %d jumps", c.Fragments, c.FragmentBytes, c.Jumps, frags, fragbytes, jumps)
 	}
@@ -101,6 +106,70 @@ func TestCounters(t *testing.T) {
 		last.MarkReads != col.Mark.Read || last.MarkMemory != col.Mark.Memory || last.Dropped != 0 ||
 		last.Swept != col.Swept || last.Blocks != col.Blocks || last.Listed != col.Listed || last.Gained != col.Gained || last.Stranded != col.Stranded {
 		t.Errorf("the last pass: %+v; the pass: %+v, its mark: %+v", last, *col, *col.Mark)
+	}
+}
+
+// The block cache counts the committed blocks that it had and those that
+// it read, and the disk cache its reads of the disk. A file read by a
+// store just opened misses once for each of its blocks; read again, it
+// misses none and reads nothing from the disk.
+func TestCountersReads(t *testing.T) {
+	st, d := newTestStore(t, 16*64*1024, testConfig)
+	data := bytes.Repeat([]byte("read "), 2000)
+	root, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err == nil {
+		err = st.SetRoot("file", root)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d.reads = 0
+	st, err = OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	root, err = st.Root("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func() Counters {
+		t.Helper()
+		before := st.Counters()
+		got, err := readFile(st, root)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("the file read back: %d bytes, %v", len(got), err)
+		}
+		c := st.Counters()
+		if c.DiskReads != uint64(d.reads) {
+			t.Fatalf("%d reads of the disk are counted; the disk saw %d", c.DiskReads, d.reads)
+		}
+		c.BlockHits -= before.BlockHits
+		c.BlockMisses -= before.BlockMisses
+		c.DiskReads -= before.DiskReads
+		return c
+	}
+
+	// The blocks of the file, and the least reads that can bring in
+	// its leaves.
+	first := read()
+	var sh testShape
+	shapeOf(t, st, diskID(t, st, root), &sh)
+	blocks := uint64(len(sh.leaves) + len(sh.nodes))
+	if len(sh.leaves) != 20 || len(sh.nodes) < 3 {
+		t.Fatalf("the file has %d leaves and %d index nodes", len(sh.leaves), len(sh.nodes))
+	}
+	if least := uint64(len(data) / int(testConfig.Dcacheblksz)); first.BlockMisses != blocks || first.DiskReads < least {
+		t.Errorf("the first reading: %d blocks missed, of %d; %d reads of the disk, %d at the least", first.BlockMisses, blocks, first.DiskReads, least)
+	}
+
+	again := read()
+	if again.BlockMisses != 0 || again.DiskReads != 0 || again.BlockHits < blocks {
+		t.Errorf("the second reading: %d blocks missed and %d found, of %d; %d reads of the disk", again.BlockMisses, again.BlockHits, blocks, again.DiskReads)
 	}
 }
 

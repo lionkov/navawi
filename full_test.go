@@ -115,6 +115,22 @@ func TestFullStore(t *testing.T) {
 		root = nroot
 		want[name] = data
 	}
+	// The disk was full for the file that fill could not write, which
+	// may be longer than a leaf; and a pass that joins free blocks
+	// adds to the room that they are sure to have. Small files take
+	// what room there is for longer ones.
+	var small []uint64
+	for {
+		sroot, err := st.Write(0, 0, 0, 100, make([]byte, 100), BTData)
+		if err == ErrFull {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		small = append(small, sroot)
+	}
+
 	// One byte more is refused, however the write names its range.
 	for _, r := range [][2]uint64{{uint64(n), uint64(n)}, {uint64(n), uint64(n) + 1}, {uint64(n) - 1, uint64(n) + 5}, {uint64(n) + 10, uint64(n) + 10}, {0, 0}} {
 		count := int(r[1]-r[0]) + 1
@@ -135,6 +151,7 @@ func TestFullStore(t *testing.T) {
 	if err := st.Forget(root); err != nil {
 		t.Fatal(err)
 	}
+	letGo(t, st, small)
 	checkNamed(t, st, names, want)
 
 	// Names are taken away, and the files they kept make room.
@@ -354,9 +371,10 @@ func TestGrowth(t *testing.T) {
 //
 // A commit that finds no room fails with ErrFull and leaves the store
 // working: what it could not write stays in memory until its holder lets
-// it go. The count of free bytes takes no account of the headers of
-// fragments, so a file whose blocks just fit it is let in and cannot be
-// committed whole.
+// it go. A write is let in only if the free blocks are sure to have room
+// for its blocks, so the test lets in a file by the count of free bytes,
+// which takes no account of the headers of fragments: one whose blocks
+// just fit it cannot be committed whole.
 func TestCommitFull(t *testing.T) {
 	const disksz = 8 * 64 * 1024
 
@@ -385,23 +403,35 @@ func TestCommitFull(t *testing.T) {
 		t.Fatalf("%d bytes are free, too few for the test", free)
 	}
 
-	// The longest file that is let in. Its blocks take all but a few
-	// of the free bytes.
-	var root uint64
+	// The longest file whose blocks fit the free bytes. They take all
+	// but a few.
+	st.bc.Lock()
+	st.bc.usable = 2 * free
+	st.bc.Unlock()
+	var root, space uint64
 	var data []byte
 	for n := int(free); n > 0; n -= 8 {
 		data = bytes.Repeat([]byte{byte(n)}, n)
-		if root, err = st.Write(0, 0, 0, n, data, BTData); err == nil {
-			break
-		}
-		if err != ErrFull {
+		if root, err = st.Write(0, 0, 0, n, data, BTData); err != nil {
 			t.Fatal(err)
 		}
+		st.bc.Lock()
+		space = uint64(st.bc.ucsize)
+		st.bc.Unlock()
+		if space <= free {
+			break
+		}
+		if err := st.Forget(root); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.bc.Commit(1); err != nil {
+			t.Fatalf("a commit after a file was let go: %v", err)
+		}
+		st.bc.Lock()
+		st.bc.usable = 2 * free
+		st.bc.Unlock()
 	}
-	st.bc.Lock()
-	space := uint64(st.bc.ucsize)
-	st.bc.Unlock()
-	if root == 0 || space > free || space+2*FGHeaderSize <= free {
+	if space > free || space+2*FGHeaderSize <= free {
 		t.Fatalf("the file's blocks take %d bytes of the %d that are free", space, free)
 	}
 
@@ -670,12 +700,12 @@ func TestRoomDuringCommit(t *testing.T) {
 		_, err := st.Write(0, 0, 0, len(data), data, BTData)
 		return err
 	}
-	room := func() (free uint64, uncommitted uint32) {
+	room := func() (usable, uncommitted uint64) {
 		st.bc.Lock()
 		defer st.bc.Unlock()
-		return st.bc.free, st.bc.ucsize
+		return st.bc.usable, uint64(st.bc.ucsize)
 	}
-	var per uint32
+	var per uint64
 	for {
 		if err := write(); err != nil {
 			t.Fatal(err)
@@ -689,11 +719,18 @@ func TestRoomDuringCommit(t *testing.T) {
 		}
 	}
 	free, _ := room()
-	if per < 8000 || free < 4*uint64(per) {
+	if per < 8000 || free < 4*per {
 		t.Fatalf("a file takes %d bytes, and %d are free", per, free)
 	}
 
-	// A commit of one file, held in its sync.
+	// A commit of one file, held in its sync. The file's blocks and
+	// the header of their fragment are out of the count already.
+	counts := func() (free, usable uint64) {
+		st.bc.Lock()
+		defer st.bc.Unlock()
+		return st.bc.free, st.bc.usable
+	}
+	before, _ := counts()
 	if err := write(); err != nil {
 		t.Fatal(err)
 	}
@@ -704,10 +741,13 @@ func TestRoomDuringCommit(t *testing.T) {
 	if _, uncommitted := room(); uncommitted != 0 {
 		t.Fatalf("%d bytes are uncommitted while the commit is held", uncommitted)
 	}
+	if b, u := counts(); b != before-per-FGHeaderSize || u != free-per-FGHeaderSize {
+		t.Fatalf("while a commit writes %d bytes of blocks, %d bytes are counted free, with room for %d; before it, %d and %d", per, b, u, before, free)
+	}
 
 	// As many more files as the free space has room for, less the one
 	// that is being written.
-	n := int(free/uint64(per)) - 1
+	n := int((free-FGHeaderSize)/per) - 1
 	for i := 0; i < n; i++ {
 		if err := write(); err != nil {
 			t.Fatalf("file %d of %d that fit: %v", i, n, err)
@@ -777,15 +817,16 @@ func TestSpace(t *testing.T) {
 		st.sm.Lock()
 		listed := st.sm.listed != nil
 		st.sm.Unlock()
-		free, _ := st.sm.freeBytes()
+		free, room, _ := st.sm.freeBytes()
 		st.bc.Lock()
 		free -= uint64(st.bc.ucsize)
+		room -= min(room, uint64(st.bc.ucsize)+reserve)
 		st.bc.Unlock()
 		if !listed || sp.Free != free {
 			t.Fatalf("%d bytes are reported free; the lists are read: %v, and the free blocks less the uncommitted have %d", sp.Free, listed, free)
 		}
-		if sp.Free > sp.Total || (sp.Free >= reserve && sp.Avail != sp.Free-reserve) || (sp.Free < reserve && sp.Avail != 0) {
-			t.Fatalf("the space: %+v", sp)
+		if sp.Free > sp.Total || sp.Avail != room || sp.Avail > sp.Free {
+			t.Fatalf("the space: %+v; the free blocks are sure to have room for %d bytes more of longer files", sp, room)
 		}
 		return sp
 	}
@@ -866,4 +907,285 @@ func TestSpace(t *testing.T) {
 	if sp := space(); sp.Avail < 2*uint64(conf.Segmentsz) {
 		t.Fatalf("after a restart: %+v", sp)
 	}
+}
+
+// A disk whose free space is in small holes among live data. A commit
+// cannot use all of a hole: it loses the end that the next block does
+// not fit in, and the headers of fragments. A write is let in only for
+// room that the holes are sure to have, so what is let in is committed,
+// and the full disk still has its reserve: names are taken away, and the
+// space they kept takes new files.
+//
+// The store used to let a write in by the bytes that were free. Filled
+// again, such a disk came to a commit that found no free block with
+// blocks still to write, and from then on refused every write, the
+// taking away of a name among them.
+func TestFullOfHoles(t *testing.T) {
+	const disksz = 32 * 64 * 1024
+
+	// commits only when the test asks, so that all that is let in
+	// waits for one commit
+	conf := testConfig
+	conf.Maxuncommitted = 4 * 1024 * 1024
+	conf.Reserve = 64 * 1024
+	seeds := 6
+	if testing.Short() {
+		seeds = 2
+	}
+	for seed := 1; seed <= seeds; seed++ {
+		st, d := newTestStore(t, disksz, conf)
+		rnd := rand.New(rand.NewSource(int64(seed)))
+
+		// Files of two to five leaves fill the disk, in the order in
+		// which they are written, and every second one goes. The
+		// first seed has them all of three leaves, and fills the
+		// holes with files of one whole leaf: a hole takes two, and
+		// loses a quarter of its room.
+		size := func(max int) int {
+			if seed == 1 {
+				return max / 2
+			}
+			return 1 + rnd.Intn(max)
+		}
+		want := map[string][]byte{}
+		var names []string
+		for i := 0; ; i++ {
+			data := make([]byte, 600+size(1600))
+			rnd.Read(data)
+			root, err := st.Write(0, 0, 0, len(data), data, BTData)
+			if err == ErrFull {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("first %d", i)
+			err = st.SetRoot(name, root)
+			if ferr := st.Forget(root); ferr != nil {
+				t.Fatal(ferr)
+			}
+			if err == ErrFull {
+				if err := st.SetRoot(name, IDNull); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, name)
+			want[name] = data
+			if i%16 == 15 {
+				if err := st.bc.Commit(1); err != nil {
+					t.Fatalf("seed %d: %v", seed, err)
+				}
+			}
+		}
+		removed := 0
+		for i, name := range names {
+			if i%2 == 1 {
+				if err := st.SetRoot(name, IDNull); err != nil {
+					t.Fatalf("seed %d: taking a name away: %v", seed, err)
+				}
+				removed += len(want[name])
+				delete(want, name)
+			}
+		}
+		if err := st.bc.Commit(1); err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		if _, err := st.Collect(); err != nil {
+			t.Fatal(err)
+		}
+		st.sm.Lock()
+		holes := len(st.sm.held)
+		for _, n := range st.sm.nlisted {
+			holes += int(n)
+		}
+		st.sm.Unlock()
+		if holes < len(names)/4 {
+			t.Fatalf("seed %d: %d files of %d were removed, and the free blocks are %d", seed, len(names)/2, len(names), holes)
+		}
+
+		// The holes are filled until a write is refused. The files
+		// stay held, and are committed only when a write finds no
+		// room.
+		var roots []uint64
+		written := 0
+		for {
+			data := make([]byte, size(1024))
+			root, err := st.Write(0, 0, 0, len(data), data, BTData)
+			if err == ErrFull {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			roots = append(roots, root)
+			written += len(data)
+		}
+		if written < removed/4 {
+			t.Errorf("seed %d: %d bytes were written where %d had been removed", seed, written, removed)
+		}
+		if err := st.bc.Commit(1); err != nil {
+			t.Fatalf("seed %d: the commit of %d bytes that were let in, where %d had been removed: %v", seed, written, removed, err)
+		}
+		st.bc.Lock()
+		ucsize := st.bc.ucsize
+		st.bc.Unlock()
+		if ucsize != 0 {
+			t.Fatalf("seed %d: %d bytes are uncommitted after the commit", seed, ucsize)
+		}
+
+		// The commit went through many holes and lost a part of
+		// each. The store's counts are again those of the allocator.
+		st.gc.Lock()
+		free, room, _ := st.sm.freeBytes()
+		st.bc.Lock()
+		counted, usable := st.bc.free, st.bc.usable
+		st.bc.Unlock()
+		st.gc.Unlock()
+		if counted != free || usable != room {
+			t.Fatalf("seed %d: after the commit the store counts %d bytes free, with room for %d; the free blocks have %d and %d", seed, counted, usable, free, room)
+		}
+		sp, err := st.Space()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("seed %d: %d files, %d bytes removed in %d holes, %d written; %+v", seed, len(names), removed, holes, written, sp)
+		if sp.Avail > 4096 {
+			t.Errorf("seed %d: the full disk: %+v", seed, sp)
+		}
+
+		// The full disk gives up names, and takes files in the room
+		// that makes.
+		for i, name := range names {
+			if i%4 == 0 {
+				if err := st.SetRoot(name, IDNull); err != nil {
+					t.Fatalf("seed %d: taking a name away on the full disk: %v", seed, err)
+				}
+				delete(want, name)
+			}
+		}
+		letGo(t, st, roots)
+		if err := st.bc.Commit(1); err != nil {
+			t.Fatalf("seed %d: the commit after names were taken away: %v", seed, err)
+		}
+		data := make([]byte, 4000)
+		rnd.Read(data)
+		writeNamed(t, st, "last", data)
+		want["last"] = data
+		names = append(names, "last")
+
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if st, err = OpenDisk(d, conf); err != nil {
+			t.Fatal(err)
+		}
+		var left []string
+		for _, name := range names {
+			if want[name] != nil {
+				left = append(left, name)
+			}
+		}
+		checkNamed(t, st, left, want)
+		if _, err := checkFree(st, false); err != nil {
+			t.Fatalf("seed %d: %v", seed, err)
+		}
+		st.Close()
+	}
+}
+
+// With the bytes in the free blocks the allocator counts the room that
+// they are sure to have for blocks: each free block less the smallest
+// free block. The place of a fragment that is being written is not free.
+func TestRoomOfFreeBlocks(t *testing.T) {
+	const segsz, mingap = 64 * 1024, 1024
+
+	d := newMemDisk(3 * segsz)
+	if err := FormatDisk(d, 3*segsz, segsz); err != nil {
+		t.Fatal(err)
+	}
+
+	// The second segment's list has three small free blocks, one of
+	// them of the smallest size.
+	blocks := []extent{{segsz + 4096, segsz + 4096 + mingap}, {segsz + 16384, segsz + 20000}, {segsz + 40000, segsz + 42000}}
+	sm, err := NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.writeFreeBlocks(segsz, blocks); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sm.writeList(segsz, blocks); err != nil {
+		t.Fatal(err)
+	}
+
+	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, mingap); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := sm.freeBytes(); ok {
+		t.Fatal("the free blocks are counted before the lists are read")
+	}
+	sm.Lock()
+	err = sm.load()
+	sm.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := uint64(0)
+	for _, seg := range []uint64{0, 2} {
+		start, end := sm.body(seg * segsz)
+		free += end - start
+	}
+	for _, e := range blocks {
+		free += e.end - e.start
+	}
+	room := free - 5*mingap
+	check := func(what string, wantFree, wantRoom uint64) {
+		t.Helper()
+		if free, room, ok := sm.freeBytes(); !ok || free != wantFree || room != wantRoom {
+			t.Fatalf("%s: %d bytes free, with room for %d, counted: %v; want %d and %d", what, free, room, ok, wantFree, wantRoom)
+		}
+	}
+	check("the lists", free, room)
+
+	// A fragment has its place from the moment it is allocated, and
+	// when it is written gives back what it did not use.
+	frag, err := sm.AllocFragment(100, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("a fragment allocated", free-uint64(fragmentSize(5000)), room-uint64(fragmentSize(5000)))
+	if err := sm.CommitFragment(frag, 3000, 1000*blockAlign); err != nil {
+		t.Fatal(err)
+	}
+	free -= uint64(fragmentSize(3000))
+	room -= uint64(fragmentSize(3000))
+	check("the fragment written", free, room)
+
+	// What the allocator holds goes back on the lists, and counts as
+	// before.
+	if err := sm.release(); err != nil {
+		t.Fatal(err)
+	}
+	check("the lists after a release", free, room)
+
+	// A store whose smallest free block is larger finds on the second
+	// segment's list no room at all, and not less than none.
+	if sm, err = NewSegmentManager(NewDiskCache(d, 4096, 16), d, 4*mingap); err != nil {
+		t.Fatal(err)
+	}
+	sm.Lock()
+	err = sm.load()
+	sm.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := uint64(0)
+	for _, e := range blocks {
+		small += e.end - e.start
+	}
+	check("the lists, for larger blocks", free, free-small-2*4*mingap)
 }

@@ -4,8 +4,9 @@ import "time"
 
 // Counters are what a store has done since it was opened, for
 // measurements. Reads and writes pay nothing for them: they are kept by
-// the commits, by the passes of the collector, and where a write is made
-// to wait or is refused.
+// the commits, by the passes of the collector, where a write is made to
+// wait or is refused, and by the two caches under the locks that a read
+// takes in any case.
 type Counters struct {
 	// What the commits wrote. A fragment that only leads the chain to
 	// another free block is counted. FragmentBytes has the headers and
@@ -45,6 +46,16 @@ type Counters struct {
 	Refused        uint64
 	CommitWaits    uint64
 	CommitWaitTime time.Duration
+
+	// The committed blocks that were asked of the block cache and
+	// were in it, and those that were not and were read. The reads
+	// that the disk cache made of the disk, each of
+	// Config.Dcacheblksz bytes, those of opening the store among
+	// them. The mark and Extents read the disk past both caches and
+	// are not counted here.
+	BlockHits   uint64
+	BlockMisses uint64
+	DiskReads   uint64
 }
 
 // PassCounters describe one pass of the collector.
@@ -76,7 +87,11 @@ type PassCounters struct {
 func (s *Store) Counters() Counters {
 	s.bc.Lock()
 	c := s.bc.cnt
+	c.BlockHits, c.BlockMisses = s.bc.nhits, s.bc.nmisses
 	s.bc.Unlock()
+	s.dc.Lock()
+	c.DiskReads = s.dc.nreads
+	s.dc.Unlock()
 	s.sm.Lock()
 	c.Fragments, c.FragmentBytes, c.Jumps = s.sm.nfrag, s.sm.nfragbytes, s.sm.njumps
 	s.sm.Unlock()

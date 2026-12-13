@@ -1006,14 +1006,17 @@ func TestDotlMisc(t *testing.T) {
 	}
 
 	// The sizes: the disk less a few headers; what is free, of which
-	// the reserve is not available. A file takes its room when it is
-	// written, and until the commit so do the blocks that its later
-	// writes replaced.
+	// the reserve is not available, nor what a commit may lose of a
+	// free block, which is less than two of the largest leaves. An
+	// empty segment is one free block. A file takes its room when it
+	// is written, and until the commit so do the blocks that its
+	// later writes replaced.
 	reserve := testConfig.Reserve / blockSize
+	lost := uint64(testDiskSize/testConfig.Segmentsz) * 2 * uint64(testConfig.Maxdatablocksz) / blockSize
 	if st.Blocks > testDiskSize/blockSize || st.Blocks < testDiskSize/blockSize-8 {
 		t.Errorf("statfs: %d blocks on a disk of %d", st.Blocks, testDiskSize/blockSize)
 	}
-	if st.Bfree > st.Blocks || st.Bfree < st.Blocks-8 || st.Bavail > st.Bfree-reserve || st.Bavail < st.Bfree-reserve-1 {
+	if st.Bfree > st.Blocks || st.Bfree < st.Blocks-8 || st.Bavail >= st.Bfree-reserve || st.Bavail < st.Bfree-reserve-lost {
 		t.Errorf("statfs on an empty disk: %d blocks, %d free, %d available, with %d in reserve", st.Blocks, st.Bfree, st.Bavail, reserve)
 	}
 	writeFile(t, c, "/big", make([]byte, 1<<20))
@@ -1247,9 +1250,17 @@ func TestDiskFull(t *testing.T) {
 	check()
 	syncStore(t)
 
-	// Nothing is reported as available, and the reserve as free.
-	if st, err := c.Statfs(c.Root); err != nil || st.Bavail != 0 || st.Bfree == 0 || st.Bfree > testConfig.Reserve/blockSize {
+	// Nothing is reported as available; and as free the reserve, with
+	// what a commit may lose of the free blocks, of which a segment
+	// has a few.
+	lost := uint64(testDiskSize/testConfig.Segmentsz) * 8 * uint64(testConfig.Maxdatablocksz) / blockSize
+	if st, err := c.Statfs(c.Root); err != nil || st.Bavail != 0 || st.Bfree == 0 || st.Bfree > testConfig.Reserve/blockSize+lost {
 		t.Errorf("statfs on the full disk: %+v, %v", st, err)
+	}
+
+	// The extents of the files can still be measured.
+	if e, err := extents(""); err != nil || e.All.Files < uint64(len(want)) {
+		t.Errorf("the extents on the full disk: %+v, %v", e, err)
 	}
 
 	// What needs more room is refused, and changes nothing.
@@ -1649,6 +1660,90 @@ func TestStats(t *testing.T) {
 	}
 	if got.WrittenBytes != st.WrittenBytes || got.Store.FragmentBytes != sc.FragmentBytes || got.Config != testConfig || got.Space.Total != st.Space.Total {
 		t.Errorf("the statistics over HTTP: %+v, want %+v", got, *st)
+	}
+}
+
+// The server reports how the files under a path lie on the disk: a file
+// written alone is in one piece, and two written in turns are not.
+func TestExtents(t *testing.T) {
+	conf := testConfig
+	conf.Maxdatablocksz = minLeaf
+	tf := newTestFsConf(t, "9P2000.L", conf)
+	c := tf.mount()
+	get := func(path string) (*navawi.Extents, int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		serveExtents(rec, httptest.NewRequest(http.MethodGet, "/navafs/extents?path="+path, nil))
+		if rec.Code != http.StatusOK {
+			return nil, rec.Code
+		}
+		e := new(navawi.Extents)
+		if err := json.Unmarshal(rec.Body.Bytes(), e); err != nil {
+			t.Fatalf("the extents of %q: %v: %s", path, err, rec.Body)
+		}
+		return e, rec.Code
+	}
+
+	const leaves = 20
+	mkdir(t, c, "/a")
+	mkdir(t, c, "/b")
+	writeFile(t, c, "/a/one", []byte("a file of one leaf"))
+	writeFile(t, c, "/a/big", bytes.Repeat([]byte{1}, leaves*minLeaf))
+	var turns [2]*clnt.File
+	for i := range turns {
+		f, err := c.FCreate(fmt.Sprintf("/b/turn%d", i), 0644, ninep.OWRITE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turns[i] = f
+	}
+	for off := 0; off < leaves; off++ {
+		for i, f := range turns {
+			if _, err := f.Writen(bytes.Repeat([]byte{byte(2 + i)}, minLeaf), uint64(off*minLeaf)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, f := range turns {
+		f.Close()
+	}
+
+	e, _ := get("/a")
+	if e == nil || e.All.Files != 2 || e.All.Leaves != leaves+1 || e.All.Extents != 2 || e.All.Bytes < leaves*minLeaf ||
+		e.Long.Files != 1 || e.Long.Leaves != leaves || e.Long.Extents != 1 {
+		t.Errorf("two files written one after the other: %+v", e)
+	}
+	e, _ = get("/b")
+	if e == nil || e.All.Files != 2 || e.All.Leaves != 2*leaves || e.All.Extents < leaves || e.Long != e.All {
+		t.Errorf("two files written in turns: %+v", e)
+	} else {
+		// a gap for each extent that another of its file follows
+		gaps := e.Back
+		for _, n := range e.Gaps {
+			gaps += n
+		}
+		if gaps != e.All.Extents-e.All.Files {
+			t.Errorf("two files written in turns: %d gaps, %+v", gaps, e)
+		}
+	}
+	if e, _ = get("/a/big"); e == nil || e.All.Files != 1 || e.All.Extents != 1 {
+		t.Errorf("a file by its path: %+v", e)
+	}
+	for _, path := range []string{"", "/"} {
+		if e, _ = get(path); e == nil || e.All.Files != 4 || e.Long.Files != 3 {
+			t.Errorf("the file system, by the path %q: %+v", path, e)
+		}
+	}
+	for _, path := range []string{"/none", "/a/none", "/a/one/under"} {
+		if e, code := get(path); code != http.StatusNotFound {
+			t.Errorf("the extents of %q: status %d, %+v", path, code, e)
+		}
+	}
+
+	// The measurement committed the file system.
+	c = tf.crash()
+	if got, err := tryReadFile(c, "/b/turn1"); err != nil || !bytes.Equal(got, bytes.Repeat([]byte{3}, leaves*minLeaf)) {
+		t.Errorf("a file that was measured, after a crash: %d bytes, %v", len(got), err)
 	}
 }
 

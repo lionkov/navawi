@@ -50,12 +50,46 @@ Contents:
 - The pass of the collector that begins in the background when room
   runs low (8074499; "The pass in the background, as built", section
   5). No change to the format.
-- Committed with this revision of the note: what the kernel mount
-  needs ("Preparation for the mount, as built", section 5). No
-  change to the format. On the author's mount the seven phases
-  have passed at three leaf sizes ("The whole run", section 5). The
-  kernel's write-back cache returns wrong data, and the script does
-  not use it ("The first runs", section 5).
+- What the kernel mount needs (9ef1bb7; "Preparation for the mount,
+  as built", section 5). No change to the format. On the author's
+  mount the seven phases have passed at three leaf sizes ("The whole
+  run", section 5). The kernel's write-back cache returns wrong
+  data, and the script does not use it ("The first runs", section
+  5).
+- Committed with this revision of the note: the measurement of the
+  files' extents, and a phase that reads back ("The extents of files and
+  the read phase, as built", section 5). No change to the format.
+  Both have run on the author's mount ("The second run", section
+  5): one log cuts the files of writers at once into pieces of a
+  write or a leaf, and space that the collector freed cuts them
+  little.
+- Committed with this revision of the note: the gaps between the
+  extents of a file, the store's counts of what it reads, and a file large
+  enough to time for the `read` phase ("The gaps between extents
+  and the reads of the disk, as built", section 5). No change to
+  the format. They have run on the author's mount, on a disk of
+  8 GB ("The long run", section 5): at leaves of 4,096 bytes nearly
+  every break in a file written beside others has another writer's
+  data in it; a small leaf costs a reader nothing that shows; a
+  pass costs in proportion to the live blocks.
+- Committed with this revision of the note: a commit that no longer
+  visits every root that is held ("The commit beside held roots, as
+  built", section 5), and, for the workloads, a phase that fills a
+  disk whose free space is in small holes and a reading of files
+  that lie in pieces ("The holes phase and the third reading, as
+  built"). No change to the format. All of it has run on the
+  author's mount ("The run with the holes phase"): a refused write
+  is cheap again; files in pieces take 3 to 12 % longer to read on
+  NVMe; a disk of small holes gives back a fifth to two thirds of
+  what was removed; and the store came to refuse every write,
+  removals among them, until it was restarted.
+- Committed with this revision of the note: the correction of that
+  last fault ("The room in free blocks, as built"). A write is let in
+  only for room that the free blocks are sure to have. **The disk
+  format is version 4:** the record of a free list holds the number
+  of its free blocks. It has run on the author's mount ("The run of
+  the corrected store"): the store did not stick at any of the three
+  leaf sizes, and a full disk of small holes gave up its copies.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -186,12 +220,12 @@ free block: | header 16 | ... |
 
 - **Segment.** 16 MB by default. Its header holds its size, the
   addresses of the previous and next segments, the version of the disk
-  format (3), and the record of its free list. A disk of another
+  format (4), and the record of its free list. A disk of another
   version does not open. `navafmt` writes every header when it formats
   the disk.
 - **Free space** is a list in each segment. The record in the segment
-  header holds the offset of the first free block and the bytes on the
-  list. Each free block begins with a header: its length and the offset
+  header holds the offset of the first free block, the bytes on the
+  list, and the number of free blocks that hold them. Each free block begins with a header: its length and the offset
   of the next free block, in the order of their addresses. A formatted
   segment's body is one free block. No ID and no entry holds a block's
   length.
@@ -237,9 +271,12 @@ free block: | header 16 | ... |
   file longer must leave the reserve (`Config.Reserve`, 16 MB by
   default) free. A write that does not may use it, since removing a
   file, cutting one short and changing one in place all need room for
-  new blocks. Before it refuses a write the store commits, and runs a
-  pass of the collector if one may find room. `Space` reports the
-  size of the disk, what is free, and what is free to longer files.
+  new blocks. Room is what the free blocks are sure to hold: each
+  counts for its size less the smallest free block, since a commit
+  loses the end that the next block does not fit in. Before it
+  refuses a write the store commits, and runs a pass of the
+  collector if one may find room. `Space` reports the size of the
+  disk, the bytes that are free, and the room for longer files.
 - **Offset order is no longer time order.** A block's address says
   nothing of its age once space is reused. The fragment number is the
   order of writing.
@@ -270,7 +307,7 @@ records it, and a fragment that does not holds the one before.
 | Tool | Purpose |
 |---|---|
 | `cmd/navafmt` | Format a disk |
-| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters and the clients' writes, reads and syncs, as JSON |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters and the clients' writes, reads and syncs, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
 | `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
@@ -982,6 +1019,12 @@ hold is given up. Nothing in a read.
 - The reserve's size is not measured. It must cover the largest burst
   of writes that do not lengthen a file between two passes that can
   reclaim what they replace.
+- The reserve was a count of bytes, and a commit cannot use all the
+  bytes of small free blocks. On a disk whose free space is in small
+  holes the commit of writes that were let in used up the reserve
+  and then found no block, and the store refused every write until it
+  restarted ("The trial of the holes phase", below). "The room in
+  free blocks, as built" corrects it.
 - A write that names a range far past the end of its file, to replace
   the whole of it, is judged by the bytes the file holds. A caller
   cannot get into the reserve by naming a long range.
@@ -1297,8 +1340,10 @@ store was opened.
 - Of the numbers that section 9 asks for, these cover the write
   amplification, the mean write run, the index share, the time of a
   mark, and the segments with no live block. They do not cover the
-  mean file extent, which needs a walk of every file's leaves, or the
-  tips per commit, which is one while there is one log.
+  mean file extent, which needs a walk of every file's leaves and
+  was built afterwards ("The extents of files and the read phase, as
+  built", below), or the tips per commit, which is one while there
+  is one log.
 
 **A fault in the original code**, found by running navafs with the
 largest leaf. A block's length is 16 bits, and `NewBlock` added the
@@ -1508,6 +1553,1026 @@ the clients wrote.
   or one in use for longer than twenty minutes; a hard disk; the
   cache modes that write back; other leaf sizes; other values of
   the reserve, the collector's mark and the mark's memory.
+
+### The extents of files and the read phase, as built
+
+Committed with this revision of the note. The disk format does not
+change.
+The whole run left two things unmeasured that the next decisions need:
+how the files lie on the disk, for the question of several logs and
+of reads under hole reuse; and what a small leaf costs a reader, for
+the choice of the leaf size. This builds the means to measure both.
+"The second run", below, is their first use on a mount.
+
+**The store** (`extents.go`, `Store.Extents`).
+
+- `Extents(root)` reports how the files that a root leads to lie on
+  the disk: the root's own file and every file that an entry of one
+  of them names, each once. It gives the files that hold plain data,
+  their leaves, the space of the leaves, and their extents; and the
+  same for the files of two leaves or more.
+- An extent is a run of a file's leaves, in the order of the file,
+  with nothing between them on the disk but index nodes of the same
+  file. A commit writes a file's nodes after the leaves that the
+  last write made, so a file written in two writes has nodes between
+  the leaves of the two; they do not end the extent. The header of a
+  fragment does: no extent is longer than a fragment.
+- The space over the extents is the mean extent. The space over the
+  files is what the mean extent would be with every file in one
+  piece, at any leaf size, so the two can be compared across leaf
+  sizes.
+- It commits first, and then reads the disk itself, as the mark
+  does: the index nodes, the leaves of entries, and the header of
+  each file that is a single leaf, whose length nothing else
+  records. It reads no plain data. A leaf under a node is as long as
+  the node's entry says.
+- The caller's hold of the root keeps every block that the walk
+  reads, by the hold rule, so files may be written and the collector
+  may run meanwhile. Reads and writes pay nothing for it.
+- For the file it is on, the walk keeps twelve bytes a leaf: 225 MB
+  for a file of 1 TB with the default leaf. It is a tool of
+  measurement, not a part of normal work.
+- `readBlock`'s reading and checking of a block's header is now a
+  function of its own, `readHeader`, which the walk shares.
+
+**navafs.** `/navafs/extents?path=P` gives, as JSON, the extents of
+the file or directory `P` and of all under it; no path is the whole
+file system. A path that names nothing is answered with status 404.
+
+**The scripts.**
+
+- The phases ask for the extents of what they wrote, before they
+  remove it. The same tree is measured in five places: unpacked
+  alone on an empty disk; into space that the collector freed;
+  twice beside three other writers; and on a disk that was filled
+  once already. `report.py` prints the mean file, the mean extent
+  and the extents for each file.
+- A phase `read`, after `git`, reads the tree back file by file and
+  the largest file of the repository in one piece. Before it the
+  script unmounts and starts navafs anew, so that the server's
+  caches hold none of it. The store's counters start at zero there;
+  the report takes the statistics saved after the restart as the
+  start of the phase.
+- The disk file may be in the memory of the machine, so the times
+  of `read` are those of navafs and the mount, not of a device.
+
+**A first measurement, not through the kernel.** Go's source tree
+(Go 1.24.5: 10,692 files, 108 MB) was copied into navafs by ninep's
+own client, in writes of 10 KB as tar makes them: once alone, then
+twice at the same time over two connections.
+
+| Leaf | Copy | Files of two leaves or more | Their extents | Mean extent | Mean file |
+|---|---|---|---|---|---|
+| 4,096 | alone | 3,446 | 3,450 | 30 KB | 30 KB |
+| 4,096 | two at once | 3,446 | 7,563 and 7,578 | 13.5 KB | 30 KB |
+| 57,344 | alone | 294 | 297 | 195 KB | 197 KB |
+| 57,344 | two at once | 294 | 961 and 975 | 60 KB | 197 KB |
+
+- Alone, every file is in one piece but for three or four that a
+  fragment's end divides. Two writers at once cut the files of
+  several leaves into 2.2 pieces each at 4,096 bytes and 3.3 at
+  57,344.
+- A file of one leaf cannot be divided, and most files of a source
+  tree are such: over all the files the extents for each file rise
+  from 1.00 to 1.39 at 4,096 bytes and to 1.06 at 57,344.
+- A walk of one tree took 8 to 13 ms, and of the three 28 to 39 ms.
+- This is one tree, two writers, and not the kernel's client. It
+  shows that the measurement tells the two cases apart, and that
+  one log does interleave the files of writers at once.
+
+**Verified.**
+
+- `extents_test.go`. `TestExtents` compares the walk with a count
+  made through the block cache, for a file written at once, one made
+  longer before its commit, two written in turns, one changed in the
+  middle after its commit, a file with a hole, and a directory whose
+  entries name a file twice, name no file, and name another
+  directory. `TestExtentsHeader` checks the length of a file of one
+  leaf and that a damaged header is an error. `TestExtentsBesideWrites`
+  walks while another goroutine remakes the files and the collector
+  runs, and requires twelve files of every walk.
+- navafs. `TestExtents` asks for a file, a directory and the whole
+  file system, for paths that name nothing, and checks after a crash
+  that the measurement committed. `TestDiskFull` asks on a full disk.
+- All tests pass, also under the race detector. The crash test
+  passes for seeds 1–40, and the short suite passed 40 runs in a
+  row.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 14 of the extents, and as before 17 of the
+  counters, 49 of the full disk, 28 of the sweep and the allocator,
+  27 of the mark, 18 of the chain, 17 of the hold rule, 13 of entry
+  leaves, 9 of the format; 51 of navafs, 4 of them new.
+- `run.sh` ran with `NOMOUNT=1` through `unpack`, `git`, `read` and
+  `churn`. Its function that asks for the extents was tried against
+  a running navafs: a path that names nothing printed a line and
+  left no file, and the run went on.
+
+**Limits.**
+
+- The extents say where a file's data lies, not how far apart the
+  pieces are, nor how the files of one directory lie to one another.
+- An extent ends at a fragment's header, so a large file written in
+  one piece counts one extent for each fragment, of 16 MB at most.
+- A commit while a file is being written ends its extent as well:
+  the header of the next fragment follows, and the blocks of the
+  directories that the commit wrote. Such a gap may be of a few
+  hundred bytes, and the count does not tell it from one of
+  megabytes.
+- A file that several directories name is counted once, under the
+  first that the walk reaches.
+
+### The second run
+
+The author ran `workloads/run.sh` again on 2026-12-11, with the
+extents and the phase `read`, under the conditions of the whole run:
+three leaf sizes, `cache=none`, a disk of 2 GB in a file. All eight
+phases passed at each size, in 17 to 20 minutes a size. The server
+was stopped and started before `read` and found its file system.
+The run did not stop at an unmount, as the first did three times:
+the script now renews sudo's record.
+
+The write amplification of every phase is that of the whole run to
+within 0.01.
+
+The extents of the files of two leaves or more. The tree has 3,468
+such files at 4,096 bytes, 1,188 at 16,384 and 316 at 57,344.
+
+| Files | Written | Extents for each file | Mean extent, KB |
+|---|---|---|---|
+| The tree | alone, on an empty disk | 1.00, 1.01, 1.03 | 63, 166, 533 |
+| The checked-out repository | alone | 1.01, 1.01, 1.02 | 80, 125, 318 |
+| The tree, after `churn` | into space that the collector freed | 1.22, 1.29, 1.10 | 52, 129, 500 |
+| The tree, after `full` | on a disk filled once before | 1.01, 1.48, 1.28 | 63, 113, 428 |
+| Go's build cache | by the compiler's processes at once | 7.30, 7.87, 6.11 | 59, 68, 105 |
+| The tree, in `writers` | by two tars, a copy and SQLite at once | 5.72, 8.46, 9.65 | 11, 20, 57 |
+| The copy, in `writers` | the same | 1.12, 1.85, 2.40 | 29, 37, 71 |
+| SQLite's database, 25 MB | pages rewritten, a sync at each commit | 3,375, 1,393, 440 | 8, 19, 59 |
+
+- A file written alone lies in one piece. The few extents more are
+  the ends of fragments.
+- **One log cuts the files of writers at once into pieces of one
+  write.** In `build` no program synced, the fragments were of
+  16 MB, and still a file of the cache is in 6 to 8 pieces, of 59 to
+  105 KB whatever the leaf. In `writers` a piece of the tree is
+  11 KB at leaves of 4,096 bytes, and tar writes 10 KB at a time; at
+  the larger sizes a piece is little more than one leaf (1.3 and
+  1.1 leaves).
+- In `writers` SQLite's 16,009 syncs also cut the other writers'
+  files, since a sync commits the whole store: the fragments were of
+  63 to 67 KB on average. At 57,344 bytes a piece, a leaf and a
+  fragment are of one size, and the count cannot say which of the
+  two causes did the cutting. At 4,096 bytes a piece is a sixth of a
+  fragment, so there it is the other writers.
+- **Space that the collector freed cuts files little.** After
+  `churn` the files of several leaves are in 1.10 to 1.29 pieces,
+  and after `full` in 1.01 to 1.48, though the last pass left 8.9 to
+  35 MB in gaps too small to list.
+- A database that rewrites its pages lies leaf by leaf: 1.9 leaves
+  to an extent at 4,096 bytes, 1.2 and 1.05 at the larger sizes.
+  Copy-on-write does this with any number of logs.
+- A walk of the tree took 6 to 18 ms.
+
+Reading back, from a server just started:
+
+| | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| The tree, 221 MB in 10,740 files | 15.3 s | 13.5 s | 14.7 s |
+| One file of 27 MB | 0.072 s | 0.069 s | 0.080 s |
+
+- The leaf size made no difference that this run can show. Reading
+  the tree took as long as writing it (14 to 16 s): 1.3 ms a file,
+  which is the cost of the requests for each file, not of the data.
+- The one large file is too small: 70 ms is no measurement.
+- The store counts the requests it serves and not the blocks it
+  reads from the disk, so the phase has only the clock.
+
+Limits of this run, beside those of the whole run:
+
+- The author's machine was not idle. The tests of the working tree
+  ran on it through the first two leaf sizes, and a trial of the
+  script during `read` at the third; the load was about 4 on 20
+  processors. The counts do not depend on it; the times may.
+- The disk file was in the machine's memory, so no time here is
+  that of a device.
+- The extents do not tell a file cut by a commit, with little
+  between the pieces, from one cut by another writer's data. Several
+  logs would remove the second and leave the first, so a comparison
+  of one log with several needs the distance between the pieces. The
+  next part builds it.
+
+### The gaps between extents and the reads of the disk, as built
+
+Committed with this revision of the note. The disk format does not
+change.
+The second run could not say what ended an extent, nor what the store
+read for a reader, and its one large file was too small to time.
+
+**The store.**
+
+- `Extents` now tells how far apart the extents of a file lie. For
+  each extent that another of its file follows, it takes the bytes
+  from the end of the extent, past the index nodes of the file that
+  follow its last leaf, to the next leaf. `Gaps[n]` counts the gaps
+  of n bits, those of 2^(n-1) bytes or more and fewer than 2^n;
+  `Back` counts the extents whose next leaf lies before them.
+- The header of a fragment alone is a gap of 40 bytes. A commit
+  while the file was being written adds the blocks of the
+  directories that it wrote. Another writer's data is a gap as large
+  as that writer's writes. A leaf rewritten, or a hole filled, puts
+  the next leaf far off or before.
+- The gaps are counted by size, and not passed over below some
+  size, because the size at which a gap ceases to be a commit's and
+  becomes another writer's is what the measurement is to show.
+- `Counters` has three more figures: the committed blocks that were
+  asked of the block cache and were in it, those that were not and
+  were read, and the reads that the disk cache made of the disk,
+  each of `Dcacheblksz` bytes (16 KB by default). The two caches
+  kept these counts already, under the locks that a read takes in
+  any case, and showed them on their own pages; reads pay nothing
+  more. The reads of opening the store are among the disk's. The
+  mark and `Extents` read past both caches and are not counted.
+
+**The scripts.**
+
+- Before the server starts anew for `read`, the script copies the
+  packed tree onto the mount as one file, of some 240 MB, and asks
+  for its extents (`big`): written alone, it shows the ends of
+  fragments and nothing else. `read` reads it in place of the
+  repository's largest file, and removes it.
+- The writes of that file are in the statistics of no phase, since
+  the counters start at zero with the server. The file is 240 MB
+  more for the collector to free in the later phases, so their
+  passes cannot be compared with those of the two runs before; the
+  bytes written can.
+- `report.py` prints, for each measurement of extents, the share of
+  the gaps under 64 bytes, 1 KB, 8 KB, 64 KB and 1 MB, of those
+  farther, and of those that go back; and for `read`, the blocks
+  that the cache did not have and the megabytes read from the disk.
+
+**A first measurement, not through the kernel.** Go's source tree was
+again copied into navafs twice at the same time by ninep's client, in
+writes of 10 KB, at leaves of 4,096 bytes. Of the 3,663 extents of
+one copy that another follows, 9 have a fragment's header and
+nothing else before the next; 358, a tenth, have less than 1 KB;
+735, a fifth, have 1 to 8 KB; 2,117, or 58 %, have 8 to 16 KB, which
+is one write of the other copy; 453 have more. None goes back.
+
+**Verified.**
+
+- `TestExtents` now compares the gaps with a count made through the
+  block cache, and requires a gap for each extent that another
+  follows. Its new cases: a file made longer after another file was
+  written, whose one gap is that file's leaf, counted from the end
+  of the nodes; files written in turns, with a leaf of the other in
+  each gap; and a file changed in the middle, whose last part lies
+  before the new leaf. navafs's `TestExtents` checks the gaps
+  through the server.
+- `TestCountersReads` reads a file from a store just opened: the
+  cache misses once for each block of the file, and the reads
+  counted are those the disk saw; read again, the file misses none
+  and reads nothing. `TestCounters` checks the reads of opening.
+- All tests pass, also under the race detector. The crash test
+  passes for seeds 1–40, and the short suite passed 40 runs in a
+  row.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 18 of the extents, 4 of them new; 20 of the
+  counters, 3 of them new; and as before 49 of the full disk, 28 of
+  the sweep and the allocator, 27 of the mark, 18 of the chain, 17
+  of the hold rule, 13 of entry leaves, 9 of the format, 51 of
+  navafs.
+- `run.sh` ran with `NOMOUNT=1` through `unpack`, `git`, `read` and
+  `churn`: the large file was written, read (248 MB) and removed.
+  `report.py` printed the table of gaps and the counts of reads from
+  a copy of the second run with made-up figures put in, and still
+  prints the two earlier runs, which have neither.
+
+**Limits.**
+
+- A gap is a distance, and does not say what lies in it. A leaf of
+  the same file that was written and then replaced lies in a gap as
+  another writer's data does.
+- "The long run", below, is the first use of the gaps, the counts
+  of reads and the large file on a mount.
+
+### The long run
+
+The author ran `workloads/run.sh` on 2026-12-11 with a disk of 8 GB,
+40 rounds of `churn` and 1,000 commits of the repository, and
+otherwise as before: three leaf sizes, `cache=none`, the reserve at
+16 MB and the collector's mark at 128 MB. All phases passed, in 68
+to 71 minutes a leaf size, on a machine that did nothing else.
+
+Write amplification:
+
+| Phase | Clients wrote | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|---|
+| `unpack` | 221 MB | 1.01 | 1.01 | 1.01 |
+| `build` | 156 MB | 1.01 | 1.00 | 1.00 |
+| `git` | 2,238 MB | 0.30 | 0.28 | 0.30 |
+| `sqlite` | 281 MB | 1.96 | 3.21 | 7.06 |
+| `churn` | 8,828 MB | 1.01 | 1.01 | 1.01 |
+| `writers` | 850 MB | 1.46 | 1.93 | 3.32 |
+| `full` | about 11,200 MB | 1.01 | 1.01 | 1.01 |
+| all | about 23,750 MB | 0.97 | 1.00 | 1.09 |
+
+Each phase is where the two runs on 2 GB had it, but for `git`,
+which wrote more that it replaced before a commit.
+
+**How the files lie.** Extents for each file of two leaves or more,
+at the three leaf sizes:
+
+| Files | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| The tree, alone | 1.00 | 1.01 | 1.03 |
+| The tree, after 40 rounds of `churn` | 1.00 | 1.01 | 1.03 |
+| The tree, after `full` | 1.00 | 1.01 | 1.05 |
+| Go's build cache | 6.47 | 7.83 | 5.46 |
+| The tree, in `writers` | 5.74 | 8.47 | 9.63 |
+| SQLite's database | 3,375 | 1,391 | 440 |
+
+The gaps, by what lies between an extent and the next of its file:
+
+- **The end of a fragment.** The large file, written alone, has 14
+  or 15 gaps, one for each fragment. At 4,096 bytes 13 of the 14
+  are of 256 to 512 bytes. At the two larger leaf sizes all but one
+  are of 16 to 32 KB: a commit in the middle of a file leaves there
+  blocks of the file that are replaced after it. Which blocks was
+  not looked into. The tree written alone has 10 to 13 gaps: under
+  4 KB at 4,096 bytes, under 16 KB at 16,384, of 8 to 64 KB at
+  57,344.
+- **Writers at once.** In `writers` a copy of the tree has 16,400
+  gaps at 4,096 bytes. 46 % are of 8 to 16 KB, which is one write of
+  the other tar, and 33 % of 16 to 32 KB, which is two; 4 % are
+  under 4 KB, the size that a commit alone leaves. At 16,384 bytes
+  13 % are of the size that a commit alone leaves, and at 57,344
+  bytes 40 %. So at the small leaf nearly every break has another
+  writer's data in it, which several logs would remove. At the large
+  leaf the gaps cannot tell.
+- **The compiler's processes** cut the files of the build cache
+  likewise, with no sync at all: half the gaps are of 8 to 64 KB and
+  a third of 64 KB to 1 MB.
+- **The database.** At 4,096 bytes 38 % of its extents have the next
+  one behind them and 38 % have it more than 1 MB ahead; at the
+  larger sizes half and half. A file whose pages are rewritten lies
+  over all that it has written.
+- **Freed space.** After `churn` and after `full` the tree has 9 to
+  15 gaps, as when written alone, and 2 to 5 of those after `full`
+  are of 32 MB or more: a file that begins in one free block and
+  ends in another. The files were not cut. But see the limits.
+
+**Reading back**, from a server just started:
+
+| | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| The tree, 221 MB in 10,740 files | 13.6 s | 16.7 s | 15.7 s |
+| The large file, 230 MB | 0.76 s | 0.77 s | 0.97 s |
+| Blocks that the cache did not have | 128,725 | 40,559 | 20,182 |
+| Blocks that it had | 219,711 | 211,501 | 209,001 |
+| Read from the disk | 456 MB | 453 MB | 452 MB |
+
+- A leaf of 4,096 bytes makes six times the blocks of one of 57,344
+  and costs the reader nothing that shows: the same bytes are read
+  from the disk, in 29,000 reads at each size, and the tree takes
+  the same time, which is that of the requests for each file.
+- The large file was read at 303, 298 and 238 MB a second: a fifth
+  slower at the largest leaf. It is one reading at each size, and
+  the cause was not looked for.
+
+**The collector on 8 GB.**
+
+- `churn` needed one pass in 40 rounds, begun in the background:
+  0.04 to 0.18 s, and 7 GB gained. Nothing waited.
+- `full` took 33 copies, and 16 more after 17 were removed. It ran
+  51 to 59 passes, of 1.25 s, 0.58 s and 0.40 s each at the three
+  leaf sizes. The last pass at 4,096 bytes took 1.23 s, 0.32 s of
+  it the mark, for 2.47 million live blocks, with lists of 11.8 MB;
+  on 2 GB it took 0.32 s for 576,000 blocks, with lists of 2.7 MB.
+  A pass costs in proportion to the live blocks: 0.5 to 0.7 s and
+  about 4.8 MB for each million.
+- A write that was refused cost 21 to 28 ms, the passes left out,
+  against 4 to 7 ms on 2 GB: 220 to 300 s of the phase. Each is a
+  commit. Why a commit there costs four times as much on a disk
+  four times as large is not known.
+- At the end 6 or 7 of the 512 segments held no live block, and
+  11 to 34 MB lay in gaps too small to list.
+
+**Limits.**
+
+- No phase leaves small holes among live data. `churn` and `full`
+  remove whole copies of the tree, of 14 segments each, and the
+  space comes back in large free blocks: the last pass listed
+  133 MB in 27 of them. That files written into freed space are
+  whole says little about a disk whose free space is in pieces, and
+  nothing about the need for evacuation.
+- `churn` turned the free space of the 8 GB over little more than
+  once. The run is longer than the others and the disk no older.
+- `read` reads the tree that was written alone. What the pieces of
+  `writers` cost a reader is not measured.
+- The disk file was in the machine's memory.
+
+### The commit beside held roots, as built
+
+"The long run" left a question: a write that was refused cost 21 to
+28 ms on a disk of 8 GB and 4 to 7 ms on one of 2 GB. Each is a
+commit, and the cause was in the commit. The format does not change.
+
+**The cause.** A commit visited every root that a caller holds, twice.
+
+- `gc`, which drops the uncommitted blocks that nothing reaches,
+  began its mark at each held root. Only a held root that is itself
+  not yet committed leads to an uncommitted block.
+- `removeUncommitted`, which drops the uncommitted IDs that no block
+  can name any longer, walked the whole map of them. The map keeps
+  the ID of every held root that was written since the mount, for as
+  long as the root is held.
+- navafs holds a root for every file it has looked up ("navafs:
+  ninep and 9P2000.L", limits). `full` on 8 GB leaves it with 33
+  copies of a tree of 10,740 files, and on 2 GB with a quarter of
+  that.
+- In the store alone, on a disk in memory, a commit of one small
+  file took 5 ms beside 120,000 held roots and 47 ms beside 480,000,
+  nearly all of it in the two walks.
+- Every commit paid it, not only that of a refused write: each sync
+  of SQLite, and each fragment of a commit that needs several.
+
+**The change** (`bcache.go`).
+
+- `gc` walks the list of uncommitted blocks and marks from those
+  that are held. An uncommitted block is in the cache under its
+  uncommitted ID exactly while it is on that list, so the marks are
+  the same.
+- `ucpending` lists the IDs in the map that are not known to be
+  held: those of the blocks committed since `removeUncommitted` last
+  ran, those it kept then, and those let go since. It looks at these
+  alone. An ID that it finds held leaves the list, and
+  `RemoveLiveBlock` returns it when the last hold is given up.
+- The bound below which an ID may be dropped can fall from one
+  commit to the next, when a new block names an old ID that is held.
+  An ID is therefore compared with the bound of each commit, as
+  before, and is not dropped at the moment it is let go.
+- After each commit the map holds the IDs that it held before the
+  change.
+
+**Cost.** A commit looks up each uncommitted block among the held
+roots, where it visited each held root; 8 bytes for an ID on the
+list. Nothing in a read or a write.
+
+**Verified.**
+
+- `hold_test.go`. `TestUncommittedIDs`: the ID of a committed root
+  resolves while the root is held, a commit looks at it once, and
+  the commit after the root is let go drops it; the IDs of a file's
+  leaves and index nodes go with the commit after their own.
+  `TestCommitManyHeld`: 400 commits take 0.9 ms beside 200,000 held
+  roots and 1.2 ms beside none. Without the change they took 3.0 s.
+  The test allows twenty times the second figure and 0.2 s.
+- Each part of the change was removed in a scratch copy, and a test
+  failed for each: 7 of 7. The first run caught 6; the check of the
+  leaves' IDs was written for the seventh.
+- A server that ran the old walks after the new ones, and reported
+  what they still found, reported nothing in a whole trial of the
+  holes phase (below): 40,000 fragments beside more than 50,000
+  held roots.
+- All tests pass, and under the race detector. `TestCrash` seeds
+  1–40 pass, and the short suite 40 times in a row.
+- Each safeguard in the earlier lists was removed again in a scratch
+  copy, and a test failed for each: 49 of the full disk, 28 of the
+  sweep and the allocator, 18 of the chain, 17 of the hold rule, 27
+  of the mark, 13 of entry leaves, 9 of the format, 18 of the
+  extents, 20 of the counters, 51 of navafs.
+- In the same trial, 300 MB written into small holes took 120 to
+  123 s with the change and 201 to 246 s without it.
+
+**Limits.**
+
+- It has run on the mount, on 2 GB: a refused write costs 0.3 to
+  0.5 ms where it cost 4 to 7.5 ("The run with the holes phase").
+  The disk of 8 GB was not run again.
+- navafs still holds every file it has looked up. That costs memory,
+  and the mark a root for each.
+
+### The holes phase and the third reading, as built
+
+Two measurements that "The long run" lacked: a reading of files that
+lie in pieces, and a disk whose free space is in small holes among
+live data. Scripts only. Both have since run on the mount ("The run
+with the holes phase").
+
+**The third reading** (`workloads/run.sh`).
+
+- Before the `read` phase the script now also writes a copy of the
+  tree beside three other writers, as the `writers` phase does
+  (`/beside`), and measures its extents (`beside`).
+- Between stopping the server and starting it anew, the script has
+  the kernel drop the disk file from the machine's memory (`sync`,
+  then `dd iflag=nocache`), so that the phase reads the device. The
+  limit of "The long run", that the disk file was in memory, ends
+  with it. Checked on a file of 64 MB: all its 16,384 pages were in
+  memory before, and none after.
+- The phase reads the tree written alone, the large file, and the
+  tree written beside the others, and saves the statistics after
+  each. The report gives for each reading its speed, the blocks that
+  the cache did not have, and what the store read from the disk. The
+  first and the third are the same files: the difference is what the
+  pieces cost a reader.
+
+**The `holes` phase.**
+
+- Before it, the script fills the disk with copies of the tree
+  written two at once, until a write is refused, and removes one of
+  each two. The blocks of the two lie among each other, so what is
+  freed is in pieces between live blocks. The statistics of this are
+  saved under the name `pairs`.
+- The phase fills the disk again, with one copy at a time, measures
+  the extents of the first (`holes`), and saves the statistics of the
+  full disk before it removes the copies.
+- The report gives the phase its row, and under the table: how much
+  was written where so much had been removed, the free space of the
+  full disk, and what its last pass found in gaps too small to list.
+- The phase is the last. It can leave the store stuck ("The trial of
+  the holes phase", below): the script then notes it, does not ask
+  for the commit that would fail, and goes on to the next leaf size.
+
+**Verified.**
+
+- With `NOMOUNT=1`, in a plain directory: `unpack`, `read` and
+  `holes` pass; the three readings are timed; `holes` is skipped, as
+  `full` is, because it would fill the disk that holds the directory.
+- The loops of `holes`, with a stub in place of tar that fails when
+  the directory has more than six entries: 3 pairs and part of
+  another, then 2 copies and part of another.
+- `report.py` on a copy of the long run with made-up readings and
+  figures for `holes`; and on the three runs of the author's, which
+  print as before.
+- With a stub in place of `rm` that refuses, the script says that
+  the store is stuck and goes on to the next leaf size. On the mount
+  it did so at two leaf sizes.
+
+### The trial of the holes phase
+
+What the `holes` phase does, without a mount: through ninep's client,
+in writes of 10 KB, on a disk of 1 GB, with the source of Go 1.24.5
+as the tree (108 MB in 10,700 files). The disk took four pairs of
+copies and part of a fifth, 990 MB. One copy of each pair was then
+removed, about 495 MB, and the disk filled again. One to seven runs at
+each leaf size; the server has the change to the commit described
+above.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Smallest free block, bytes | 8,288 | 16,480 | 57,440 |
+| Written again, MB | 297 to 303 | 123, 214 | 79 |
+| Of what was removed | 60 % | 25 %, 43 % | 16 % |
+| In gaps too small to list, MB | 193 to 198 | 142, 313 | 418 |
+| Mean fragment written, KB | 8.0 to 8.3 | 14.2, 12.6 | 41.7 |
+| Extents for each file of several leaves | 2.25 to 2.36 | not measured | 2.78 |
+| Runs that left the store stuck | 1 of 7 | 2 of 2 | 0 of 1 |
+
+The figures at 4,096 bytes are of the six runs that did not stick,
+and the extents at 57,344 are of a copy that was not finished.
+
+**What comes back.**
+
+- At leaves of 4,096 bytes, three fifths of the space removed could
+  be written again; at 57,344, a sixth. The rest lay in gaps smaller
+  than the smallest free block, which the sweep does not list: a
+  fifth of the whole disk at the small leaf and two fifths at the
+  large. It stays out of use until the blocks beside it die.
+- The smallest free block grows with the leaf, and the pieces that
+  two writers leave do not: both write 10 KB at a time.
+
+**What writing into holes costs.**
+
+- A fragment fills one hole, so the fragments are small: 8 KB at
+  leaves of 4,096 bytes, where the pairs were written in fragments
+  of megabytes. Each fragment is a write and a sync. The 300 MB took
+  121 s, 2.5 MB a second; the pairs were written at 20 to 27 MB a
+  second.
+- Write amplification stays at 1.02: the header of a fragment is 40
+  bytes.
+- A file of several leaves written into the holes lies in 2.3
+  pieces at leaves of 4,096 bytes, of 13 KB each, with 4 to 128 KB
+  between nine in ten of them. Written alone it is in one.
+
+**The store can stick.** In three of the ten runs it came to refuse
+every write, the removal of a file among them.
+
+- What was seen. The count of free bytes was 0; a commit had found
+  no free block (`CommitWaits`); every write was answered "no space
+  left on device"; a pass found nothing to list. In the runs at
+  16,384 bytes the client then tried to remove every copy, and to
+  make a directory, and both failed the same way; the run at 4,096
+  bytes did not try. Twice the last pass still counted as live more
+  than half the blocks of the copies removed before the disk was
+  filled again.
+- A restart ends it. The server stops with "storage full"; started
+  anew on the same disk it removed the copies and a pass gained
+  610 MB. What had been written and not committed is lost with the
+  restart.
+- The cause, as I read the code; no test shows it yet. A write is
+  let in by a count of bytes: the free bytes, less the uncommitted
+  blocks, less the reserve for a write that makes its file longer.
+  A commit puts fragments into free blocks, and each free block
+  loses its end, which is smaller than the next block, and 40 bytes
+  for a header. "A full disk, as built" says that the count does not
+  allow for them. Among holes of 8 to 17 KB and blocks of 4 to 16 KB
+  that loss is a large part of the room, so the commit of what was
+  let in takes more than was counted, uses up the reserve, and then
+  finds no block. After that nothing can be written, and a removal
+  writes its directory. The uncommitted blocks may come to 64 MB
+  (`Maxuncommitted`); a commit of them that loses a quarter takes
+  the whole reserve of 16 MB. The counts agree with this: in the
+  runs at 4,096 bytes where one refused write waited 43 to 48 s for
+  such a commit, 5 to 7 MB of the reserve were left, and where the
+  commits were many and small, 15 or 16.
+- Why the removed copies stayed live in two runs. The removal was in
+  memory, and a pass frees only what the root table of the last
+  commit no longer names. The root of the root table is the newest
+  block, and a commit writes the blocks in the order in which they
+  were stored, so a commit that runs out of room part of the way
+  never reaches it.
+- When. The commit that the timer forces every 30 s writes the
+  removal while little else is uncommitted, and a run in which it
+  falls well does not stick. With the timer off, the store stuck at
+  16,384 and 57,344 bytes and not at 4,096, one run each. Of twelve
+  runs at 4,096 bytes, with this server and three variants of it,
+  one ended with no free bytes and four with 5 to 7 MB, of a reserve
+  of 16 MB.
+- It is a fault of "A full disk, as built", not of the change to the
+  commit: a server without that change ended two of its three runs
+  with 6 MB of the reserve left. "The room in free blocks, as
+  built" corrects it.
+
+**Limits.**
+
+- It is not the mount: ninep's client, 9P2000, one tree of 108 MB,
+  writes of 10 KB, a disk of 1 GB.
+- Few runs, and what a run does depends on when the timer's commit
+  falls.
+- The disk was half dead when it was filled again, which is the
+  hardest case for a store that does not evacuate, and not a steady
+  state.
+
+### The run with the holes phase
+
+The author ran `PHASES="read full holes" workloads/run.sh` on
+2026-12-12, on the default disk of 2 GB, at the three leaf sizes
+(`navafs-runs/20261212-093359`). The server had the change to the
+commit ("The commit beside held roots, as built") and not yet the
+count of the next part. It is the first run of the third reading and
+of `holes` on the mount.
+
+**A refused write is cheap again.** In `full`, against the second
+run, on the same disk:
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Writes refused, the second run | 23,900 | 13,286 | 15,104 |
+| Each waited, ms | 5.2 | 7.5 | 4.0 |
+| Writes refused, this run | 23,900 | 15,573 | 15,348 |
+| Each waited, ms | 0.50 | 0.28 | 0.37 |
+
+The disk of 8 GB, where a refused write cost 21 to 28 ms, was not run
+again.
+
+**Reading files that lie in pieces.** The tree written alone, the
+file of 230 MB, and the tree written beside three other writers; the
+disk file was dropped from the machine's memory before the phase.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Tree written alone, s | 16.0 | 16.2 | 14.3 |
+| Tree written beside others, s | 18.0 | 16.7 | 15.8 |
+| The file, s | 0.88 | 0.86 | 0.92 |
+| Read from the disk, alone, MB | 224 | 223 | 222 |
+| Read from the disk, beside others, MB | 546 | 485 | 378 |
+| Extents for each long file, beside others | 5.64 | 8.40 | 9.58 |
+
+- The tree in pieces takes 3 to 12 % longer to read, and the store
+  reads 1.7 to 2.4 times the bytes for it. It reads the disk 16 KB
+  at a time (`Dcacheblksz`), and where four writers wrote at once
+  three quarters of such a piece may be the others' blocks.
+- The device does not show. With the disk file in memory, the second
+  run read the tree in 13.5 to 15.3 s. A tree of 10,740 files costs
+  1.5 ms a file whatever the store does, and the file of 230 MB is
+  read at 250 to 270 MB a second.
+- So on this device a reader pays little for one log. Where a read
+  costs more than it does on NVMe, twice the reads would cost more.
+
+**The `holes` phase.** The disk took four pairs of copies and part of
+a fifth; one copy of each pair was removed; it was filled again.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Removed, MB | 893 | 898 | 898 |
+| Written again, MB | 612 | 362 | 173 |
+| Of what was removed | 69 % | 40 % | 19 % |
+| Written again at, MB a second | 2.4 | 4.8 | 7.9 |
+| Mean fragment, KB | 8.5 | 13.7 | 38.6 |
+| In gaps too small to list, MB | 331 | 573 | 726 |
+| The store stuck | yes | yes | no |
+
+- It agrees with the trial. At leaves of 4,096 bytes the trial had
+  60 % written again, at 2.5 MB a second, in fragments of 8.0 to
+  8.3 KB.
+- A sixth of the disk at the small leaf, and a third at the large,
+  ended in gaps too small to list.
+- At 57,344 bytes the copy written into the holes has its long files
+  in 10.1 extents each, of 73 KB: as the copy written beside three
+  writers has them, and not as one written alone, which has 1.03.
+  At the other two sizes the extents could not be measured: the store
+  was stuck.
+
+**The store stuck on the mount**, at 4,096 and at 16,384 bytes.
+
+- Every removal was refused with "no space left on device": 70,524
+  files at the small leaf and 55,533 at the middle one.
+- The server then ended with "storage full", and with it went what
+  it had accepted and not written: 21 MB and 15 MB.
+- The stuck store is slow to say no. The removals took 1,108 s and
+  371 s, 16 ms and 7 ms each: every refusal tried the commit, and
+  one in 23 ran a pass of the collector, 3,060 and 2,517 passes
+  that found nothing.
+- At 57,344 bytes it did not stick. The full disk had 38,920 bytes
+  less than the reserve free.
+
+**Limits.**
+
+- One run, on NVMe, of one tree.
+- The times of `read` include the device, and those of earlier runs
+  do not.
+
+### The room in free blocks, as built
+
+The correction of the stuck store ("The trial of the holes phase",
+"The run with the holes phase"). Committed with this revision of the
+note. **The disk format is now version 4;** a disk of version 3 is
+refused.
+
+**The fault, in the store alone.** `TestFullOfHoles` (`full_test.go`)
+fills a disk of 2 MB with files written in turn, removes every second
+one, and fills the disk again with files of another size. Before the
+change the commit of what had been let in found no free block with
+blocks still to write, and the store then refused to take a name
+away. That is the cause as the trial read it: a write was let in by
+the bytes in the free blocks, and a commit cannot use all of them.
+
+**The change.**
+
+- **What a free block is sure to hold.** A commit writes one
+  fragment into a free block, and goes on to the next free block
+  when the fragment does not hold the next block; in the last free
+  block the fragment also leaves room for the header of the one to
+  come. So the blocks put into a free block take all of it but two
+  fragment headers and less than the space of the largest block the
+  store writes: all but the smallest free block, 8,288 to 57,440
+  bytes at the three leaf sizes. Blocks whose space comes to no more
+  than the bytes of the free blocks, less that much for each, find
+  room, whatever their sizes.
+- **A write is let in for that room.** `StoreBlocks` checks the
+  blocks of a write, with those not yet committed, against the room
+  so counted, less the reserve if the write makes its file longer.
+  What is let in can therefore be committed, and the reserve is room
+  that a commit can use.
+- **The count is taken anew** after every commit and every pass, as
+  before, from the free blocks as they then are. So the caution
+  bears on the blocks that wait for a commit and not on the disk: a
+  writer on a disk of holes is let in for less at a time, commits
+  when it is refused, and goes on. When a pass joins free blocks
+  the room rises by more than the bytes it frees.
+- **The record of a free list** in the segment header now holds the
+  number of free blocks on the list, in four bytes that were
+  reserved. The count needs it for the segments whose lists the
+  allocator has not read. Hence the new version.
+- **While a commit writes,** its blocks and the header of their
+  fragment are out of both counts, and the allocator leaves out the
+  place of a fragment that is allocated and not yet written. A pass
+  that ends meanwhile counts no room twice.
+- **`Space`,** and so statfs. `Free` is the bytes in free blocks,
+  as before. `Avail` is the room that longer files may use: less
+  than `Free` less the reserve by one smallest free block for each
+  free block. On an empty disk of 2 GB that is 1 MB at leaves of
+  4,096 bytes and 7 MB at 57,344.
+
+**Cost.** Nothing new in a read or a write: the two comparisons of a
+write are against another number. Four bytes of memory for each
+segment.
+
+**The trial again,** with the change: the sequence of "The trial of
+the holes phase", one run at each leaf size, on a disk of 1 GB.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Written again, MB | 294 | 194 | 60 |
+| Before the change, MB | 297 to 303 | 123, 214 | 79 |
+| Free on the full disk, MB | 30 | 35 | 47 |
+| In gaps too small to list, MB | 187 | 283 | 407 |
+| Mean fragment written, KB | 8.2 | 13.4 | 46.1 |
+| Extents for each file of several leaves | 2.39 | 3.02 | 2.51 |
+| The store stuck | no | no | no |
+
+- At each leaf size the full disk then gave up every copy and took
+  a new one, and the server ended without an error. Before the
+  change both runs at 16,384 bytes stuck, and one of seven at 4,096.
+- What the count costs. The full disk keeps 14 to 31 MB free beyond
+  the reserve of 16: room that the store will not promise. At 57,344
+  bytes a quarter less is written again; at 4,096 bytes the same as
+  before.
+- The space of the copies removed last is not reported free until a
+  pass finds it, and a pass begins when room is short or a write is
+  refused. That is as it was.
+
+**A smaller index node.** At leaves of 4,096 bytes the smallest free
+block is 8,288 bytes, because navafs lets an index node be 8,192
+(`Maxblocksz`). One run more at that leaf size, with a server changed
+for the trial alone so that an index node is no larger than a leaf,
+and the smallest free block 4,192 bytes:
+
+| Index node, bytes | 8,192 | 4,096 |
+|---|---|---|
+| Written again, MB | 294 | 366 |
+| Of what was removed | 59 % | 74 % |
+| In gaps too small to list, MB | 187 | 122 |
+| Mean fragment written, KB | 8.2 | 5.7 |
+| Written again in, s | 104 | 186 |
+| Extents for each file of several leaves | 2.39 | 3.10 |
+
+A quarter more comes back, in smaller pieces and more slowly. The
+choice is the author's; nothing in the tree is changed for it.
+
+**Limits.**
+
+- The room is a lower bound, and a low one where the free blocks are
+  near the smallest size: one of exactly that size counts for
+  nothing, though it holds a block. A disk whose free blocks are all
+  small is full for longer files while megabytes lie in them. What
+  that leaves unused is in the table above.
+- The bound takes the largest block that the store may write. One
+  that took the largest block among those waiting for a commit would
+  be tighter only while no large block waits, and a file as long as
+  a leaf has one. Not built.
+- The trial is of one tree, through ninep's client. The run on the
+  mount is in the next part.
+- A crash can tear the header of a free block that a sweep or a
+  `Close` was writing. The list then ends there, and its record
+  promises more than it holds, by what the list lost: one segment's
+  list at the most. The count is right again when the allocator
+  takes the segment or a pass sweeps it. Until then the reserve
+  stands for it. The bytes counted free had the same fault before.
+- A commit can still find no free block while a pass holds the
+  segments that it sweeps. It waits for the pass, as before.
+- A disk of version 3 does not open. The store has no tool to
+  convert one.
+
+**Verified.**
+
+- `full_test.go`. `TestFullOfHoles`, above, with six seeds: what is
+  let in is committed, the full disk has no room for longer files,
+  it gives up names, takes a file in the room that makes, and has it
+  all after a restart. With the count of bytes it fails: after 842 KB
+  were let in where 846 KB had been removed, a commit finds the disk
+  full. `TestRoomOfFreeBlocks`: the allocator's count for
+  lists of large and of small free blocks, with a fragment allocated
+  and then written, after a release, and for a store whose smallest
+  free block is larger than a list's. `TestRoomDuringCommit` now
+  also checks that both counts are less by the blocks and the header
+  while a commit writes. `TestSpace` checks `Avail` against the
+  room.
+- `TestCommitFull` and `TestCommitWaitsForPass` are of a commit that
+  finds no free block. The store no longer lets in a file that
+  brings one about, so each test lets its file in by setting the
+  count.
+- `sweep_test.go`: the check of the free lists, which the crash test
+  runs after every crash, compares the count in each record with
+  the allocator's, and with the list where no crash came between.
+  navafs: two checks of statfs allow for the room.
+- Each part of the change was removed in a scratch copy, and a test
+  failed for each: 21 of 21. The first run caught 14; three removals
+  did not compile, and four were missed. The tests of the fragment
+  being written, of a release, and of the larger smallest block were
+  written for those.
+- Two faults of the tests that the change brought out. One of the 49
+  removals of "A full disk, as built", the count after a commit, was
+  no longer caught: a commit now takes the header of its fragment
+  off the counts, which leaves them right without the new count
+  where it loses nothing else. `TestFullOfHoles` now compares the
+  counts with the allocator's after a commit through many holes.
+  And `TestFullStore` took a disk that was full for the file `fill`
+  could not write to be full for one byte more. A pass that joins
+  free blocks adds to the room they are sure to have, and the test
+  failed in 6 of 400 runs, and in 10 of 30 under the race detector.
+  It now fills what room is left with small files first; 1,000 runs
+  pass, and 60 under the race detector.
+- All tests pass, and under the race detector. `TestCrash` seeds
+  1–40 pass, the short suite 40 times in a row, and the tests of a
+  full disk 300 times in a row.
+- Each safeguard in the earlier lists was removed again in a scratch
+  copy, and a test failed for each: 7 of the commit beside held
+  roots, 49 of the full disk, 28 of the sweep and the allocator, 18
+  of the chain, 17 of the hold rule, 27 of the mark, 13 of entry
+  leaves, 9 of the format, 18 of the extents, 20 of the counters, 51
+  of navafs. Ten of them were rewritten for the new text of the code.
+  The lists were run twice: in the first run `TestFullStore` could
+  fail by chance and count as a catch.
+
+### The run of the corrected store
+
+The author ran `PHASES="full holes" workloads/run.sh` on 2026-12-12,
+on the default disk of 2 GB, at the three leaf sizes
+(`navafs-runs/20261212-145933`). The server had the count of "The
+room in free blocks, as built", and its disks were of version 4. It
+is the first run of that change on the mount.
+
+**The store did not stick.** At each leaf size the full disk gave up
+every copy without a refusal, and the server ended without an error.
+
+**The `holes` phase.**
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Removed, MB | 1,003 | 1,009 | 1,007 |
+| Written again, MB | 603 | 394 | 161 |
+| Of what was removed | 60 % | 39 % | 16 % |
+| The run before | 69 % | 40 % | 19 % |
+| Written again at, MB a second | 2.6 | 5.9 | 8.5 |
+| Mean fragment, KB | 8.0 | 15.0 | 38.3 |
+| In gaps too small to list, MB | 386 | 600 | 825 |
+| Free on the full disk, MB | 32 | 31 | 39 |
+| Extents for each long file | 3.25 | 5.08 | 11.25 |
+| The store stuck | no | no | no |
+
+- More was removed than in the run before, because the disk held
+  less: that run kept the tree of its `read` phase, 222 MB, through
+  the phases that followed.
+- Of what was removed, 1 to 9 points less came back. The full disk
+  keeps 15 to 23 MB free beyond the reserve of 16, room that the
+  store will not promise. The figures of the run before, at the two
+  sizes where it stuck, count the reserve, which that store spent,
+  and the 21 MB and 15 MB that it accepted and never wrote.
+- The extents of the copy written into the holes are measured at
+  the two smaller sizes for the first time on the mount: its long
+  files lie in 3.25 and 5.08 extents, of 19 KB and 33 KB. At 57,344
+  bytes they lie in 11.25, of 73 KB, as before; that copy is a part
+  of the tree, 3,326 files.
+- The writers now wait for commits. At 4,096 bytes the writes of the
+  second filling waited 76 s of its 232 s, against 9 s in the run
+  before: a write that is refused commits what waits, and a commit
+  into holes of 8 KB is slow. The filling took no longer; it took
+  252 s before. At the other two sizes the writes waited 9 s and
+  5 s, against 11 s and 4 s.
+- A fifth of the disk at the small leaf, and two fifths at the
+  large, ended in gaps too small to list.
+
+**A refused write in `full`** cost more than in the run before. The
+count is not the cause.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Writes refused | 11,961 | 11,971 | 12,089 |
+| Each waited, ms | 1.51 | 0.80 | 0.69 |
+| The run before, ms | 0.50 | 0.28 | 0.37 |
+| Passes of the collector | 60 | 67 | 82 |
+| The run before | 37 | 18 | 38 |
+
+- The waiting is the passes: the writes waited 18.1, 9.6 and 8.4 s,
+  and the passes took 19.2, 9.8 and 8.4 s. A refused write costs
+  what the passes cost, divided among the refusals, and tar's
+  refusals number as many as the files left in its tree when the
+  disk fills.
+- A trial of the `full` sequence, through ninep's client, on a disk
+  of 1 GB, with the server of each run as the script built it
+  (`bin` in each run's directory) and a client that goes on after a
+  refused file as tar does. With the count of bytes and with the
+  new count the passes are as many, and the waiting as long:
+
+  | Leaf, bytes | 4,096 | 4,096 | 57,344 | 57,344 |
+  |---|---|---|---|---|
+  | Count | bytes | room | bytes | room |
+  | First filling: passes | 38 | 36 | 34 | 35 |
+  | They gained, MB | 0 | 0 | 0 | 0 |
+  | Writes refused | 2,977 | 2,978 | 2,046 | 2,074 |
+  | The writes waited, s | 8.0 | 7.5 | 2.9 | 3.1 |
+  | Second filling: passes | 13 | 12 | 35 | 34 |
+  | They gained, MB | 485 | 485 | 490 | 490 |
+
+- The passes of a first filling gain nothing: nothing has been
+  removed. As the code reads, the store runs each because a root on
+  the disk was let go since the pass before; a file made on the full
+  disk replaces the root of its directory. What that frees is a few
+  blocks of a directory, in gaps too small to list. Each such pass
+  marks the whole disk: 0.32 s at leaves of 4,096 bytes on 2 GB,
+  0.10 s at 57,344.
+- Why the run before had fewer passes is not tested. Its `full`
+  began on a disk from which `read` had removed a file of 230 MB
+  and what four writers wrote, so that its first filling was into
+  freed space, as a second filling is.
+
+**Limits.**
+
+- One run, on NVMe, of one tree.
+- The two runs differ in what the disk held as well as in the
+  count, so that their figures compare only roughly. The trial
+  compares the counts alone, and not through the mount.
 
 ## 6. The cleaner
 
@@ -2209,9 +3274,50 @@ needs. Nothing requires it now.
   with a sync at each commit has a write amplification of 7.06 at
   leaves of 57,344 bytes, 3.21 at 16,384 and 1.96 at 4,096; files
   written whole are at 1.01 at every size. What a small leaf costs
-  elsewhere is known only in part: more index nodes, and more blocks
-  for the mark to list. The leaf size to choose is open.
+  elsewhere, measured on a full disk of 8 GB (section 5, "The long
+  run"): a pass of the collector takes 1.25 s at 4,096 bytes and
+  0.40 s at 57,344, and its lists 11.8 MB and 3.9 MB; a reader pays
+  nothing that shows. The leaf size to choose is open.
 - **Read locality** under hole reuse, on hard disks above all.
+  Measured in part (section 5, "The second run" and "The long run"):
+  files written into freed space are in 1.00 to 1.48 pieces on a
+  disk of 2 GB and in 1.00 to 1.05 on one of 8 GB, a few of them
+  with the pieces far apart. Both disks were freed a whole copy of
+  the tree at a time. The `holes` phase makes a disk whose free
+  space is in small holes among live data: on the mount, at leaves
+  of 57,344 bytes, a file written into the holes lay in 10 pieces,
+  as one written beside three other writers does (section 5, "The
+  run with the holes phase"). What the pieces cost a reader is
+  measured on NVMe only: the tree written beside other writers
+  takes 3 to 12 % longer to read than the tree written alone, for
+  twice the bytes read from the disk.
+- **A full disk whose free space is in small holes** (section 5,
+  "The trial of the holes phase", "The run with the holes phase").
+  The store came to refuse every write, a removal among them, until
+  it restarted. That is corrected: a write is let in only for room
+  that the free blocks are sure to have ("The room in free blocks,
+  as built"), and on the mount the corrected store did not stick
+  ("The run of the corrected store"). What stays open: of the space removed,
+  60 % came back at leaves of 4,096 bytes and 16 % at 57,344; the
+  rest waits in gaps too small to list until its neighbours die, a
+  fifth to two fifths of the disk. That is the case for evacuation
+  (section 7),
+  or for a smaller free block. At leaves of 4,096 bytes the
+  smallest free block is 8,288 bytes, because navafs lets an index
+  node be 8,192; in one trial with index nodes of 4,096 bytes a
+  quarter more of the space removed was written again ("The room in
+  free blocks, as built").
+- **The cost of a refused write.** On a full disk of 8 GB each
+  write that was refused took 21 to 28 ms, against 4 to 7 ms on
+  2 GB (section 5, "The long run"). The cause was the commit, which
+  visited every held root; it no longer does ("The commit beside
+  held roots, as built"). On the mount, on 2 GB, a refused write
+  now takes 0.3 to 1.5 ms ("The run with the holes phase", "The run
+  of the corrected store"). What is left is passes of the
+  collector: in the last run one refused write in 150 to 220 ran a
+  pass, and on a disk that filled with nothing removed those passes
+  gain nothing. A pass marks the whole disk, so this cost grows
+  with the disk as well. The disk of 8 GB is not measured again.
 - **The checkpoint** of step 2 is undesigned. It must hold the format
   version, the named roots, each log's tip, the commit number and the
   free-extent map.
@@ -2264,9 +3370,14 @@ bytes written, and the time of a mark.
 The workloads before the mount could not test the several-logs design.
 They had one large file, or files written whole and one at a time. That
 design needs traces with concurrent writers. The `writers` phase of
-`workloads/` has four writers at once. It gives what they cost in bytes
-written (section 5, "The whole run"), not how their files lie on the
-disk, which is what several logs would change.
+`workloads/` has four writers at once. The whole run gives what they
+cost in bytes written (section 5), not how their files lie on the
+disk, which is what several logs would change. The extents of files
+tell that (section 5, "The second run"): with one log, a file of
+several leaves written beside other writers is in 6 to 10 pieces,
+each of one write or one leaf. The gaps between the pieces tell what
+cut them (section 5, "The long run"): at leaves of 4,096 bytes, the
+other writers' data in 96 of 100.
 
 ## 10. Next steps
 
@@ -2279,8 +3390,10 @@ author on 2026-12-09.
    cost more than any cleaner (section 6). **Done (section 5, "The
    whole run"): seven phases at three leaf sizes, on a disk of 2 GB.
    The leaf size is the largest cost found: SQLite's write
-   amplification is 7.06 at 57 KB and 1.96 at 4 KB. The extents of
-   files were not measured.**
+   amplification is 7.06 at 57 KB and 1.96 at 4 KB. A second run
+   measured the extents of files and read the tree back (section 5,
+   "The second run"), and a third, on 8 GB, the gaps between the
+   extents and what a reading reads ("The long run").**
 2. Design the format in one piece, since each change breaks old disks:
    the ID format of section 7, 8-byte block alignment, the entry leaves
    of section 7, a commit number in the block header, and a format
@@ -2305,8 +3418,16 @@ author on 2026-12-09.
    **Built (section 5)**, but for the commit record, which only
    commits across several logs need.
 5. Build hole reuse with one log. Measure at steady state on flash.
-   **Built (section 5). Measured through the mount on a file of
-   2 GB (section 5, "The whole run"), which is not a steady state.**
+   **Built (section 5). Measured through the mount on files of
+   2 GB and 8 GB (section 5, "The whole run", "The long run").
+   Neither is a steady state: the workloads free a whole copy of the
+   tree at a time, and no disk came to have its free space in small
+   holes. The `holes` phase makes such a disk, and has run on the
+   mount ("The run with the holes phase"): a fifth to two thirds of
+   what was removed could be written again, slowly, and the store
+   stuck. With the correction ("The room in free blocks, as built")
+   it did not stick ("The run of the corrected store"), and a sixth
+   to three fifths was written again.**
 6. Decide, from those measurements, whether to build several logs and
    how much of evacuation.
 

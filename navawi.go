@@ -220,8 +220,12 @@ type Space struct {
 	// a pass finds it.
 	Free	uint64
 
-	// Avail is the part of Free that a write which makes its file
-	// longer may use: Free less the reserve.
+	// Avail is what a write that makes its file longer may use: the
+	// room that the free blocks are sure to have for blocks, less the
+	// blocks that are not committed, less the reserve. It is smaller
+	// than Free less the reserve by what a commit may lose of the
+	// free blocks: little where they are large, and most of Free
+	// where they are small holes among live data.
 	Avail	uint64
 }
 
@@ -242,9 +246,9 @@ func (s *Store) Space() (Space, error) {
 
 	sp := Space{Total: s.sm.bodyBytes()}
 	bc.Lock()
-	sp.Free = bc.room()
-	if sp.Free > bc.reserve {
-		sp.Avail = sp.Free - bc.reserve
+	sp.Free = bc.free - min(bc.free, uint64(bc.ucsize))
+	if room := bc.room(); room > bc.reserve {
+		sp.Avail = room - bc.reserve
 	}
 	bc.Unlock()
 	return sp, nil
@@ -262,7 +266,7 @@ func (s *Store) countFree() error {
 	}
 
 	s.bc.Lock()
-	s.bc.free, s.bc.freeKnown = s.sm.freeBytes()
+	s.bc.free, s.bc.usable, s.bc.freeKnown = s.sm.freeBytes()
 	s.bc.Unlock()
 	return nil
 }

@@ -5,12 +5,19 @@ navafs with the Linux kernel's 9P client, drive it with real programs
 at several leaf sizes, and collect the figures on which the open
 thresholds wait.
 
-The whole of it has run on the author's mount: seven phases at leaves
-of 4,096, 16,384 and 57,344 bytes, with `cache=none`, in about 19
-minutes for each leaf size (`docs/forward.md`, section 5, "The whole
-run"). `sqlite` fails with `cache=mmap` and `cache=loose` ("What to look
-out for", below). The mount options are composed from the kernel's
-documentation of them, `Documentation/filesystems/9p.rst`.
+All nine phases have run on the author's mount, at leaves of 4,096,
+16,384 and 57,344 bytes, with `cache=none`: in 17 to 20 minutes for
+each leaf size on a disk of 2 GB, and in 70 minutes on one of 8 GB
+with `ROUNDS=40` and `COMMITS=1000` (`docs/forward.md`, section 5,
+"The whole run", "The second run" and "The long run"). `read`, `full`
+and `holes` ran by themselves in 12 to 33 minutes a leaf size ("The
+run with the holes phase"); that run left the store stuck at two leaf
+sizes. The store has since been changed to prevent it, and `full` and
+`holes` then ran in 9 to 14 minutes a leaf size without sticking
+("The run of the corrected store"). `sqlite` fails with `cache=mmap`
+and `cache=loose` ("What to look out for", below). The mount options
+are composed from the kernel's documentation of them,
+`Documentation/filesystems/9p.rst`.
 
 ## What it needs
 
@@ -32,7 +39,21 @@ python3 workloads/report.py navafs-runs/<date>
 
 For each leaf size the script formats a disk file, starts navafs on it,
 mounts it, runs the phases, and saves the server's statistics after
-each. It then unmounts, stops the server, and removes the disk file.
+each. Some phases also ask the server how the files they wrote lie on
+the disk (`/navafs/extents?path=...`), before they remove them; a
+measurement that fails is reported and left out, and the run goes
+on. Before the `read` phase the script copies the packed tree onto
+the mount as one large file, writes a copy of the tree beside three
+other writers, unmounts, has the kernel drop the disk file from the
+machine's memory (`dd iflag=nocache`), and starts navafs anew, so that
+the phase reads from the device with nothing in the server's caches.
+The phase removes the large file and the copy when it has read them.
+Before the `holes` phase the script fills the disk with copies of the
+tree written two at once and removes one of each two; the statistics
+of that are saved under the name `pairs`. `holes` is the last phase
+because it has left the store stuck ("What to look out for", below).
+At the end the script unmounts, stops the server, and removes the disk
+file.
 
 What it runs to mount, with the defaults:
 
@@ -70,10 +91,12 @@ to mean anything, give `REPO` a repository with years of history.
 | `unpack` | Unpacks the source tree | Many small files written once |
 | `build` | Compiles Go's standard library with the copy's toolchain, its build cache on the mount | A build: reads, and small files written once |
 | `git` | Clones `REPO`, checks out its commits oldest first, runs `git fsck` | Years of creations, rewrites and removals |
+| `read` | Reads back, from a server just started: the tree written alone, file by file; the packed tree, a file of some 240 MB, in one piece; and a copy of the tree written beside three other writers, file by file | What reading costs at each leaf size, and what a file in pieces costs its reader |
 | `sqlite` | 2,000 transactions of inserts and 2,000 of updates, each synced | Small writes in place, each made durable |
 | `churn` | Unpacks the tree `ROUNDS` times, removing each copy when the next is in place | Reuse of freed space; passes of the collector |
 | `writers` | Two unpacks, the database, and a loop of copies and removals, at once | Several writers |
 | `full` | Fills the disk until a write is refused, removes half, fills it again | What is refused, who waits, and for how long |
+| `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data | Reuse of space that no whole segment gives back; what the collector cannot list |
 
 `sqlite.py` uses a rollback journal. `JOURNAL=wal` picks the
 write-ahead log, which maps a file shared and writable and so needs a
@@ -82,15 +105,66 @@ cache mode that allows it.
 ## What the report shows
 
 `report.py` prints, for each leaf size, a row for each phase with the
-figures named at the top of the script, and then the write
-amplification of each phase side by side for the leaf sizes.
+figures named at the top of the script; how the files lie on the
+disk, and how far apart their pieces are; and each reading of the
+`read` phase, with its speed, the blocks that the store's cache did
+not have, and what the store read from the disk for them. It ends
+with the write amplification, the mean extent and the figures of
+reading side by side for the leaf sizes.
+
+The extents are measured of the same tree in six places: unpacked
+alone on an empty disk (`unpack`), into space that the collector freed
+(`churn`), beside three other writers (`writers-a`, `writers-b`, and
+`beside`, the copy that the `read` phase reads), on a disk filled once
+already (`full`), and into the pieces that `pairs` left (`holes`). The
+others are the build
+cache, which several compilers write at once (`build`), the repository
+(`git`), the database (`sqlite`, `writers-db`), and the copy made
+beside the other writers (`writers-copy`). An extent is a run of a
+file's leaves, in the file's order, with nothing between them but
+index nodes of the same file; it never crosses from one fragment into
+the next. If every file lay in one piece the mean extent would be the
+mean file.
+
+A count of extents does not say what ended them. The table "next
+extent" does: for each extent that another of its file follows, how
+many bytes lie between the two. The header of a fragment alone is 40
+bytes, in the column `< 64 B`; a commit made while the file was being
+written adds the blocks of the directories it wrote; another writer's
+data is as large as that writer's writes; and `back` is a next extent
+that lies before, as when a leaf is rewritten or a hole is filled. The
+large file of the `read` phase (`big`), written alone, shows what the
+ends of fragments look like.
 
 How they bear on what is open:
 
 - **The leaf size.** Write amplification in `sqlite` and `git`
   against the leaf size shows what rewriting a whole leaf for a small
   change costs. The index and entry shares show what the tree itself
-  costs.
+  costs. The `read` phase shows what the leaf size costs a reader.
+  The script has the kernel drop the disk file from memory before the
+  phase, so the times include the device that holds the file.
+- **Several logs.** The mean extent of `writers-a` and `writers-b`
+  against that of `unpack` shows how far writers at once break up
+  each other's files. Several logs would prevent the breaks with
+  another writer's data between, not those that a commit makes: the
+  gaps tell the two apart. The readings `tree` and `beside` are of
+  the same files, written alone and beside other writers: the
+  difference is what the pieces cost a reader.
+- **Reuse of freed space.** The mean extent of `churn` and `full`
+  against that of `unpack` shows what writing into holes does to
+  the files. Those two phases free whole copies of the tree, and so
+  whole segments. `holes` frees one of each two copies whose blocks
+  lie among each other, and the line `holes:` under the table tells
+  how much could be written where so much was removed. The rest waits
+  for neighbours to die, or for evacuation.
+- **The smallest free block.** The same line gives the megabytes
+  that the last pass on the full disk found in gaps too small to
+  list; the line for the last pass of the run gives the same after
+  `full`. The megabytes that the full disk still had free, beyond
+  the reserve, are what the store would not promise: a write is let
+  in only for room that the free blocks are sure to have, and each
+  is counted for one smallest free block less than its size.
 - **The reserve.** In `full`, refusals of writes that do not lengthen
   a file would show a reserve too small. The script does not tell them
   from refusals of longer files: look at what failed in its output.
@@ -99,8 +173,6 @@ How they bear on what is open:
   writes that had to look for room themselves, and for how long. Many
   waits beside few background passes say the mark is too low.
   `NAVAFS_FLAGS="-lowwater N"` varies it.
-- **The smallest free block.** The line for the last pass gives the
-  megabytes in gaps too small to list.
 - **The mark.** The same line gives its time, its reads, the memory
   of its lists, and the lists it dropped.
 
@@ -111,7 +183,8 @@ settings, the space, the store's counters (`Counters` in
 
 ## What to look out for
 
-The first two items are what the runs showed. The rest are guesses.
+The first two items are what the runs showed, and the third what a
+trial without the mount showed. The rest are guesses.
 
 - **Ownership.** navafs checks no permissions, but the kernel checks
   the owner and mode that navafs reports, and navafs makes a file the
@@ -139,6 +212,19 @@ The first two items are what the runs showed. The rest are guesses.
   two modes on such a kernel. `cache=loose` failed as well, but its
   output was overwritten by the next run, so that it failed in the
   same way is an assumption.
+- **A stuck store.** On a full disk whose free space is in small
+  holes the store came to refuse every write, the removal of a file
+  among them, until it started anew: at two of three leaf sizes on
+  the mount (`docs/forward.md`, section 5, "The run with the holes
+  phase"). The `holes` phase makes such a disk. The store now lets a
+  write in only for room that the free blocks are sure to have ("The
+  room in free blocks, as built"), and did not stick at any leaf
+  size when the phase ran again ("The run of the corrected store").
+  If the phase cannot remove its copies all the same, the script
+  says so, makes the file `stuck` beside the statistics, does not
+  ask for the commit that would fail, and goes on to the next leaf
+  size; the report says that the store was stuck. A phase put after
+  `holes` in `PHASES` would then fail.
 - **The message size.** No write that the store sees is larger than
   the client's `msize`. The options that the script used are saved in
   `mount-options` beside the statistics.

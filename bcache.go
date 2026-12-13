@@ -125,6 +125,7 @@ type BlockCache struct {
 	maxucsize	uint32
 	cache		map[uint64] *Block
 	ucache		map[uint64] uint64	// mapping between uncommitted id that can still be used and the commited one
+	ucpending	[]uint64	// the IDs in ucache that removeUncommitted has yet to drop, or to find held
 	lru, mru	*Block
 	nullblk		*Block
 
@@ -141,9 +142,10 @@ type BlockCache struct {
 
 	// The room on the disk, by which a write is let in or refused.
 	// free is the bytes in free blocks as of the last commit or pass of
-	// the collector, and is not known until the first write after a
-	// mount, which counts them. reserve is the part of it that a write
-	// which makes its
+	// the collector, and usable is the room that they are sure to have
+	// for blocks (SegmentManager.freeBytes). Neither is known until the
+	// first write after a mount, which counts them. reserve is the part
+	// of usable that a write which makes its
 	// file longer must leave. garbage tells that a pass may find space
 	// that the last one did not. Since that pass began, a root that is
 	// on the disk was let go; or a commit dropped an uncommitted block
@@ -151,6 +153,7 @@ type BlockCache struct {
 	// name it; or the root table of the last commit changed; or the
 	// allocator went on to another segment.
 	free		uint64
+	usable		uint64
 	freeKnown	bool
 	reserve		uint64
 	garbage		bool
@@ -336,7 +339,7 @@ func (bc *BlockCache) commitproc() {
 				bc.commitdone.Broadcast()
 			}
 
-			bc.free, bc.freeKnown = bc.sm.freeBytes()
+			bc.free, bc.usable, bc.freeKnown = bc.sm.freeBytes()
 			if bc.sm.tipSegment() != seg {
 				bc.garbage = true
 			}
@@ -392,16 +395,15 @@ type blockReader interface {
 	ReadAll(offset uint64, count uint32) ([]byte, error)
 }
 
-// readBlock reads through r the committed block that id names and checks
-// that what the disk holds there is that block: its header agrees with
-// the ID, and its checksum with its content.
-func readBlock(r blockReader, id uint64, b *Block) error {
-	debug("readBlock id %x\n", id)
+// readHeader reads through r the header of the committed block that id
+// names and checks that it agrees with the ID. It returns the length of
+// the block's data, the block's type, and the checksum that the header
+// records.
+func readHeader(r blockReader, id uint64) (length, blktype uint16, csum uint32, err error) {
 	offset := idOffset(id)
-	b.Offset = id
 	hdr, err := r.ReadAll(offset, BTHeaderSize)
 	if err!=nil {
-		return err
+		return 0, 0, 0, err
 	}
 
 //	debug("BlockCache.readBlock: offset %v header %v\n", offset, hdr)
@@ -409,16 +411,33 @@ func readBlock(r blockReader, id uint64, b *Block) error {
 	if magic != BTMagic {
 //		var str *string
 //		*str = "boo"
-		return errors.New(fmt.Sprintf("invalid block header: offset %d %x instead of %x", offset, magic, BTMagic))
+		return 0, 0, 0, errors.New(fmt.Sprintf("invalid block header: offset %d %x instead of %x", offset, magic, BTMagic))
 	}
 
-	b.Length, p = gint16(p)
-	b.blktype, p = gint16(p)
-	csum, _ := gint32(p)
-	if blockID(offset, b.blktype) != id {
-		return errors.New(fmt.Sprintf("the block at offset %d, of type %x, is not the block of ID %#x", offset, b.blktype, id))
+	length, p = gint16(p)
+	blktype, p = gint16(p)
+	csum, _ = gint32(p)
+	if blockID(offset, blktype) != id {
+		return 0, 0, 0, errors.New(fmt.Sprintf("the block at offset %d, of type %x, is not the block of ID %#x", offset, blktype, id))
 	}
 
+	return length, blktype, csum, nil
+}
+
+// readBlock reads through r the committed block that id names and checks
+// that what the disk holds there is that block: its header agrees with
+// the ID, and its checksum with its content.
+func readBlock(r blockReader, id uint64, b *Block) error {
+	debug("readBlock id %x\n", id)
+	offset := idOffset(id)
+	b.Offset = id
+	length, blktype, csum, err := readHeader(r, id)
+	if err!=nil {
+		return err
+	}
+
+	b.Length = length
+	b.blktype = blktype
 	b.raw, err = r.ReadAll(offset, uint32(b.Length) + BTHeaderSize)
 	if err!=nil {
 		return err
@@ -657,10 +676,11 @@ func (bc *BlockCache) Store(b *Block, live bool, blkref []uint64) error {
 
 // Store all blocks from the array atomically, making the root ones live.
 // The blocks are those of one Write. StoreBlocks stores none of them, and
-// returns ErrFull, if the disk has no room for them with the blocks
-// already stored and not committed. If grows is set, the Write makes its
-// file longer, and must also leave the reserve. It returns errFreeUnknown,
-// and stores nothing, if the free space has not been counted.
+// returns ErrFull, if the disk is not sure to have room for them with the
+// blocks already stored and not committed. If grows is set, the Write
+// makes its file longer, and must also leave the reserve. It returns
+// errFreeUnknown, and stores nothing, if the free space has not been
+// counted.
 func (bc *BlockCache) StoreBlocks(bs []*Block, grows bool) error {
 	bc.Lock()
 	defer bc.Unlock()
@@ -681,7 +701,7 @@ func (bc *BlockCache) StoreBlocks(bs []*Block, grows bool) error {
 		need += bc.reserve
 	}
 
-	if bc.free < need {
+	if bc.usable < need {
 		return ErrFull
 	}
 
@@ -698,11 +718,12 @@ func (bc *BlockCache) StoreBlocks(bs []*Block, grows bool) error {
 
 // Commit returns when the block with the specified ID, if it is live, is
 // durable. It commits every uncommitted block.
-// room returns the free bytes less the blocks that are not committed.
+// room returns the room that the free blocks are sure to have, less the
+// blocks that are not committed.
 // called with bc locked
 func (bc *BlockCache) room() uint64 {
-	if n := uint64(bc.ucsize); bc.free > n {
-		return bc.free - n
+	if n := uint64(bc.ucsize); bc.usable > n {
+		return bc.usable - n
 	}
 
 	return 0
@@ -728,7 +749,7 @@ func (bc *BlockCache) passEnded(err error) {
 	if err!=nil {
 		bc.garbage = true
 	} else {
-		bc.free, bc.freeKnown = bc.sm.freeBytes()
+		bc.free, bc.usable, bc.freeKnown = bc.sm.freeBytes()
 	}
 
 	if bc.freeKnown {
@@ -802,8 +823,16 @@ func (bc *BlockCache) checkCommit() {
 // called with bc lock held
 func (bc *BlockCache) gc() error {
 	// mark
-	for offset, _ := range bc.liveblocks {
-		b := bc.cache[offset]
+	// The held roots that are not committed are in the list of
+	// uncommitted blocks, and a mark from a committed root marks
+	// nothing. The list is walked, and not the held roots: a caller may
+	// hold one for every file it knows, and a commit must not cost a
+	// visit to each.
+	for b := bc.ucfirst; b != nil; b = b.ucnext {
+		if bc.liveblocks[b.Offset]==0 {
+			continue
+		}
+
 //		debug("BlockCache.gc live block %p\n", b)
 		err := bc.mark(b)
 		if err!=nil {
@@ -936,13 +965,31 @@ func (bc *BlockCache) commitIDs(data []byte, esize int) bool {
 	return true
 }
 
+// removeUncommitted drops the uncommitted IDs below c1 that nobody holds:
+// no block that is yet to be committed can name one. It looks only at
+// ucpending, which has every ID in ucache that is not held: the IDs of
+// the blocks committed since it last ran, those that it kept then for
+// being at or above c1, and those let go since. An ID that it finds held
+// leaves ucpending until RemoveLiveBlock returns it, so that a commit
+// does not visit every root that is held. c1 can be lower than it was
+// the last time, because a new block may name an old ID that is held.
+// An ID that is let go before removeUncommitted has found it held is in
+// ucpending twice, which does no harm.
 // called with bc lock held
 func (bc *BlockCache) removeUncommitted(c1 uint64) {
-	for offset, _ := range bc.ucache {
-		if offset < c1 && bc.liveblocks[offset]==0 {
-			delete(bc.ucache, offset)
+	n := 0
+	for _, id := range bc.ucpending {
+		switch {
+		case bc.liveblocks[id]!=0:
+		case id < c1:
+			delete(bc.ucache, id)
+		default:
+			bc.ucpending[n] = id
+			n++
 		}
 	}
+
+	bc.ucpending = bc.ucpending[0:n]
 }
 
 // if force is true, commit all blocks that are in the uncommitted list
@@ -1018,6 +1065,7 @@ again:
 		}
 
 		bc.ucache[b.Offset] = id
+		bc.ucpending = append(bc.ucpending, b.Offset)
 		delete(bc.cache, b.Offset)
 		b.Offset = id
 		bc.cache[b.Offset] = b
@@ -1063,13 +1111,12 @@ again:
 	// The blocks leave the count of the uncommitted here, and take
 	// their room on the disk only when they are written. Until the
 	// free space is counted again, after the commit, they are taken
-	// off it, or writes would be let in for the same room.
+	// off it with the header of their fragment, or writes would be
+	// let in for the same room.
+	taken := uint64(n) + FGHeaderSize
 	bc.ucsize -= n
-	if bc.free > uint64(n) {
-		bc.free -= uint64(n)
-	} else {
-		bc.free = 0
-	}
+	bc.free -= min(bc.free, taken)
+	bc.usable -= min(bc.usable, taken)
 
 	bc.committing = true
 	roottab := bc.roottab
@@ -1227,8 +1274,14 @@ func (bc *BlockCache) RemoveLiveBlock(offset uint64) error {
 
 		// An uncommitted root takes no room on the disk. What it
 		// alone names there is found when a commit drops it.
-		if offset%2==0 || bc.ucache[offset]!=0 {
+		if offset%2==0 {
 			bc.garbage = true
+		} else if bc.ucache[offset]!=0 {
+			bc.garbage = true
+
+			// removeUncommitted may have passed the ID over
+			// while it was held.
+			bc.ucpending = append(bc.ucpending, offset)
 		}
 	default:
 		return notHeld(offset)
@@ -1321,7 +1374,7 @@ func (bc *BlockCache) Stats() string {
 	s = fmt.Sprintf("%sLRU list size: %d\n", s, n)
 	s = fmt.Sprintf("%suncommitted: %d bytes\n", s, bc.ucsize)
 	if bc.freeKnown {
-		s = fmt.Sprintf("%sfree: %d bytes, reserve %d\n", s, bc.free, bc.reserve)
+		s = fmt.Sprintf("%sfree: %d bytes, %d of them sure to hold blocks, reserve %d\n", s, bc.free, bc.usable, bc.reserve)
 	}
 	if bc.lowwater!=0 {
 		s = fmt.Sprintf("%sthe collector starts below %d bytes of room\n", s, bc.passat)

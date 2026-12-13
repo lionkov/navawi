@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"github.com/lionkov/navawi"
@@ -85,6 +86,7 @@ func main() {
 
 	store.HandleStats(http.DefaultServeMux)
 	http.HandleFunc("/navafs/stats", serveStats)
+	http.HandleFunc("/navafs/extents", serveExtents)
 	go func() {
 		if err := http.ListenAndServe(*statsaddr, nil); err != nil {
 			log.Println(err)
@@ -139,6 +141,54 @@ func serveStats(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.Encode(st)
+}
+
+// extents measures how the file or directory at path, and the files
+// under it, lie on the disk. The path is from the root of the file
+// system; an empty one is the root. It commits the file system first.
+func extents(path string) (*navawi.Extents, error) {
+	treeLock.RLock()
+	f := super.root
+	for _, name := range strings.Split(path, "/") {
+		if name == "" {
+			continue
+		}
+
+		var err error
+		f, err = f.lookup(name)
+		if err != nil {
+			treeLock.RUnlock()
+			return nil, err
+		}
+	}
+
+	root := f.Root
+	hold(root)
+	treeLock.RUnlock()
+
+	e, err := store.Extents(root)
+	release(root)
+	return e, storeErr(err)
+}
+
+// serveExtents writes, as JSON, the extents of the files under the path
+// that the query names: /navafs/extents?path=/a/b.
+func serveExtents(w http.ResponseWriter, r *http.Request) {
+	e, err := extents(r.URL.Query().Get("path"))
+	if err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			code = http.StatusNotFound
+		}
+
+		http.Error(w, err.Error(), code)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.Encode(e)
 }
 
 // setup opens the store on the disk d, with the settings c, reads the

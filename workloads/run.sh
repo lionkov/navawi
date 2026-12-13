@@ -24,7 +24,7 @@ fi
 MNT=${MNT:-/mnt/navafs}
 LEAVES=${LEAVES:-"4096 16384 57344"}
 DISKMB=${DISKMB:-2048}
-PHASES=${PHASES:-"unpack build git sqlite churn writers full"}
+PHASES=${PHASES:-"unpack build git read sqlite churn writers full holes"}
 TREE=${TREE:-$(go env GOROOT)}	# a source tree with a Go toolchain in bin/
 REPO=${REPO:-$repo}		# a git repository whose history is replayed
 COMMITS=${COMMITS:-200}		# the most commits of it to check out
@@ -77,15 +77,58 @@ fi
 # snap saves the statistics under the name of the phase that just ended.
 # The phase's writes are made durable first, by an fsync of the mount
 # point, which the server answers by committing the whole file system.
+# A store that is stuck (discard, below) can commit nothing.
 n=0
 snap() {
-	sync "$MNT"
+	[ -e "$dir/stuck" ] || sync "$MNT"
 	n=$((n+1))
 	if [ -z "$NOMOUNT" ]; then
 		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/$(printf %02d $n)-$1.json"
 	fi
 	echo "$1 $(($(date +%s) - t0))" >> "$dir/seconds"
 	t0=$(date +%s)
+}
+
+# serve starts navafs on the disk and mounts it.
+serve() {
+	"$OUT/bin/navafs" -disk "$disk" -addr "127.0.0.1:$PORT" -stats "127.0.0.1:$STATS" -leaf "$leaf" ${TRACE:+-d 1} $NAVAFS_FLAGS >> "$dir/navafs.log" 2>&1 &
+	server=$!
+	for i in $(seq 1 50); do
+		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > /dev/null && break
+		sleep 0.1
+	done
+	# access=user: the kernel attaches once for each user, by
+	# number, and navafs makes a file the property of the user
+	# of the attach. With access=any there is one attach, as
+	# "nobody", and the user who runs the phases is shut out of
+	# the directories that user has just made.
+	opts="trans=tcp,port=$PORT,version=9p2000.L,access=user,cache=$CACHE${MSIZE:+,msize=$MSIZE}"
+	echo "$opts" > "$dir/mount-options"
+	sudo mkdir -p "$MNT"
+	sudo mount -t 9p -o "$opts" 127.0.0.1 "$MNT"
+	mounted=1
+}
+
+# unserve unmounts navafs and stops it, which commits the file system.
+unserve() {
+	sudo umount "$MNT"
+	mounted=
+	kill -TERM "$server"
+	wait "$server" || true
+	server=
+}
+
+# layout NAME PATH saves how the files under PATH, a path from the root
+# of the mount, lie on the disk. The server commits before it measures.
+# A measurement that fails is reported and left out; the phase goes on.
+layout() {
+	[ -z "$NOMOUNT" ] || return 0
+	if curl -sSfG --data-urlencode "path=$2" "http://127.0.0.1:$STATS/navafs/extents" > "$dir/extents-$1.json"; then
+		echo "$1" >> "$dir/layouts"
+	else
+		rm -f "$dir/extents-$1.json"
+		echo "  the extents of $2 were not measured"
+	fi
 }
 
 unpack() {	# unpack DIR: the source tree, into DIR
@@ -95,6 +138,7 @@ unpack() {	# unpack DIR: the source tree, into DIR
 
 phase_unpack() {
 	unpack "$MNT/src"
+	layout unpack /src
 }
 
 # The standard library is compiled by the toolchain of the copy, with
@@ -104,22 +148,82 @@ phase_build() {
 	(cd "$MNT/src/$treename/src" &&
 		GOROOT="$MNT/src/$treename" GOCACHE="$MNT/cache" GOFLAGS=-mod=mod GOTOOLCHAIN=local \
 		"$MNT/src/$treename/bin/go" build std)
+	layout build /cache
 }
 
 # A clone, then a checkout of each commit in turn, oldest first: the
-# creations, rewrites and removals of the repository's history.
+# creations, rewrites and removals of the repository's history. git packs
+# nothing of its own accord: a collection that it started in the
+# background would write beside the next phase and keep the mount busy.
 phase_git() {
 	git clone -q --no-hardlinks "$REPO" "$MNT/git"
 	(cd "$MNT/git" &&
+		git config gc.auto 0 &&
 		for c in $(git rev-list --reverse HEAD | tail -n "$COMMITS"); do
 			git checkout -q "$c"
 		done &&
 		git fsck --no-progress --no-dangling)
+	layout git /git
+}
+
+# four DIR: four writers at once under DIR. Two unpack the tree, into a
+# and b; one runs the database; one copies and removes files, and leaves
+# the copy c3.
+four() {
+	mkdir -p "$1"
+	unpack "$1/a" & p1=$!
+	unpack "$1/b" & p2=$!
+	python3 "$here/sqlite.py" "$1/test.db" & p3=$!
+	(for i in 1 2 3; do cp -r --no-preserve=mode "$TREE/src/cmd" "$1/c$i" && rm -rf "$1/c$((i-1))"; done) & p4=$!
+	wait $p1 && wait $p2 && wait $p3 && wait $p4
+}
+
+# before_read writes what the read phase reads and no phase before it
+# has written: one large file, the packed tree, and a copy of the tree
+# that is written beside three other writers and so lies in pieces. It
+# runs before the server starts anew, so its writes are in the
+# statistics of no phase.
+before_read() {
+	[ -d "$MNT/src/$treename" ] || unpack "$MNT/src"
+	cp "$tarball" "$MNT/big"
+	layout big /big
+	four "$MNT/beside"
+	layout beside /beside/a
+}
+
+# Three readings, by a server that has just started and so has nothing
+# in its caches, of a disk file that the machine has dropped from its
+# memory: the tree that was written alone, file by file; the large file,
+# in one piece; and the tree that was written beside other writers, file
+# by file. The statistics are saved after each, so that the report can
+# tell what each one cost. What before_read wrote is removed, to leave
+# the later phases the room they would have had.
+phase_read() {
+	local t bytes
+	took() {	# took NAME BYTES START: note a reading that began at START
+		local secs
+		secs=$(awk -v a="$3" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f", b - a }')
+		echo "$1 $2 $secs" >> "$dir/read-times"
+		echo "  $1: $(($2 >> 20)) MB in $secs s"
+		[ -n "$NOMOUNT" ] || curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/read-$1.json"
+	}
+	tree() {	# tree NAME DIR: read every file under DIR
+		t=$(date +%s.%N)
+		bytes=$(find "$2" -type f -print0 | xargs -0 cat | wc -c)
+		took "$1" "$bytes" "$t"
+	}
+	tree tree "$MNT/src"
+	t=$(date +%s.%N)
+	bytes=$(cat "$MNT/big" | wc -c)
+	took file "$bytes" "$t"
+	tree beside "$MNT/beside/a"
+	rm -r "$MNT/big" "$MNT/beside"
 }
 
 phase_sqlite() {
 	mkdir -p "$MNT/db"
 	python3 "$here/sqlite.py" "$MNT/db/test.db"
+	layout sqlite /db
 }
 
 # The tree is unpacked again and again, each copy removed when the next
@@ -130,41 +234,118 @@ phase_churn() {
 		rm -rf "$MNT/churn/$((i-1))"
 		sync "$MNT"
 	done
+	layout churn "/churn/$ROUNDS"
 	rm -rf "$MNT/churn"
 }
 
-# Four writers at once: two unpack, one runs the database, one copies and
-# removes files.
 phase_writers() {
-	mkdir -p "$MNT/w"
-	unpack "$MNT/w/a" & p1=$!
-	unpack "$MNT/w/b" & p2=$!
-	python3 "$here/sqlite.py" "$MNT/w/test.db" & p3=$!
-	(for i in 1 2 3; do cp -r --no-preserve=mode "$TREE/src/cmd" "$MNT/w/c$i" && rm -rf "$MNT/w/c$((i-1))"; done) & p4=$!
-	wait $p1 && wait $p2 && wait $p3 && wait $p4
+	four "$MNT/w"
+	layout writers-a /w/a
+	layout writers-b /w/b
+	layout writers-copy /w/c3
+	layout writers-db /w/test.db
 	rm -rf "$MNT/w"
+}
+
+# fill DIR NAME: copies of the tree, DIR/NAME-0 and on, until a write is
+# refused.
+fill() {
+	local i=0
+	mkdir -p "$1"
+	while unpack "$1/$2-$i" 2>/dev/null; do i=$((i+1)); done
+	echo "  the disk took $i copies and part of another"
+}
+
+# nomount tells whether the phase is one that fills the disk, and cannot
+# run without a mount.
+nomount() {
+	[ -n "$NOMOUNT" ] || return 1
+	echo "  skipped: without a mount it would fill the disk that holds $MNT"
+}
+
+# discard PATH...: removes copies of the tree from a full disk. There
+# the store has been stuck: with no free block that a fragment fit in,
+# it refused every write, the removal of a file among them, until it
+# started anew (docs/forward.md, section 5, "The run with the holes
+# phase"). It lets in less now, and should not stick ("The room in free
+# blocks, as built"). If it does, the script says so and makes the file
+# stuck beside the statistics, and snap asks for no commit.
+discard() {
+	if rm -rf "$@" 2> "$dir/holes-rm.log"; then
+		rm "$dir/holes-rm.log"
+	else
+		echo "  the store is stuck: it refused to remove the copies; the first refusals:"
+		head -n 3 "$dir/holes-rm.log"
+		touch "$dir/stuck"
+	fi
+}
+
+# before_holes fills the disk with copies of the tree that are written
+# two at once, so that the blocks of the two lie among each other, and
+# removes one of each two. What it leaves free is in small pieces among
+# live data. The bytes of the files removed are saved for the report. Its
+# writes are in the statistics under the name pairs.
+before_holes() {
+	nomount && return
+	local i=0 ok=1
+	mkdir -p "$MNT/holes"
+	while [ -n "$ok" ]; do
+		unpack "$MNT/holes/a-$i" 2>/dev/null & p1=$!
+		unpack "$MNT/holes/b-$i" 2>/dev/null & p2=$!
+		wait $p1 || ok=
+		wait $p2 || ok=
+		i=$((i+1))
+	done
+	echo "  the disk took $((i-1)) pairs of copies and part of another"
+	du -sbc "$MNT"/holes/b-* | tail -n 1 | cut -f 1 > "$dir/holes-removed"
+	discard "$MNT"/holes/b-*
+}
+
+# The disk is filled again, into the pieces that before_holes left. The
+# statistics are saved while it is full, for the report: removing the
+# copies starts a pass of the collector, which the statistics saved after
+# the phase may or may not have.
+#
+# The phase is the last, because it has left the store stuck (discard,
+# above). The script then goes on to the next leaf size; a phase that
+# came after this one would fail.
+phase_holes() {
+	nomount && return
+	fill "$MNT/holes" c
+	layout holes /holes/c-0
+	curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/holes-filled.json"
+	discard "$MNT/holes"
 }
 
 # The disk is filled until a write is refused; half of what filled it is
 # removed; and it is filled again.
 phase_full() {
-	if [ -n "$NOMOUNT" ]; then
-		echo "  skipped: without a mount it would fill the disk that holds $MNT"
-		return
-	fi
-	mkdir -p "$MNT/full"
-	fill() {
-		local i=0
-		while unpack "$MNT/full/$1-$i" 2>/dev/null; do i=$((i+1)); done
-		echo "  the disk took $i copies and part of another"
-	}
-	fill a
+	nomount && return
+	fill "$MNT/full" a
 	for d in "$MNT"/full/a-*; do
 		case $d in *[02468]) rm -rf "$d";; esac
 	done
 	sync "$MNT"
-	fill b
+	fill "$MNT/full" b
+	layout full /full/b-0
 	rm -rf "$MNT/full"
+}
+
+# attempt LOG FUNCTION runs FUNCTION for the phase, keeps what it prints
+# in LOG beside the statistics, and shows it. If FUNCTION fails, the
+# script stops, and leaves the disk file where it is.
+attempt() {
+	set +e
+	( set -e; "$2" ) > "$dir/$1.log" 2>&1
+	status=$?
+	set -e
+	if [ $status != 0 ]; then
+		echo "the phase $phase failed with status $status; the end of $dir/$1.log:"
+		tail -n 20 "$dir/$1.log"
+		echo "the server's log is $dir/navafs.log, and the disk is $disk"
+		exit 1
+	fi
+	cat "$dir/$1.log"
 }
 
 for leaf in $LEAVES; do
@@ -177,22 +358,7 @@ for leaf in $LEAVES; do
 
 	echo "== leaf $leaf"
 	if [ -z "$NOMOUNT" ]; then
-		"$OUT/bin/navafs" -disk "$disk" -addr "127.0.0.1:$PORT" -stats "127.0.0.1:$STATS" -leaf "$leaf" ${TRACE:+-d 1} $NAVAFS_FLAGS > "$dir/navafs.log" 2>&1 &
-		server=$!
-		for i in $(seq 1 50); do
-			curl -sf "http://127.0.0.1:$STATS/navafs/stats" > /dev/null && break
-			sleep 0.1
-		done
-		# access=user: the kernel attaches once for each user, by
-		# number, and navafs makes a file the property of the user
-		# of the attach. With access=any there is one attach, as
-		# "nobody", and the user who runs the phases is shut out of
-		# the directories that user has just made.
-		opts="trans=tcp,port=$PORT,version=9p2000.L,access=user,cache=$CACHE${MSIZE:+,msize=$MSIZE}"
-		echo "$opts" > "$dir/mount-options"
-		sudo mkdir -p "$MNT"
-		sudo mount -t 9p -o "$opts" 127.0.0.1 "$MNT"
-		mounted=1
+		serve
 	else
 		MNT=$dir/mnt
 		mkdir -p "$MNT"
@@ -214,29 +380,34 @@ for leaf in $LEAVES; do
 	for phase in $PHASES; do
 		echo "-- $phase"
 
-		# What the phase prints is kept beside the statistics. If
-		# the phase fails, the script stops, and leaves the disk
-		# file where it is.
-		set +e
-		( set -e; "phase_$phase" ) > "$dir/$phase.log" 2>&1
-		status=$?
-		set -e
-		if [ $status != 0 ]; then
-			echo "the phase $phase failed with status $status; the end of $dir/$phase.log:"
-			tail -n 20 "$dir/$phase.log"
-			echo "the server's log is $dir/navafs.log, and the disk is $disk"
-			exit 1
+		# The read phase is for reads that find nothing in the
+		# server's caches, nor the disk file in the machine's
+		# memory, so navafs starts anew, and dd has the kernel
+		# drop the file's pages once sync has written them. The
+		# server's counters start at zero with it: the statistics
+		# saved here are those the phase begins from.
+		if [ "$phase" = read ]; then
+			attempt before-read before_read
+			if [ -z "$NOMOUNT" ]; then
+				unserve
+				sync "$disk"
+				dd if="$disk" iflag=nocache count=0 status=none
+				serve
+				snap restart
+			fi
 		fi
-		cat "$dir/$phase.log"
+
+		if [ "$phase" = holes ]; then
+			attempt before-holes before_holes
+			snap pairs
+		fi
+
+		attempt "$phase" "phase_$phase"
 		snap "$phase"
 	done
 
 	if [ -z "$NOMOUNT" ]; then
-		sudo umount "$MNT"
-		mounted=
-		kill -TERM "$server"
-		wait "$server" || true
-		server=
+		unserve
 	else
 		rm -rf "$MNT"
 	fi

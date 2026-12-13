@@ -10,14 +10,16 @@ import (
 // ErrFull is the error of a write or a commit that finds no room on the
 // disk. It changes nothing, and the store goes on working.
 //
-// Write returns it for a write that makes its file longer, if the free
-// space would fall below the reserve; and for any write, if its blocks
-// would not fit in the free space with the blocks that are not yet
-// committed. Before it does, the store commits, and runs a pass of the
-// collector if one may find room.
+// Write returns it for a write that makes its file longer, if the room
+// in the free blocks would fall below the reserve; and for any write, if
+// the free blocks are not sure to have room for its blocks with the
+// blocks that are not yet committed (SegmentManager.freeBytes). Before it
+// does, the store commits, and runs a pass of the collector if one may
+// find room.
 //
-// Sync returns it if the commit finds no free block. The blocks stay
-// uncommitted, in memory, until room appears or their roots are let go.
+// Sync returns it if the commit finds no free block, which what Write
+// lets in does not bring about. The blocks stay uncommitted, in memory,
+// until room appears or their roots are let go.
 var ErrFull = errors.New("storage full")
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -58,7 +60,7 @@ const (
 
 	// The version of the disk format, which every segment header holds.
 	// A disk of another version is refused.
-	FormatVersion	= 3
+	FormatVersion	= 4
 
 	FGMagic 	= 0x5f3329ab
 	FGHeaderSize	= 40
@@ -88,7 +90,7 @@ const (
 // and the record of the free list:
 //	first		uint32		// offset in the segment of the first free block, 0 if there is none
 //	free		uint32		// bytes in the free blocks of the list
-//	reserved	uint32
+//	count		uint32		// the free blocks of the list
 //	checksum	uint32		// CRC-32C of the segment's address and the record
 // A record whose checksum fails is an empty list.
 type Segment struct {
@@ -164,8 +166,10 @@ type SegmentManager struct {
 	held	[]extent
 
 	// For each segment, by its number: the bytes on its list on the
-	// disk. nil until the allocator or the collector needs it.
+	// disk, and the free blocks that hold them. nil until the allocator
+	// or the collector needs it.
 	listed	[]uint32
+	nlisted	[]uint32
 
 	// The segments, by their numbers, that the allocator has taken since
 	// the last pass of the collector began, or holds blocks of. A block
@@ -276,26 +280,49 @@ func (sm *SegmentManager) tipSegment() uint64 {
 	return sm.tip / sm.segsz
 }
 
-// freeBytes returns the bytes in free blocks: those on the lists and those
-// that the allocator holds. It returns false if the lists have not been
-// read.
-func (sm *SegmentManager) freeBytes() (uint64, bool) {
+// freeBytes returns the bytes in free blocks, those on the lists and those
+// that the allocator holds, and the room that they are sure to have for
+// blocks. It returns false if the lists have not been read.
+//
+// The room is less than the bytes, because a commit cannot use all of a
+// free block. It writes one fragment there, and goes on to the next free
+// block when the fragment does not hold the next block; in the last free
+// block the fragment also leaves room for the header of the one to come.
+// So the blocks that it puts in a free block take all of it but the
+// headers of two fragments and less than the space of the largest block:
+// all but mingap bytes at the most. Blocks whose space comes to no more
+// than the bytes of the free blocks, less mingap for each, therefore find
+// room in them, whatever their sizes.
+func (sm *SegmentManager) freeBytes() (free, room uint64, ok bool) {
 	sm.Lock()
 	defer sm.Unlock()
 	if sm.listed==nil {
-		return 0, false
+		return 0, 0, false
 	}
 
-	free := uint64(0)
-	for _, n := range sm.listed {
+	gap := uint64(sm.mingap)
+	for seg, n := range sm.listed {
 		free += uint64(n)
+		if lost := uint64(sm.nlisted[seg]) * gap; uint64(n) > lost {
+			room += uint64(n) - lost
+		}
 	}
 
-	for _, e := range sm.held {
-		free += e.end - e.start
+	for i, e := range sm.held {
+		// A fragment that is being written takes its place at the
+		// start of the first.
+		if i==0 && sm.frag!=nil {
+			e.start = sm.frag.offset + uint64(sm.frag.size)
+		}
+
+		n := e.end - e.start
+		free += n
+		if n > gap {
+			room += n - gap
+		}
 	}
 
-	return free, true
+	return free, room, true
 }
 
 // bodyBytes returns the size of all the segments less their headers. The
@@ -339,12 +366,12 @@ func addrChecksum(addr uint64, p []byte) uint32 {
 
 // listRecord returns the record of a free list for the header of the
 // segment at offset: the list starts with the free block at first, an
-// offset in the segment, and holds free bytes.
-func listRecord(offset uint64, first, free uint32) []byte {
+// offset in the segment, and holds free bytes in count free blocks.
+func listRecord(offset uint64, first, free, count uint32) []byte {
 	rec := make([]byte, sgListSize)
 	p := pint32(first, rec)
 	p = pint32(free, p)
-	p = pint32(0, p)
+	p = pint32(count, p)
 	pint32(addrChecksum(offset, rec[0:sgListSize-4]), p)
 	return rec
 }
@@ -379,7 +406,7 @@ func FormatSegment(disk Disk, offset uint64, size uint32, prev, next uint64) err
 	_ = pint32(0, p)	// reserved
 
 	start, end := segmentBody(offset, uint64(size))
-	copy(b[sgListAt:], listRecord(offset, uint32(start - offset), uint32(end - start)))
+	copy(b[sgListAt:], listRecord(offset, uint32(start - offset), uint32(end - start), 1))
 	_, err := disk.WriteAt(b, int64(offset))
 	if err!=nil {
 		return err
@@ -456,20 +483,22 @@ func readSegmentHeader(dc *DiskCache, offset uint64) (*Segment, error) {
 
 // readList returns the record of the free list in the header of the
 // segment at offset: the offset in the segment of the first free block,
-// and the bytes on the list. Both are zero if the record is not whole.
-func readList(dc *DiskCache, offset uint64) (first, free uint32, err error) {
+// the bytes on the list, and the free blocks that hold them. All are zero
+// if the record is not whole.
+func readList(dc *DiskCache, offset uint64) (first, free, count uint32, err error) {
 	rec, err := dc.ReadAll(offset + sgListAt, sgListSize)
 	if err!=nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	if csum, _ := gint32(rec[sgListSize-4:]); csum != addrChecksum(offset, rec[0:sgListSize-4]) {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 
 	first, p := gint32(rec)
-	free, _ = gint32(p)
-	return first, free, nil
+	free, p = gint32(p)
+	count, _ = gint32(p)
+	return first, free, count, nil
 }
 
 // readFreeBlocks follows the free list of the segment at offset from the
@@ -541,7 +570,7 @@ func (sm *SegmentManager) writeList(offset uint64, blocks []extent) (uint32, err
 		free += uint32(e.end - e.start)
 	}
 
-	_, err := sm.disk.WriteAt(listRecord(offset, first, free), int64(offset + sgListAt))
+	_, err := sm.disk.WriteAt(listRecord(offset, first, free, uint32(len(blocks))), int64(offset + sgListAt))
 	sm.dc.Discard(offset + sgListAt, offset + SGHeaderSize)
 	return free, err
 }
@@ -553,7 +582,7 @@ func (sm *SegmentManager) load() error {
 		return nil
 	}
 
-	var listed []uint32
+	var listed, nlisted []uint32
 	for offset := uint64(0); offset != ^uint64(0); {
 		s, err := readSegmentHeader(sm.dc, offset)
 		if err!=nil {
@@ -564,16 +593,18 @@ func (sm *SegmentManager) load() error {
 			return errors.New(fmt.Sprintf("segment of %d bytes at offset %d", s.size, offset))
 		}
 
-		_, free, err := readList(sm.dc, offset)
+		_, free, count, err := readList(sm.dc, offset)
 		if err!=nil {
 			return err
 		}
 
 		listed = append(listed, free)
+		nlisted = append(nlisted, count)
 		offset = s.next
 	}
 
 	sm.listed = listed
+	sm.nlisted = nlisted
 	return nil
 }
 
@@ -584,7 +615,7 @@ func (sm *SegmentManager) load() error {
 // called with sm locked
 func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 	offset := seg * sm.segsz
-	first, _, err := readList(sm.dc, offset)
+	first, _, _, err := readList(sm.dc, offset)
 	if err!=nil {
 		return nil, err
 	}
@@ -600,6 +631,7 @@ func (sm *SegmentManager) take(seg uint64) ([]extent, error) {
 	}
 
 	sm.listed[seg] = 0
+	sm.nlisted[seg] = 0
 	sm.busy[seg] = true
 	blocks, err := sm.readFreeBlocks(offset, first)
 	if err!=nil {
@@ -668,7 +700,7 @@ func (sm *SegmentManager) attach() error {
 	}
 
 	seg := sm.tip / sm.segsz
-	first, _, err := readList(sm.dc, seg*sm.segsz)
+	first, _, _, err := readList(sm.dc, seg*sm.segsz)
 	if err!=nil {
 		return err
 	}
@@ -732,13 +764,15 @@ func (sm *SegmentManager) beginSweep(seg uint64) bool {
 }
 
 // endSweep lets the allocator take the segment with the number seg. If
-// the collector wrote the segment's list, free is the bytes on it.
-func (sm *SegmentManager) endSweep(seg uint64, wrote bool, free uint32) {
+// the collector wrote the segment's list, free is the bytes on it, in
+// count free blocks.
+func (sm *SegmentManager) endSweep(seg uint64, wrote bool, free, count uint32) {
 	sm.Lock()
 	defer sm.Unlock()
 	delete(sm.sweeping, seg)
 	if wrote {
 		sm.listed[seg] = free
+		sm.nlisted[seg] = count
 	}
 }
 
@@ -793,6 +827,7 @@ func (sm *SegmentManager) release() error {
 		}
 
 		sm.listed[l.offset / sm.segsz] = free
+		sm.nlisted[l.offset / sm.segsz] = uint32(len(l.blocks))
 	}
 
 	return sm.disk.Sync()

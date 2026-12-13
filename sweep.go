@@ -150,7 +150,7 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 		select {
 		case <-stop:
 			for _, sw := range sweeps {
-				sm.endSweep(sw.seg, false, 0)
+				sm.endSweep(sw.seg, false, 0, 0)
 			}
 
 			return nil, errStopped
@@ -166,9 +166,9 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 
 		gaps, err := s.gaps(r, seg, starts)
 		if err != nil {
-			sm.endSweep(seg, false, 0)
+			sm.endSweep(seg, false, 0, 0)
 			for _, sw := range sweeps {
-				sm.endSweep(sw.seg, false, 0)
+				sm.endSweep(sw.seg, false, 0, 0)
 			}
 
 			return nil, fmt.Errorf("sweep of segment %d: %v", seg, err)
@@ -190,7 +190,7 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 		same := sw.free == sm.listed[seg]
 		sm.Unlock()
 		if same {
-			sm.endSweep(seg, false, 0)
+			sm.endSweep(seg, false, 0, 0)
 			continue
 		}
 
@@ -211,7 +211,7 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 
 	done := func(wrote bool) {
 		for _, sw := range sweeps {
-			sm.endSweep(sw.seg, wrote, sw.free)
+			sm.endSweep(sw.seg, wrote, sw.free, uint32(len(sw.blocks)))
 		}
 	}
 	for _, sw := range sweeps {

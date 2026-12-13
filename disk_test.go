@@ -33,6 +33,7 @@ type diskWrite struct {
 type memDisk struct {
 	sync.Mutex
 	data   []byte
+	reads  int // number of reads
 	writes []diskWrite
 	syncs  []int // number of writes made durable by each Sync
 
@@ -47,6 +48,7 @@ func newMemDisk(size int) *memDisk {
 func (d *memDisk) ReadAt(p []byte, off int64) (int, error) {
 	d.Lock()
 	defer d.Unlock()
+	d.reads++
 	if off < 0 || off >= int64(len(d.data)) {
 		return 0, io.EOF
 	}
