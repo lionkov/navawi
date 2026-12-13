@@ -29,7 +29,17 @@ var errNotSymlink error = &ninep.Error{Err: "not a symbolic link", Errornum: nin
 // bytes: the free space, and under "available" the part of it that new
 // and longer files may take. navafs has no limit on the number of files
 // and reports none.
+//
+// Where little room is left, the store first looks for the space of
+// files that were removed: a commit, and a pass of the collector. A
+// full disk would otherwise report itself full after its files were
+// removed, until a write came to need the room.
 func (*Fs) Statfs(req *srv.Req) {
+	if err := store.Reclaim(); err != nil {
+		req.RespondError(storeErr(err))
+		return
+	}
+
 	sp, err := store.Space()
 	if err != nil {
 		req.RespondError(storeErr(err))

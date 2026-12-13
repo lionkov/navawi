@@ -1034,10 +1034,7 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 	}
 
 	if err==ErrFull {
-		err = s.makeRoom()
-		if err==nil {
-			err = bc.StoreBlocks(newblocks, grows)
-		}
+		err = s.makeRoom(newblocks, grows)
 	}
 
 	if err!=nil {

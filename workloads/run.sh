@@ -318,7 +318,10 @@ phase_holes() {
 }
 
 # The disk is filled until a write is refused; half of what filled it is
-# removed; and it is filled again.
+# removed; and it is filled again. All is then removed, and statfs is
+# asked what is free: the store looks for the space of what was removed
+# only then (docs/forward.md, section 5, "The space after a removal, as
+# built").
 phase_full() {
 	nomount && return
 	fill "$MNT/full" a
@@ -329,6 +332,7 @@ phase_full() {
 	fill "$MNT/full" b
 	layout full /full/b-0
 	rm -rf "$MNT/full"
+	stat -f -c '  with all removed, statfs: %f free and %a available of %b blocks of %S bytes' "$MNT"
 }
 
 # attempt LOG FUNCTION runs FUNCTION for the phase, keeps what it prints

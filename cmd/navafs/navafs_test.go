@@ -1325,6 +1325,54 @@ func TestDiskFull(t *testing.T) {
 	}
 }
 
+// The disk is filled and its files are removed. Removing them needs no
+// pass of the collector, and without one the store counts their space as
+// taken: statfs has the store look for it, and reports the space.
+func TestStatfsAfterRemoval(t *testing.T) {
+	const filesz = 2 << 20
+
+	tf := newTestFs(t, "9P2000.L")
+	c := tf.mount()
+	data := make([]byte, filesz)
+	var names []string
+	for i := 0; ; i++ {
+		if i > testDiskSize/filesz {
+			t.Fatal("the disk does not fill")
+		}
+		name := fmt.Sprintf("/f%d", i)
+		err := tryWriteFile(c, name, data)
+		if err == nil {
+			err = syncFs()
+		}
+		if errno(err) == uint32(syscall.ENOSPC) || err == syscall.ENOSPC {
+			// What was written of the file that did not fit stays.
+			names = append(names, name)
+			break
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		names = append(names, name)
+	}
+	full, err := c.Statfs(c.Root)
+	if err != nil || full.Bavail >= filesz/blockSize {
+		t.Fatalf("statfs on the full disk: %+v, %v", full, err)
+	}
+
+	for _, name := range names {
+		if err := c.FRemove(name); err != nil {
+			t.Fatalf("removing %s: %v", name, err)
+		}
+	}
+
+	// A pass does not sweep the segment that the store is writing
+	// into, which is one of the four here; and the reserve, as large,
+	// is not available.
+	if st, err := c.Statfs(c.Root); err != nil || st.Bfree < st.Blocks*5/8 || st.Bavail < st.Blocks*3/8 {
+		t.Errorf("statfs after the %d files that filled the disk were removed: %+v, %v", len(names), st, err)
+	}
+}
+
 // Clients of both dialects work on the tree at once, while the store
 // commits. Run it with -race.
 func TestConcurrent(t *testing.T) {

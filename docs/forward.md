@@ -56,40 +56,50 @@ Contents:
   run", section 5). The kernel's write-back cache returns wrong
   data, and the script does not use it ("The first runs", section
   5).
-- Committed with this revision of the note: the measurement of the
-  files' extents, and a phase that reads back ("The extents of files and
-  the read phase, as built", section 5). No change to the format.
-  Both have run on the author's mount ("The second run", section
-  5): one log cuts the files of writers at once into pieces of a
-  write or a leaf, and space that the collector freed cuts them
-  little.
-- Committed with this revision of the note: the gaps between the
-  extents of a file, the store's counts of what it reads, and a file large
-  enough to time for the `read` phase ("The gaps between extents
-  and the reads of the disk, as built", section 5). No change to
-  the format. They have run on the author's mount, on a disk of
-  8 GB ("The long run", section 5): at leaves of 4,096 bytes nearly
-  every break in a file written beside others has another writer's
-  data in it; a small leaf costs a reader nothing that shows; a
-  pass costs in proportion to the live blocks.
-- Committed with this revision of the note: a commit that no longer
-  visits every root that is held ("The commit beside held roots, as
-  built", section 5), and, for the workloads, a phase that fills a
-  disk whose free space is in small holes and a reading of files
-  that lie in pieces ("The holes phase and the third reading, as
-  built"). No change to the format. All of it has run on the
-  author's mount ("The run with the holes phase"): a refused write
-  is cheap again; files in pieces take 3 to 12 % longer to read on
-  NVMe; a disk of small holes gives back a fifth to two thirds of
-  what was removed; and the store came to refuse every write,
-  removals among them, until it was restarted.
-- Committed with this revision of the note: the correction of that
-  last fault ("The room in free blocks, as built"). A write is let in
-  only for room that the free blocks are sure to have. **The disk
-  format is version 4:** the record of a free list holds the number
-  of its free blocks. It has run on the author's mount ("The run of
-  the corrected store"): the store did not stick at any of the three
-  leaf sizes, and a full disk of small holes gave up its copies.
+- In 65cb151: the measurement of the files' extents, and a phase that
+  reads back ("The extents of files and the read phase, as built",
+  section 5). No change to the format. Both have run on the author's
+  mount ("The second run", section 5): one log cuts the files of
+  writers at once into pieces of a write or a leaf, and space that the
+  collector freed cuts them little.
+- In 65cb151: the gaps between the extents of a file, the store's
+  counts of what it reads, and a file large enough to time for the
+  `read` phase ("The gaps between extents and the reads of the disk,
+  as built", section 5). No change to the format. They have run on the
+  author's mount, on a disk of 8 GB ("The long run", section 5): at
+  leaves of 4,096 bytes nearly every break in a file written beside
+  others has another writer's data in it; a small leaf costs a reader
+  nothing that shows; a pass costs in proportion to the live blocks.
+- In 65cb151: a commit that no longer visits every root that is held
+  ("The commit beside held roots, as built", section 5), and, for the
+  workloads, a phase that fills a disk whose free space is in small
+  holes and a reading of files that lie in pieces ("The holes phase
+  and the third reading, as built"). No change to the format. All of
+  it has run on the author's mount ("The run with the holes phase"): a
+  refused write is cheap again; files in pieces take 3 to 12 % longer
+  to read on NVMe; a disk of small holes gives back a fifth to two
+  thirds of what was removed; and the store came to refuse every
+  write, removals among them, until it was restarted.
+- In 65cb151: the correction of that last fault ("The room in free
+  blocks, as built"). A write is let in only for room that the free
+  blocks are sure to have. **The disk format is version 4:** the
+  record of a free list holds the number of its free blocks. It has
+  run on the author's mount ("The run of the corrected store"): the
+  store did not stick at any of the three leaf sizes, and a full disk
+  of small holes gave up its copies.
+- Committed with this revision of the note: a write that a commit
+  makes room for no longer runs a pass of the collector ("The pass
+  that a commit makes needless, as built", section 5). No change to
+  the format. On the author's mount the `full` phase ran a third of
+  the passes it had run, and a refused write waited a third as long.
+  An emptied disk then reported 16 MB free and none available: the
+  free space after a removal on a full disk was counted later than
+  before.
+- Committed with this revision of the note: statfs has the store
+  look for the space of what was removed, where the room is below
+  the low-water mark ("The space after a removal, as built",
+  section 5). No change to the format. On the author's mount an
+  emptied disk of 2 GB then reported 2,033 to 2,040 MB free.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -274,9 +284,10 @@ free block: | header 16 | ... |
   new blocks. Room is what the free blocks are sure to hold: each
   counts for its size less the smallest free block, since a commit
   loses the end that the next block does not fit in. Before it
-  refuses a write the store commits, and runs a pass of the
-  collector if one may find room. `Space` reports the size of the
-  disk, the bytes that are free, and the room for longer files.
+  refuses a write the store commits; if the write still finds no
+  room, the store runs a pass of the collector, if one may find
+  some. `Space` reports the size of the disk, the bytes that are
+  free, and the room for longer files.
 - **Offset order is no longer time order.** A block's address says
   nothing of its age once space is reused. The fragment number is the
   order of writing.
@@ -1133,7 +1144,9 @@ The disk format does not change.
   room. After files are removed, `df` shows the room they left only
   after the next pass. A program that asks before it writes may be
   told of less room than a write would find. The pass in the
-  background (below) narrows this only in part.
+  background (below) narrows this only in part. Where the room is
+  below the low-water mark, statfs now has the store look for the
+  space ("The space after a removal, as built").
 - Until the next commit, the uncommitted blocks that later writes
   replaced count as taken. In the test, a 1 MB file written through
   9P took 5 MB from the free figure until the commit, and 1 MB after
@@ -1556,8 +1569,7 @@ the clients wrote.
 
 ### The extents of files and the read phase, as built
 
-Committed with this revision of the note. The disk format does not
-change.
+Committed in 65cb151. The disk format does not change.
 The whole run left two things unmeasured that the next decisions need:
 how the files lie on the disk, for the question of several logs and
 of reads under hole reuse; and what a small leaf costs a reader, for
@@ -1762,8 +1774,7 @@ Limits of this run, beside those of the whole run:
 
 ### The gaps between extents and the reads of the disk, as built
 
-Committed with this revision of the note. The disk format does not
-change.
+Committed in 65cb151. The disk format does not change.
 The second run could not say what ended an extent, nor what the store
 read for a reader, and its one large file was too small to time.
 
@@ -2305,9 +2316,8 @@ a fifth; one copy of each pair was removed; it was filled again.
 ### The room in free blocks, as built
 
 The correction of the stuck store ("The trial of the holes phase",
-"The run with the holes phase"). Committed with this revision of the
-note. **The disk format is now version 4;** a disk of version 3 is
-refused.
+"The run with the holes phase"). Committed in 65cb151. **The disk
+format is now version 4;** a disk of version 3 is refused.
 
 **The fault, in the store alone.** `TestFullOfHoles` (`full_test.go`)
 fills a disk of 2 MB with files written in turn, removes every second
@@ -2556,12 +2566,9 @@ count is not the cause.
   | They gained, MB | 485 | 485 | 490 | 490 |
 
 - The passes of a first filling gain nothing: nothing has been
-  removed. As the code reads, the store runs each because a root on
-  the disk was let go since the pass before; a file made on the full
-  disk replaces the root of its directory. What that frees is a few
-  blocks of a directory, in gaps too small to list. Each such pass
-  marks the whole disk: 0.32 s at leaves of 4,096 bytes on 2 GB,
-  0.10 s at 57,344.
+  removed. Each marks the whole disk: 0.32 s at leaves of 4,096
+  bytes on 2 GB, 0.10 s at 57,344. Why the store runs them, and the
+  change that removes them, are in the next part.
 - Why the run before had fewer passes is not tested. Its `full`
   began on a disk from which `read` had removed a file of 230 MB
   and what four writers wrote, so that its first filling was into
@@ -2573,6 +2580,355 @@ count is not the cause.
 - The two runs differ in what the disk held as well as in the
   count, so that their figures compare only roughly. The trial
   compares the counts alone, and not through the mount.
+
+### The pass that a commit makes needless, as built
+
+Committed with this revision of the note. The disk format does not
+change.
+
+"The run of the corrected store" left passes of the collector that
+gained nothing: 34 to 38 of them as a disk of 1 GB filled, each a mark
+of the whole disk, and all of the time that a refused write waited.
+
+**The fault.** A server that printed each refusal, commit and pass, in
+the trial of the part before, shows it.
+
+- A write that makes its file longer is refused when the blocks not
+  yet committed, its own blocks and the reserve come to more than the
+  room. The blocks not yet committed include those that later writes
+  replaced: making a file rewrites its directory, and every version
+  of the directory since the last commit counts until a commit drops
+  it. So the count runs into the room long before the disk is full.
+  At leaves of 57,344 bytes, 19.5 MB waited at the first such
+  refusal, and the commit wrote 4.0 MB of them.
+- The store then committed, which made the room, and ran a pass all
+  the same before it tried the write again. A pass "may find space"
+  once a root on the disk is let go, and every commit of a directory
+  brings that about: the version that the commit before wrote dies.
+  What dies is a few blocks, in gaps too small to list, and the pass
+  finds nothing.
+- The room that the commit made is a fraction of what waited, so the
+  next refusal is near, and so on down: a pass for each.
+
+The reading of "The run of the corrected store" as it was first
+written, that a file made on the full disk set the passes off, was
+wrong; the passes come before the disk is full.
+
+**The change.** `makeRoom` now stores the blocks of the write itself.
+After the commit it tries the write again, and only a write that
+still finds no room waits for a pass, or runs one, and is tried once
+more. The cost is one more attempt for a write that has already
+waited for a commit; a write that finds room pays nothing.
+
+**The trial again:** the `full` sequence, on a disk of 1 GB.
+
+| Leaf, bytes | 4,096 | 4,096 | 57,344 | 57,344 |
+|---|---|---|---|---|
+| | before | after | before | after |
+| First filling: passes | 36 | 5 | 35 | 4 |
+| Of them in the background | 1 | 3 | 2 | 3 |
+| The writes waited, s | 7.5 | 0.60 | 3.1 | 0.22 |
+| For each refused write, ms | 2.49 | 0.20 | 1.47 | 0.10 |
+| Second filling: passes | 12 | 6 | 34 | 7 |
+| The writes waited, s | 1.9 | 0.65 | 3.0 | 0.43 |
+
+- As many bytes were written: 990 and 995 MB, then 538 and 537.
+- Removing the copies between the two fillings ran no pass, where it
+  ran 2 and 3. The writes of the removal that waited, 23 and 58 of
+  them, found room after a commit. The space removed was found by
+  the second filling, whose passes gained 548 and 547 MB.
+- So the free space that `Space` reports after a removal on a full
+  disk rises later than it did: 5 and 11 MB right after the removal,
+  where it was 35 and 49. A write that needs the room still finds
+  it.
+
+**On the mount:** the `full` phase by itself, on a disk of 2 GB
+(`navafs-runs/20261212-193014`), beside the same phase of "The run
+of the corrected store". Both began on an empty disk. The figures
+are of the whole phase: two fillings, the removal between them, and
+the removal of everything at the end.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Passes, before | 60 | 67 | 82 |
+| Passes, after | 20 | 21 | 19 |
+| Of them in the background, after | 6 | 6 | 6 |
+| The passes took, s: before | 19.2 | 9.8 | 8.4 |
+| The passes took, s: after | 6.2 | 3.0 | 2.0 |
+| Blocks the marks read, thousands: before | 2,975 | 1,870 | 1,639 |
+| Blocks the marks read, thousands: after | 963 | 568 | 366 |
+| Writes refused, after | 11,965 | 11,964 | 11,993 |
+| The writes waited, s: before | 18.1 | 9.6 | 8.4 |
+| The writes waited, s: after | 5.3 | 3.0 | 2.3 |
+| For each refused write, ms: before | 1.51 | 0.80 | 0.69 |
+| For each refused write, ms: after | 0.44 | 0.25 | 0.19 |
+| The phase took, s: before | 325 | 298 | 293 |
+| The phase took, s: after | 310 | 299 | 281 |
+| Free once all is removed, MB: before | 150 | 150 | 150 |
+| Free once all is removed, MB: after | 16 | 15 | 12 |
+| Available then, MB: before | 134 | 133 | 132 |
+| Available then, MB: after | 0 | 0 | 0 |
+
+- The disk took as much: nine copies and part of a tenth, then four
+  and part of a fifth, and 3,109 to 3,120 MB written, in both runs.
+  The server's log is clean.
+- A third of the passes are left, and a refused write waits a third
+  as long. That is more than the trial's 0.1 to 0.2 ms: 13 to 15
+  passes still ran for a write or a commit that waited, where the
+  trial ran 2 or 3 for each filling. The run does not tell which
+  writes those were.
+  That they are the changes that tar makes on the full disk, each
+  followed by a refused write (the second limit below), is a guess.
+- **The free space of the emptied disk is wrong by more than it
+  was.** After the phase removed everything, a disk of 2 GB reported
+  12 to 16 MB free and nothing available; before the change it
+  reported 150 and 133, which was wrong as well. The cause is not
+  new ("What the sizes leave out", above): space that files gave up
+  is free only after a pass lists it. Before the change the removal
+  ran passes, because its writes waited and each wait ran one; now
+  those writes find room after a commit. No pass begins in the
+  background either: one begins when the room falls below half of
+  what the last pass left, and on a full disk the last pass left
+  none. The next write that finds no room runs the pass and has the
+  space, as the second filling did. What is wrong is the figure
+  that `df` shows, and what a program that asks before it writes is
+  told. The remedy is in the part that follows.
+
+**Limits.**
+
+- A pass that finds nothing can still run: when a commit makes no
+  room and something was let go since the last pass. That is once as
+  a disk fills, and once more for each change made on the full disk
+  that is followed by a refused write.
+- The blocks that later writes replaced still count against the
+  room until a commit, so a write can wait for a commit that it
+  would not need if they did not count: 60 times as the test's disk
+  fills. Each such wait is a commit and its sync.
+
+**Verified.**
+
+- `TestRoomAfterCommit` (`full_test.go`) rewrites a file of 600 bytes
+  six times for every new file until the disk is full. Without the
+  change 60 passes run, one for each write that waited; with it one
+  pass, for the write that the commit made no room for. The disk
+  takes the same 2,990 files.
+- All tests pass, also under the race detector. The crash test
+  passes for seeds 1–40, and the short suite passed 40 runs in a
+  row.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 51 of the full disk, 4 of them for this
+  change (the commit before a write is refused; the write tried
+  after the commit and before a pass; the pass when the commit made
+  no room; the write tried again after the pass); 21 of the holes;
+  20 of the counters; 28 of the sweep; 27 of the mark; 18 each of
+  the extents and the chain; 17 of the hold; 13 of the entries; 9 of
+  the format; 7 of the commit; and 51 of navafs.
+
+### The space after a removal, as built
+
+Committed with this revision of the note. The disk format does not
+change.
+
+**The fault** is the last finding of the part before: a full disk
+whose files are removed goes on reporting itself full. The removal
+needs no pass of the collector, and none begins in the background,
+so the space is counted only when a write next finds no room. On the
+mount an emptied disk of 2 GB reported 12 to 16 MB free and none
+available.
+
+**The change.**
+
+- `Store.Reclaim` looks for the space, for a caller about to report
+  what is free. Where the room is below the low-water mark
+  (`Config.Lowwater`) and a pass may find space that the last did
+  not, it commits, and then runs a pass or waits for the one under
+  way. Otherwise it does nothing: with more room than the mark, or
+  with nothing let go since the last pass.
+- The commit comes first because the table of the last commit names
+  what was removed since, and a pass keeps what it names. Without it
+  `rm` followed by `df` would show nothing of what was removed.
+- navafs calls it in statfs, before `Space`. Its page of statistics
+  does not: reading the counters runs no pass, so a measurement does
+  not change what it measures.
+- `Space` itself is as it was.
+
+**Cost.** Nothing in a read or a write. A statfs on a disk with room
+above the mark looks at two numbers more. On a low disk where
+something was let go, it costs a commit and a pass: whoever asks pays
+for the answer.
+
+**The trial:** the `full` sequence through ninep's client on a disk
+of 1 GB, with a statfs after each removal.
+
+| Leaf, bytes | 4,096 | 57,344 |
+|---|---|---|
+| Half removed: free and available before statfs, MB | 4, 0 | 3, 0 |
+| What statfs reports, MB | 563, 547 | 558, 539 |
+| It took, ms | 128 | 49 |
+| Its pass gained, MB | 548 | 544 |
+| Asked again: passes | 0 | 0 |
+| All removed: free and available before statfs, MB | 1, 0 | 12, 0 |
+| What statfs reports, of 1,023 MB | 1,011, 994 | 1,011, 991 |
+| It took, ms | 16 | 5 |
+
+- The fillings wrote what they wrote before the change: 990 and
+  995 MB, then 538 and 537.
+- The passes of the second filling gained 0 and 2 MB: statfs had
+  found the space already.
+
+**On the mount:** the `full` phase by itself, on a disk of 2 GB
+(`navafs-runs/20261213-062959`). The phase now asks statfs after its
+last removal and prints the answer.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| With all removed, statfs: free, MB | 2,040 | 2,037 | 2,033 |
+| Available, MB | 2,023 | 2,019 | 2,010 |
+| Its pass took, ms | 9 | 8 | 5 |
+| Its pass gained, MB | 2,024 | 2,022 | 2,021 |
+| Passes in the phase | 22 | 25 | 21 |
+| In the run before | 20 | 21 | 19 |
+| The writes waited, s | 5.9 | 3.5 | 2.3 |
+| In the run before, s | 5.3 | 3.0 | 2.3 |
+| For each refused write, ms | 0.49 | 0.29 | 0.19 |
+
+- The emptied disk reports itself empty: all but 8 to 15 MB of
+  2,048 free, where it reported 12 to 16 MB free and none available.
+  The pass that found the space had two live blocks to mark.
+- The disk took as much as before, as many writes were refused, and
+  the server's log is clean.
+- One pass more than in the run before is the pass of statfs. The
+  phase ran 1, 3 and 1 passes beyond that, for writes that waited,
+  and the writes waited 0.6 and 0.5 s longer at the two smaller leaf
+  sizes. Nothing in the change accounts for them: the phase asks
+  statfs once, at its end. Two trials of the same code on 1 GB
+  differed by a pass in one filling, so it may be the difference
+  between two runs; no two runs of the same code on the mount tell.
+
+**Limits.**
+
+- On a low disk under change, each statfs runs a commit and a pass:
+  every commit of a directory lets go a root on the disk, so
+  something is nearly always let go. A pass took 0.1 to 0.3 s on the
+  mount's full disk of 2 GB, and reads the index of every file. A
+  program that asks every few seconds would keep the collector at
+  work. No workload has measured that, and nothing limits it.
+- Above the low-water mark the figure is as late as it was ("What
+  the sizes leave out"): 128 MB as navafs is set, whatever the size
+  of the disk. With `-lowwater 0` statfs looks for nothing.
+- A statfs can now commit. The commit is the one that a write which
+  finds no room asks for; the crash test has no case for it.
+- `Reclaim` goes on when its commit finds no room, as `makeRoom`
+  does, so that statfs still answers on such a disk. No test reaches
+  that: in each state tried, the pass that the commit runs found the
+  room.
+
+**Verified.**
+
+- `TestReclaim` (`full_test.go`): on a disk with room, a name taken
+  away brings neither a commit nor a pass. Filled, with half of its
+  files removed and the removal committed, the disk reports nothing
+  available; `Reclaim` runs one pass, and nearly half the disk is. A
+  new file then brings neither a commit nor a pass. The rest is removed
+  and not committed, and `Reclaim` finds it. Opened again, the store
+  reads its lists and runs no pass.
+- `TestStatfsAfterRemoval` (navafs): files fill the disk through the
+  server and are removed; statfs reports 48 MB of 64 free and 32
+  available: a pass does not sweep the segment that the store is
+  writing into, one of four here, and the reserve is a segment's
+  size. Without the call it reports 16 MB free and none available.
+- All tests pass, also under the race detector. The crash test
+  passes for seeds 1–40. The short suite failed 2 of 40 runs in
+  `TestReclaim` as first written: a pass in the background at times
+  found the space before `Reclaim` did. The test now lets no pass
+  begin in the background; it then passed 300 runs, and the short
+  suite 60 in a row.
+- Each safeguard in these lists was removed in a scratch copy, and a
+  test failed for each: 57 of the full disk, 6 of them of `Reclaim`
+  (the lists read by a store just opened; the low-water mark;
+  nothing let go; the whole of it; the commit; the pass); 52 of
+  navafs, one of them the call in statfs; and as before 21 of the
+  holes, 20 of the counters, 28 of the sweep, 27 of the mark, 18
+  each of the extents and the chain, 17 of the hold, 13 of the
+  entries, 9 of the format and 7 of the commit.
+
+### The sizes of the gaps
+
+Step 6 asks how much of evacuation to build. The `holes` runs tell how
+much space is left in gaps too small to list, and not what those gaps
+are. A trial measured that: the `holes` sequence through ninep's
+client, on a disk of 1 GB, against a server changed for the trial
+alone, which reports the size of every gap after the removal and the
+space of every block that the second filling commits. Nothing in the
+tree is changed for it.
+
+**What the removal leaves.**
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Free after the removal, MB | 504 | 504 | 505 |
+| In gaps large enough to list, MB | 353 | 258 | 99 |
+| In smaller gaps, MB | 151 | 246 | 406 |
+| Of those, in gaps of one full leaf exactly, MB | 0 | 118 | 151 |
+| In gaps under 4 KB, MB | 35 | 34 | 32 |
+| Gaps | 65,018 | 54,640 | 44,899 |
+| The second filling then wrote, MB | 292 | 184 | 56 |
+
+- Half of the disk is free and half live, evenly mixed: two writers
+  laid their blocks by turns, and what one of them wrote is gone.
+- At the larger leaves most of the free space lies in gaps that are
+  too small by a little. Where two long files were written at once
+  their leaves alternate, and the hole that one leaf leaves is 80
+  bytes short of the smallest free block, which is a leaf and the
+  headers of two fragments. At 4,096 bytes there is no such hole:
+  the client writes 10 KB at a time, as tar does, and the two or
+  three leaves of one write lie together.
+- Gaps under 4 KB hold 32 to 35 MB at every leaf size, 6 to 7 % of
+  what is free: what small files and the versions of directories
+  leave.
+
+**What an allocator could put there.** A model, over the gaps and the
+blocks above, the blocks taken in the order they were committed and
+again from the start when they run out. *As built*: the gaps of the
+smallest free block and more, one fragment in each, until the room
+that is sure falls to the reserve. *Fitted*: the next block goes on in
+the gap of the fragment being written if it fits there, and otherwise
+into the smallest gap that holds it and a fragment's header; the rest
+of a gap is lost, as now, and the large gaps are kept for the reserve,
+as now.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| As built, measured: of the free space, written | 58 % | 37 % | 11 % |
+| As built, in the model | 55 % | 33 % | 7 % |
+| Fitted to gaps of 4,152 bytes and more, until a block finds none | 70 % | 45 % | 22 % |
+| The same, the blocks that need no large gap going on | 70 % | 67 % | 73 % |
+| Fitted to gaps of 256 bytes and more, those blocks going on | 76 % | 76 % | 83 % |
+| Fragments, as built in the model | 18,672 | 7,297 | 568 |
+| Fragments, the last row | 62,363 | 51,928 | 42,342 |
+
+- The model is 3 to 4 points under the measurement, so its figures
+  are rough. They are far enough apart to tell: two thirds to four
+  fifths of the free space would take the blocks of this workload
+  without a block being moved, at every leaf size.
+- "Going on" is what tar does: a file too large for what is left is
+  refused, and the smaller ones after it are written. Without it the
+  first long file that finds the large gaps gone ends the filling.
+- The price is fragments: 3 to 75 times as many, of 6 to 10 KB
+  each.
+
+**What evacuation would cost here.** The segments are half live. To
+empty one the collector copies its live half, a byte for each byte
+freed, and the rule of section 7, to evacuate only where a tenth or
+less is live, would choose no segment at all.
+
+**Limits.**
+
+- One tree, one client, one write size, a disk of 1 GB, and not the
+  mount.
+- The model places blocks one by one, and the store takes the blocks
+  of a write together. It ignores where the gaps lie, and so what
+  taking a segment costs and how far apart a file's pieces end.
 
 ## 6. The cleaner
 
@@ -3206,6 +3562,66 @@ needs. Nothing requires it now.
   with the copying that evacuation would cost, and take the cheaper
   (Matthews's adaptive method).
 
+### Blocks fitted to gaps (proposed, for review, 2026-12-12)
+
+Step 6 was to decide how much of evacuation to build. The measurements
+argue for something else first.
+
+- A disk of small holes strands a fifth to two fifths of itself in
+  gaps too small to list (section 5, "The run of the corrected
+  store").
+- Most of that space would hold the blocks that the workload writes,
+  if the allocator chose a gap for a block and not the next gap for
+  whatever comes (section 5, "The sizes of the gaps"). Nothing is
+  copied, and no reference changes.
+- Evacuation there copies a byte for each byte it frees, on flash,
+  and needs what "Running beside normal work" leaves open: a
+  relocation serialized with the writes of whoever holds the root.
+
+Proposed, in the order of building:
+
+1. **The sweep lists smaller gaps,** down to a floor well under the
+   largest block. The smallest free block as it is now stays the
+   bound for the room that is promised.
+2. **The allocator holds its free blocks by size** as well as by
+   address. For the block that does not fit where the fragment being
+   written ends, it takes the smallest free block that holds the
+   block and a fragment's header. The chain needs no change: a
+   fragment already names the place of the next, wherever that is.
+3. **The room that is promised stays as it is** at first: what the
+   large free blocks are sure to hold. What goes into small gaps is
+   then a gain that the count does not promise, and the large blocks
+   last longer. That alone is the third row of the table: 70, 45 and
+   22 % in the model.
+4. **Admission by size,** for the rest: a write whose blocks are all
+   small is let in for room in small gaps when the large ones are
+   down to the reserve. It needs a count for each size of block and
+   an argument, like the one for the present count, that what is let
+   in can be committed. This is the hard part, and it is not worked
+   out.
+
+What it costs: fragments of 6 to 10 KB where they were 15 to 68 KB,
+so more headers, a longer chain for a mount to follow after a crash,
+and files in more pieces; a free header to read for every gap when a
+segment is taken, where the trial's gaps number 700 to 1,000 a
+segment; and memory for the free blocks that are held.
+
+What it leaves for evacuation: the gaps under the floor; a disk whose
+holes are all smaller than the blocks now written; and the hole of
+one leaf exactly, which no leaf fits for want of a fragment header:
+23 and 30 % of the free space at the two larger leaves, though
+smaller blocks do fit it.
+
+Questions for the author:
+
+- Is this the next thing to build, before any evacuation?
+- The floor. In the model 4,152 bytes gives most of the gain, and
+  256 bytes 6 to 10 points more.
+- Whether admission by size is wanted, or the gain of the third row
+  is enough to go on with.
+- The leaf size. At 4,096 bytes the store as built already writes
+  58 % of the free space again, and at 57,344 bytes 11 %.
+
 ### Running beside normal work (proposed)
 
 - **The mark** runs fully in parallel, for the reasons given above.
@@ -3297,27 +3713,42 @@ needs. Nothing requires it now.
   it restarted. That is corrected: a write is let in only for room
   that the free blocks are sure to have ("The room in free blocks,
   as built"), and on the mount the corrected store did not stick
-  ("The run of the corrected store"). What stays open: of the space removed,
-  60 % came back at leaves of 4,096 bytes and 16 % at 57,344; the
-  rest waits in gaps too small to list until its neighbours die, a
-  fifth to two fifths of the disk. That is the case for evacuation
-  (section 7),
-  or for a smaller free block. At leaves of 4,096 bytes the
-  smallest free block is 8,288 bytes, because navafs lets an index
-  node be 8,192; in one trial with index nodes of 4,096 bytes a
-  quarter more of the space removed was written again ("The room in
-  free blocks, as built").
+  ("The run of the corrected store"). What stays open: of the space
+  removed, 60 % came back at leaves of 4,096 bytes and 16 % at
+  57,344; the rest waits in gaps too small to list until its
+  neighbours die, a fifth to two fifths of the disk. Most of it
+  would take the blocks of the workload if the allocator fitted
+  blocks to gaps, which is proposed (section 7, "Blocks fitted to
+  gaps"). The other remedies are evacuation (section 7) and a
+  smaller free block. At leaves of 4,096 bytes the smallest free
+  block is 8,288 bytes, because navafs lets an index node be 8,192;
+  in one trial with index nodes of 4,096 bytes a quarter more of the
+  space removed was written again ("The room in free blocks, as
+  built").
 - **The cost of a refused write.** On a full disk of 8 GB each
   write that was refused took 21 to 28 ms, against 4 to 7 ms on
   2 GB (section 5, "The long run"). The cause was the commit, which
   visited every held root; it no longer does ("The commit beside
   held roots, as built"). On the mount, on 2 GB, a refused write
   now takes 0.3 to 1.5 ms ("The run with the holes phase", "The run
-  of the corrected store"). What is left is passes of the
-  collector: in the last run one refused write in 150 to 220 ran a
-  pass, and on a disk that filled with nothing removed those passes
-  gain nothing. A pass marks the whole disk, so this cost grows
-  with the disk as well. The disk of 8 GB is not measured again.
+  of the corrected store"). All of that was passes of the collector
+  that found nothing, run after a commit had already made the room.
+  The store no longer runs them ("The pass that a commit makes
+  needless, as built"): in a trial on 1 GB a refused write
+  takes 0.1 to 0.2 ms where it took 1.5 to 2.5, and on the mount, on
+  2 GB, 0.2 to 0.4 ms where it took 0.7 to 1.5. What is left is 13
+  to 15 passes that a write or a commit waited for; which writes is
+  not known.
+  It is not measured on a disk of 8 GB.
+- **The free space after a removal.** Once the `full` phase had
+  removed everything from a full disk of 2 GB, the store reported
+  12 to 16 MB free and nothing available (section 5, "The pass that
+  a commit makes needless, as built"). statfs now has the store
+  look for the space where the room is below the low-water mark
+  ("The space after a removal, as built"). What stays open: above
+  the mark the figure is as late as it was; and whoever asks on a
+  low disk under change pays a commit and a pass each time, which
+  no workload has measured.
 - **The checkpoint** of step 2 is undesigned. It must hold the format
   version, the named roots, each log's tip, the commit number and the
   free-extent map.
@@ -3429,7 +3860,10 @@ author on 2026-12-09.
    it did not stick ("The run of the corrected store"), and a sixth
    to three fifths was written again.**
 6. Decide, from those measurements, whether to build several logs and
-   how much of evacuation.
+   how much of evacuation. **The gaps of a disk of small holes are
+   measured (section 5, "The sizes of the gaps"). Fitting blocks to
+   gaps is proposed before any evacuation (section 7, "Blocks fitted
+   to gaps"); the author has yet to decide.**
 
 ## 11. Files and sources
 

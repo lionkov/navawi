@@ -14,9 +14,13 @@ and `holes` ran by themselves in 12 to 33 minutes a leaf size ("The
 run with the holes phase"); that run left the store stuck at two leaf
 sizes. The store has since been changed to prevent it, and `full` and
 `holes` then ran in 9 to 14 minutes a leaf size without sticking
-("The run of the corrected store"). `sqlite` fails with `cache=mmap`
-and `cache=loose` ("What to look out for", below). The mount options
-are composed from the kernel's documentation of them,
+("The run of the corrected store"). `full` ran once more, in 5
+minutes a leaf size, for a change that spares a full disk two
+thirds of its passes of the collector ("The pass that a commit
+makes needless, as built"), and again for statfs after a removal
+("The space after a removal, as built"). `sqlite` fails with
+`cache=mmap` and `cache=loose` ("What to look out for", below). The
+mount options are composed from the kernel's documentation of them,
 `Documentation/filesystems/9p.rst`.
 
 ## What it needs
@@ -95,7 +99,7 @@ to mean anything, give `REPO` a repository with years of history.
 | `sqlite` | 2,000 transactions of inserts and 2,000 of updates, each synced | Small writes in place, each made durable |
 | `churn` | Unpacks the tree `ROUNDS` times, removing each copy when the next is in place | Reuse of freed space; passes of the collector |
 | `writers` | Two unpacks, the database, and a loop of copies and removals, at once | Several writers |
-| `full` | Fills the disk until a write is refused, removes half, fills it again | What is refused, who waits, and for how long |
+| `full` | Fills the disk until a write is refused, removes half, fills it again, removes all, and asks statfs | What is refused, who waits, and for how long; whether the space of what was removed is reported |
 | `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data | Reuse of space that no whole segment gives back; what the collector cannot list |
 
 `sqlite.py` uses a rollback journal. `JOURNAL=wal` picks the
@@ -168,6 +172,13 @@ How they bear on what is open:
 - **The reserve.** In `full`, refusals of writes that do not lengthen
   a file would show a reserve too small. The script does not tell them
   from refusals of longer files: look at what failed in its output.
+- **The space after a removal.** The last line that `full` prints
+  is what statfs reports once everything is removed: the blocks free
+  and available, of the disk's. All but a few segments should be
+  free. Before statfs had the store look for that space, a disk of
+  2 GB reported 16 MB free and none available (`docs/forward.md`,
+  section 5, "The space after a removal, as built"). The statistics
+  saved after the phase include the pass that statfs ran.
 - **The low-water mark and the rule of the half.** `passes` gives the
   passes and how many began in the background; `waits` gives the
   writes that had to look for room themselves, and for how long. Many

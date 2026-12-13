@@ -30,7 +30,8 @@ type Config struct {
 	// background, if one may find space: the free space less the
 	// blocks not yet committed, as a commit leaves it. Zero is no
 	// such pass; the collector then runs only when a write or a commit
-	// finds no room.
+	// finds no room. It is also the room below which Reclaim looks for
+	// space.
 	Lowwater	uint64
 	Committime	time.Duration	// time between periodic commits
 }
@@ -271,19 +272,71 @@ func (s *Store) countFree() error {
 	return nil
 }
 
-// makeRoom looks for room on the disk for a Write that found none. A
-// commit drops the uncommitted blocks that nothing holds any longer, and
-// tells how much is free. Then the Write waits for the pass of the
-// collector that is under way, if one is, and a pass follows if one may
-// find more than the last did.
-func (s *Store) makeRoom() error {
+// Reclaim looks for the space that files gave up, for a caller about to
+// report what is free. That space is not free until a commit lets the
+// last of it go and a pass of the collector lists it, and a pass runs
+// only when a write or a commit finds no room, or when a commit leaves
+// little. So a full disk whose files were removed reports itself full
+// until the next write that needs room. Where the room is below
+// Config.Lowwater, and a pass may find space that the last did not,
+// Reclaim commits, and runs a pass or waits for the one under way.
+// Space then tells what was found. With more room than that, or with
+// nothing let go since the last pass, Reclaim does nothing.
+func (s *Store) Reclaim() error {
+	bc := s.bc
+	bc.Lock()
+	err, known := bc.err, bc.freeKnown
+	bc.Unlock()
+	if err==nil && !known {
+		err = s.countFree()
+	}
+
+	if err!=nil {
+		return err
+	}
+
+	bc.Lock()
+	stale := bc.garbage && bc.room() < bc.lowwater
+	bc.Unlock()
+	if !stale {
+		return nil
+	}
+
+	// The table of the last commit names what was removed since, and
+	// a pass keeps what it names.
+	err = bc.Commit(1)
+	if err!=nil && err!=ErrFull {
+		return err
+	}
+
+	return s.findRoom()
+}
+
+// makeRoom looks for room on the disk for the blocks bs of a Write that
+// found none, and stores them if it finds the room. A commit drops the
+// uncommitted blocks that nothing holds any longer, and tells how much is
+// free. That alone is often enough: the blocks that later writes replaced
+// count against the room until a commit drops them. If it is not, the
+// Write waits for the pass of the collector that is under way, if one is,
+// and a pass follows if one may find more than the last did.
+func (s *Store) makeRoom(bs []*Block, grows bool) error {
 	defer s.bc.countWait(time.Now(), true)
 	err := s.bc.Commit(1)
 	if err!=nil && err!=ErrFull {
 		return err
 	}
 
-	return s.findRoom()
+	err = s.bc.StoreBlocks(bs, grows)
+	if err!=ErrFull {
+		return err
+	}
+
+	err = s.findRoom()
+	if err!=nil {
+		return err
+	}
+
+	return s.bc.StoreBlocks(bs, grows)
 }
 
 // Id returns the ID that the file root, which the caller holds, has on the

@@ -651,6 +651,83 @@ func TestRoomAfterSegment(t *testing.T) {
 	}
 }
 
+// The blocks that later writes replaced count against the room until a
+// commit drops them. A write that finds no room for that reason commits
+// and goes on: no pass of the collector runs for it. Here a file of 600
+// bytes is rewritten six times for every new file, as a directory is
+// when files are made in it, and its versions on the disk die in gaps too
+// small to list, so that a pass would find nothing.
+func TestRoomAfterCommit(t *testing.T) {
+	const disksz = 16 * 64 * 1024
+
+	quiet := testConfig
+	quiet.Maxuncommitted = 4 * 1024 * 1024
+	quiet.Reserve = 32 * 1024
+	st, _ := newTestStore(t, disksz, quiet)
+	defer st.Close()
+
+	data := make([]byte, 600)
+	dir, err := st.Write(0, 0, 0, len(data), data, BTData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := func() uint64 {
+		st.bc.Lock()
+		defer st.bc.Unlock()
+		return st.bc.cnt.WriteWaits
+	}
+
+	// New files, which stay held, until one is refused.
+	files := 0
+	for ; ; files++ {
+		if files > 4000 {
+			t.Fatal("the disk does not fill")
+		}
+		_, err := st.Write(0, 0, 0, 300, make([]byte, 300), BTData)
+		if err == ErrFull {
+			break
+		}
+		if err != nil {
+			t.Fatalf("file %d: %v", files, err)
+		}
+		for v := 0; v < 6; v++ {
+			data[0]++
+			next, err := st.Write(dir, 0, uint64(len(data)), len(data), data, BTData)
+			if err != nil {
+				t.Fatalf("file %d: version %d of the file that is rewritten: %v", files, v, err)
+			}
+			if err := st.Forget(dir); err != nil {
+				t.Fatal(err)
+			}
+			dir = next
+		}
+	}
+
+	// The writes did wait for commits, many times; and one pass ran,
+	// for the write that the commit made no room for.
+	st.gc.Lock()
+	passes := st.passes
+	st.gc.Unlock()
+	if n := waits(); n < 10 {
+		t.Errorf("%d writes waited for room; the test is of writes that do", n)
+	}
+	if passes > 1 {
+		t.Errorf("%d passes of the collector ran while %d files filled the disk; a commit made the room for all the writes but the last", passes, files)
+	}
+
+	// The disk is full of what was written.
+	sp, err := st.Space()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sp.Avail > 4096 {
+		t.Errorf("the disk that refused a file has room for longer files: %+v", sp)
+	}
+	if got, err := readFile(st, dir); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("the file that was rewritten: %d bytes, error %v", len(got), err)
+	}
+}
+
 // A syncDisk is a memDisk whose Sync can be held, which holds a commit
 // after it has taken its blocks and before it ends.
 type syncDisk struct {
@@ -906,6 +983,124 @@ func TestSpace(t *testing.T) {
 	defer st.Close()
 	if sp := space(); sp.Avail < 2*uint64(conf.Segmentsz) {
 		t.Fatalf("after a restart: %+v", sp)
+	}
+}
+
+// The space of files that were removed is free only after a commit and
+// a pass of the collector, and on a full disk nothing brings a pass
+// about until a write finds no room: the removal itself finds room after
+// a commit. Reclaim looks for the space, for whoever is about to report
+// what is free. It does so only where the room is below the low-water
+// mark and something was let go since the last pass.
+func TestReclaim(t *testing.T) {
+	const nseg = 16
+
+	conf := testConfig
+	conf.Maxuncommitted = 4 * 1024 * 1024
+	conf.Reserve = 32 * 1024
+	conf.Lowwater = 12 * uint64(conf.Segmentsz)
+	st, d := newTestStore(t, nseg*int(conf.Segmentsz), conf)
+	rnd := rand.New(rand.NewSource(11))
+
+	// No pass begins in the background, which would find the space
+	// first if it came in time: the mark is for Reclaim alone.
+	st.bc.Lock()
+	st.bc.onLow = nil
+	st.bc.Unlock()
+	space := func() Space {
+		t.Helper()
+		sp, err := st.Space()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sp
+	}
+	reclaim := func() {
+		t.Helper()
+		if err := st.Reclaim(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(names []string) {
+		t.Helper()
+		for _, name := range names {
+			if err := st.SetRoot(name, IDNull); err != nil {
+				t.Fatalf("taking away %s: %v", name, err)
+			}
+		}
+	}
+
+	// With more room than the mark, a name taken away brings about
+	// neither a commit nor a pass.
+	writeNamed(t, st, "first", make([]byte, 4096))
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatal(err)
+	}
+	remove([]string{"first"})
+	reclaim()
+	st.bc.Lock()
+	ucsize := st.bc.ucsize
+	st.bc.Unlock()
+	if n := passCount(st); n != 0 || ucsize == 0 {
+		t.Fatalf("on a disk with room, %d passes ran, and %d bytes are left uncommitted", n, ucsize)
+	}
+
+	// The disk is filled, and half of its files are removed. The
+	// removal is committed, and the disk still counts as full.
+	names := fill(t, st, rnd, "file", map[string][]byte{})
+	half := len(names) / 2
+	remove(names[:half])
+	if err := st.bc.Commit(1); err != nil {
+		t.Fatal(err)
+	}
+	full, passes := space(), passCount(st)
+	if full.Avail > uint64(conf.Segmentsz) {
+		t.Fatalf("after half of %d files were removed and no pass ran: %+v; the test is of space that is not counted", len(names), full)
+	}
+
+	// Reclaim runs one pass, which finds the space.
+	reclaim()
+	halved := space()
+	if n := passCount(st); n != passes+1 || halved.Avail < full.Total/4 {
+		t.Fatalf("after Reclaim, %d passes ran, and the space is %+v; it was %+v", n-passes, halved, full)
+	}
+
+	// Nothing was let go since: a new file brings about neither a
+	// commit nor a pass.
+	if _, err := st.Write(0, 0, 0, 300, make([]byte, 300), BTData); err != nil {
+		t.Fatal(err)
+	}
+	reclaim()
+	st.bc.Lock()
+	ucsize = st.bc.ucsize
+	st.bc.Unlock()
+	if n := passCount(st); n != passes+1 || ucsize == 0 {
+		t.Fatalf("with nothing let go since the last pass, %d passes ran, and %d bytes are left uncommitted", n-passes-1, ucsize)
+	}
+
+	// The rest is removed, and the removal is not committed. The
+	// table of the last commit names the files, and a pass keeps what
+	// it names: Reclaim commits before the pass.
+	remove(names[half:])
+	reclaim()
+	empty := space()
+	if empty.Avail < full.Total*7/8 {
+		t.Fatalf("after the rest was removed, and Reclaim: %+v; with half removed: %+v", empty, halved)
+	}
+
+	// A store that was just opened reads the lists, finds more room
+	// than the mark, and runs no pass.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if st, err = OpenDisk(d, conf); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	reclaim()
+	if n, sp := passCount(st), space(); n != 0 || sp.Avail+uint64(conf.Segmentsz) < empty.Avail {
+		t.Fatalf("after a restart, %d passes ran, and the space is %+v; it was %+v", n, sp, empty)
 	}
 }
 
