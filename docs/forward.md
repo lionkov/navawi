@@ -110,7 +110,7 @@ Contents:
   70 %, 43 % and 21 % of what had been removed at the three leaf
   sizes, where 60 %, 39 % and 16 % were written before; and the
   pieces of a file there now lie far apart.
-- Committed with this revision of the note: the allocator takes the
+- In 1e397c9: the allocator takes the
   nearest free block that holds a block, a small one before a large
   ("The nearest free block, as built", section 5). In the trial on
   1 GB it writes as much as the choice by size and puts the pieces
@@ -119,6 +119,10 @@ Contents:
   the next extent of a file lay within 64 KB of the last for 82 %,
   70 % and 7 % of the extents, where 35 %, 16 % and 1 % did with
   the choice by size.
+- Committed with this revision of the note: the default leaf is 16,384
+  bytes, where it was 57,344 ("The default leaf, as built", section
+  5). The format stays version 4, and a disk written with another
+  leaf opens as before.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -860,7 +864,8 @@ describes the disk as it is now.
 
 - *The smallest free block* is not 65,552 bytes but follows from the
   configuration: two fragment headers and the largest block the store
-  writes, 57,440 bytes by default. Such a block always holds a
+  writes, 16,480 bytes by default (57,440 when this was built).
+  Such a block always holds a
   fragment with any block and the header of the next fragment, which
   is what the allocator needs. An allocator ignores a listed block
   smaller than its own minimum, so a disk written under another
@@ -1390,7 +1395,7 @@ store was opened.
 largest leaf. A block's length is 16 bits, and `NewBlock` added the
 header's 16 bytes to it in 16 bits: a block longer than 65,519 bytes
 got a buffer of a few bytes, and the store stopped with a panic. The
-default leaf, 57,344 bytes, is below that. `TestLargestBlock` writes,
+default leaf then, 57,344 bytes, was below that. `TestLargestBlock` writes,
 changes, collects and reads back a file with leaves of 65,535 bytes.
 
 **Limits.**
@@ -1630,7 +1635,7 @@ the choice of the leaf size. This builds the means to measure both.
   reads, by the hold rule, so files may be written and the collector
   may run meanwhile. Reads and writes pay nothing for it.
 - For the file it is on, the walk keeps twelve bytes a leaf: 225 MB
-  for a file of 1 TB with the default leaf. It is a tool of
+  for a file of 1 TB with leaves of 57,344 bytes, the default then. It is a tool of
   measurement, not a part of normal work.
 - `readBlock`'s reading and checking of a block's header is now a
   function of its own, `readHeader`, which the walk shares.
@@ -3201,7 +3206,7 @@ change alone. About 1,005 MB are removed.
 
 ### The nearest free block, as built
 
-Committed with this revision of the note. Nothing on the disk changes, and
+Committed in 1e397c9. Nothing on the disk changes, and
 the format stays version 4.
 
 **Why.** On the mount the allocator of "Blocks fitted to gaps" wrote
@@ -3410,6 +3415,76 @@ the run before fitting (`navafs-runs/20261212-145933`). The phase
   the allocator, 18 of the chain, 17 of the hold rule, 27 of the
   mark, 13 of entry leaves, 9 of the format, 18 of the extents, 20
   of the counters, 52 of navafs.
+
+### The default leaf, as built
+
+Committed with this revision of the note. `DefaultConfig.Maxdatablocksz` is
+16,384 bytes, where it was 57,344, and with it the default of
+navafs's `-leaf`. The format stays version 4: the leaf size is not on
+the disk, and a store reads blocks of any size, so a disk written
+with another leaf opens as before and takes leaves of the new size
+from then on. A large free block is then one of 16,480 bytes.
+
+A disk written with leaves of 57,344 bytes, opened with the new
+default:
+
+- Its old leaves are read as they are. A write that changes part of
+  one writes the whole of it again in leaves of the new size.
+- The records of its free lists count the blocks that were large for
+  the store that wrote them, of 57,440 bytes and more. The store
+  with smaller leaves therefore promises less room than its free
+  blocks have, never more, until a pass sweeps a segment or the
+  allocator takes its list; either writes the record anew.
+
+**Why.** The author's choice among the three sizes that every run
+measured, from these figures of the runs on the mount:
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| SQLite, a sync at each commit: write amplification | 1.96 | 3.21 | 7.06 |
+| Writers at once: write amplification | 1.47 | 1.94 | 3.34 |
+| All seven phases: write amplification | 1.09 | 1.23 | 1.65 |
+| Files written whole: write amplification | 1.01 | 1.01 | 1.01 |
+| A disk of small holes: written of what was removed | 70 % | 44 % | 23 % |
+| Filling those holes, MB/s | 2.7 | 5.3 | 4.0 |
+| The writes waited there, s | 69.7 | 5.5 | 5.3 |
+| The last pass on the full disk of 2 GB, s | 0.28 | 0.11 | 0.08 |
+| Reading the tree back, s | 15.3 | 13.5 | 14.7 |
+
+The first four rows are of "The whole run", the next four of "The
+nearest free block, as built", the last of "The second run". At
+16,384 bytes a small change made durable costs half of what it does
+at 57,344, and a disk of small holes gives back twice as much; the
+writes on such a disk do not wait as they do at 4,096, where a pass
+and its lists also cost three times as much on a full disk of 8 GB
+("The long run").
+
+**Limits.** The filling of holes and the waits are of one run at
+each size. No run was of a disk larger than 8 GB, nor of a hard disk.
+
+**Verified.**
+
+- `TestSmallerLeaf` (`format_test.go`): a disk is written with
+  leaves three and a half times those of the store that then opens
+  it, as 57,344 bytes to 16,384, with two files written by turns
+  and one of them removed. The old file reads back; 40 changes to
+  parts of its leaves, each made durable, read back; after a change
+  to every leaf none is longer than the new size; the disk fills,
+  gives back what is let go, and restarts; and no free block covers
+  a live one. The test found what is said above of the records: a
+  check of the records against the lists, made before any pass,
+  failed, and is left out.
+- All tests pass with the new default, and under the race detector.
+  `TestCrash` and `TestCrashFitted` pass for seeds 1–40, and the
+  short suite 40 times in a row.
+- Each safeguard in the earlier lists was removed again in a scratch
+  copy, with the tests that use the default configuration now at
+  the new leaf, and a test failed for each: 7 of the commit beside
+  held roots, 38 of the allocator's choice, 21 of the holes, 57 of
+  the full disk, 28 of the sweep and the allocator, 18 of the
+  chain, 17 of the hold rule, 27 of the mark, 13 of entry leaves, 9
+  of the format, 18 of the extents, 20 of the counters, 52 of
+  navafs.
 
 ## 6. The cleaner
 
@@ -4124,6 +4199,10 @@ the nearest small free block that holds the block, and a large one
 only where no small one does. By address alone it gave up most of
 what fitting gained at the two larger leaf sizes.
 
+Decided by the author after the run of that allocator on the mount,
+2026-12-13: the default leaf is 16,384 bytes (section 5, "The
+default leaf, as built").
+
 ### Running beside normal work (proposed)
 
 - **The mark** runs fully in parallel, for the reasons given above.
@@ -4195,7 +4274,10 @@ what fitting gained at the two larger leaf sizes.
   elsewhere, measured on a full disk of 8 GB (section 5, "The long
   run"): a pass of the collector takes 1.25 s at 4,096 bytes and
   0.40 s at 57,344, and its lists 11.8 MB and 3.9 MB; a reader pays
-  nothing that shows. The leaf size to choose is open.
+  nothing that shows. The author has chosen 16,384 bytes for the
+  default (section 5, "The default leaf, as built"). What is left
+  of the question: at that size a small change made durable still
+  costs 3.21 times its bytes.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -4380,7 +4462,8 @@ author on 2026-12-09.
    not built now. An allocator that chooses by place is built
    (section 5, "The nearest free block, as built") and has run on
    the mount: it writes as much, and the pieces of a file lie
-   together again. Next the leaf size.**
+   together again. The default leaf is then chosen: 16,384 bytes
+   (section 5, "The default leaf, as built").**
 
 ## 11. Files and sources
 

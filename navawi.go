@@ -42,7 +42,7 @@ type Config struct {
 
 var DefaultConfig = Config {
 	Maxblocksz:	 8192,
-	Maxdatablocksz:	65536 - 8192,
+	Maxdatablocksz:	16384,
 	Segmentsz:	16*1024*1024,
 	Dcacheblksz:	2*8192,
 	Dcachesz:	8*1024,

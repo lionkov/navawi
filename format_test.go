@@ -231,3 +231,171 @@ func TestLargestBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A disk written with large leaves opens in a store with smaller ones,
+// as after a change of the default leaf. The old leaves read back; a
+// change to part of one is written in leaves of the new size; and the
+// store fills, gives back its space and restarts as any other.
+func TestSmallerLeaf(t *testing.T) {
+	// As 57,344 bytes to 16,384.
+	large := testConfig
+	large.Maxdatablocksz = 7 * testConfig.Maxdatablocksz / 2
+	st, d := newTestStore(t, 16*64*1024, large)
+	rnd := rand.New(rand.NewSource(5))
+
+	// Two files written by turns, and one of them removed: the lists
+	// then hold free blocks that were large or small for this store.
+	size := 60 * large.Maxdatablocksz
+	data := make([]byte, size)
+	rnd.Read(data)
+	var root, other uint64
+	write := func(st *Store, root *uint64, off int, p []byte) {
+		t.Helper()
+		nroot, err := st.Write(*root, uint64(off), uint64(off+len(p)), len(p), p, BTData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *root != 0 {
+			if err := st.Forget(*root); err != nil {
+				t.Fatal(err)
+			}
+		}
+		*root = nroot
+	}
+	for off := 0; off < size; off += 3000 {
+		n := min(3000, size-off)
+		write(st, &root, off, data[off:off+n])
+		write(st, &other, off, data[off:off+n])
+		if err := st.Sync(root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Forget(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRoot("file", root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	longest := func(st *Store, root uint64) int {
+		t.Helper()
+		n := 0
+		bp, err := st.find(root, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer bp.Release()
+		for moved := true; moved; {
+			if e := &bp.entries[0]; e.Block != nil && len(e.Data) > n {
+				n = len(e.Data)
+			}
+			if moved, err = bp.next(0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return n
+	}
+	check := func(st *Store, root uint64, when string) {
+		t.Helper()
+		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("%s: read %d bytes, error %v", when, len(got), err)
+		}
+	}
+
+	st, err := OpenDisk(d, testConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root, err = st.Root("file"); err != nil {
+		t.Fatal(err)
+	}
+	check(st, root, "with smaller leaves")
+	if n := longest(st, root); n != large.Maxdatablocksz {
+		t.Fatalf("the longest leaf written with large leaves has %d bytes, want %d", n, large.Maxdatablocksz)
+	}
+
+	// Changes to parts of the old leaves, made durable one at a time.
+	for i := 0; i < 40; i++ {
+		chunk := make([]byte, 1+rnd.Intn(2*large.Maxdatablocksz))
+		rnd.Read(chunk)
+		off := rnd.Intn(size - len(chunk))
+		write(st, &root, off, chunk)
+		copy(data[off:], chunk)
+		if err := st.Sync(root); err != nil {
+			t.Fatalf("change %d: %v", i, err)
+		}
+	}
+	check(st, root, "after changes in place")
+
+	// Every old leaf changed in part: none is left of the old size.
+	for off := 100; off < size; off += large.Maxdatablocksz {
+		chunk := make([]byte, 10)
+		rnd.Read(chunk)
+		write(st, &root, off, chunk)
+		copy(data[off:], chunk)
+	}
+	if err := st.Sync(root); err != nil {
+		t.Fatal(err)
+	}
+	check(st, root, "after a change to every leaf")
+	if n := longest(st, root); n > testConfig.Maxdatablocksz {
+		t.Errorf("after a change to every leaf the longest has %d bytes, want %d at the most", n, testConfig.Maxdatablocksz)
+	}
+	if err := st.SetRoot("file", root); err != nil {
+		t.Fatal(err)
+	}
+
+	// The disk is filled, and gives back what is then let go.
+	var files []uint64
+	for {
+		var f uint64
+		p := make([]byte, 5000)
+		nroot, err := st.Write(0, 0, 0, len(p), p, BTData)
+		if err == ErrFull {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		f = nroot
+		if err := st.Sync(f); err != nil {
+			t.Fatalf("file %d: %v", len(files), err)
+		}
+		files = append(files, f)
+	}
+	if len(files) < 20 {
+		t.Fatalf("the disk took %d files", len(files))
+	}
+	for _, f := range files {
+		if err := st.Forget(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if st, err = OpenDisk(d, testConfig); err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if root, err = st.Root("file"); err != nil {
+		t.Fatal(err)
+	}
+	check(st, root, "after a restart")
+	if _, err := checkFree(st, false); err != nil {
+		t.Fatal(err)
+	}
+}
