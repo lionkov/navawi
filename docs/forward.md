@@ -133,7 +133,10 @@ Contents:
   leaves of 4,096, 16,384 and 57,344 bytes, where after the first
   it held 1,712, 1,422 and 1,240. The first round at the largest
   leaf made 334 passes of the collector, where earlier runs of the
-  same sequence made 33 and 12; that is not explained.
+  same sequence made 33 and 12. The cause is found ("The passes
+  of a full disk that takes small changes", section 5): on a full
+  disk each small change that gets in costs the next refused write
+  a pass that finds nothing. The author has decided to leave it.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -3353,9 +3356,10 @@ the run before fitting (`navafs-runs/20261212-145933`). The phase
   faster at 16,384, in one run of each.
 - A file has as many extents as with the choice by size. The choice
   by place moves the pieces nearer; it does not make them fewer.
-- The passes of the phase vary from run to run and are still not
-  explained: 16, 55 and 12 by size; 10, 23 and 33 here, 2.4 s of
-  the 58 at 57,344.
+- The passes of the phase vary from run to run: 16, 55 and 12 by
+  size; 10, 23 and 33 here, 2.4 s of the 58 at 57,344. The cause
+  was found later ("The passes of a full disk that takes small
+  changes").
 - The counts of writes that waited and were refused do not compare
   between the two runs at the two larger sizes. tar goes on through
   the tree after the first refusal, so the counts follow the place
@@ -3593,17 +3597,8 @@ eb86b64. The whole phase took 1,114, 644 and 550 s.
   22.7 s of the 55 s of its filling; the two earlier runs of the
   same sequence made 33 and 12, and the last of them had the same
   store but for its default leaf, which the script sets itself.
-  Not explained. What the code allows: every commit that writes a
-  table of roots says that a pass may find space, so a write that
-  finds no room after such a commit runs a pass, 68 ms here; tar
-  goes on after a refusal, and as long as a few of its writes get
-  through (946 of the 12,565 that waited in that round were not
-  refused), commits and passes follow one another. The trial
-  through the client, which stops at the first refusal, made 4 to
-  7 passes a round. The cost is the wait of a program that goes on
-  writing to a full disk; nothing was lost or refused that should
-  not have been. Why one run makes ten times the passes of another
-  has not been looked into.
+  The part that follows has the cause. Nothing was lost or refused
+  that should not have been.
 
 **Limits.**
 
@@ -3616,6 +3611,88 @@ eb86b64. The whole phase took 1,114, 644 and 550 s.
 - One run at each size and one tree, on the mount as in the
   trial. The client of the trial does not sync after a removal, as
   the script does.
+
+### The passes of a full disk that takes small changes
+
+Found with the store of ed83fde; nothing is changed.
+
+**The sequence again, without a mount.** The first round of the
+`holes` phase through ninep's client, on a disk of 2 GB with the
+tree of the mount's run and leaves of 57,344 bytes. The client goes
+on after a refusal as tar does: it makes the directories again,
+tries each file, leaves short a file whose write is refused, and
+sets the time of each file it made. The server printed each pass
+with what had set it off, and each write that was refused or let in
+with little room to spare. Two runs: 96 passes in the filling, then
+36. The number varies here as on the mount.
+
+**What the server shows.**
+
+- In the first run 92 of the 96 passes listed nothing: they wrote
+  the list of no segment and gained no room, at 51 ms each. All 92
+  were set off by a commit alone: its new table of roots, and the
+  roots of the directories that the commit replaced, let go by the
+  server. No file had been removed, and the allocator had not gone
+  on to another segment.
+- In the second run the pass that found the space of the copies
+  removed left the room 20,808 bytes above the reserve, and there
+  it stayed through the 30 passes that followed. In that time
+  1,594 changes were let in: files made, and writes that needed no
+  more than 20,496 bytes, the leaf of a file after its second write
+  of 10 KB. Their blocks went into small free blocks, which do not
+  count toward the room, so the room did not fall.
+- Each of the 30 passes was run by a write that needed more, most
+  often 30,736 bytes, the leaf after the third write of 10 KB. The
+  write was refused; `makeRoom` committed the changes let in before
+  it; the commit said that a pass might find space; the pass found
+  none; and the write was refused for good. The next file of the
+  tree began the same again.
+- Then the room fell below the reserve. Of the 30,055 attempts that
+  followed, none had anything to commit and none ran a pass.
+
+**So** a full disk has a margin of room above the reserve that is
+smaller than the largest write, and while it lasts every change
+smaller than the margin gets in, and every write larger than it
+commits those changes and runs a pass that finds nothing. The
+number of passes is the number of such writes before the margin is
+gone, and the margin is what the last large free block happened to
+leave. That is the variation between runs: 12, 33 and 334 on the
+mount, 36 and 96 here. Whether the margin of the mount's run was
+large is not known; the room is not in what the script saves.
+
+This is the second limit of "The pass that a commit makes needless,
+as built": a pass for each change made on the full disk that is
+followed by a refused write. tar makes thousands of such changes.
+
+**What it costs.** One mark of the whole disk for each: 68 ms on
+the mount's 2 GB, 22.7 s in all. The mark grows with the disk
+(1.25 s for a pass on a full disk of 8 GB with leaves of 4,096
+bytes), so on a large disk a program that goes on writing to a full
+disk would wait that long for each refusal.
+
+**Why no rule is at hand.** `garbage` is one bit: something on the
+disk may have been let go since the last pass began. To skip the
+pass the store must know that what was let go cannot make room for
+the write.
+
+- The store cannot tell a root that a write replaced from the root
+  of a file that was removed: navafs lets both go with `Forget`.
+  The first frees a few blocks, the second a whole file.
+- Were the bytes let go counted, the count would not bound the room
+  gained. The room is counted in large free blocks, and a block of
+  a few bytes that dies between two small free blocks makes a large
+  one of them.
+- The passes of this sequence wrote no list. What the commits let
+  go was either too small to list or in a segment that the
+  allocator holds, which a pass leaves for a later one; the trial
+  does not tell which, and the store does not know where a block
+  that a write replaced lies.
+
+A rule that skips the pass would therefore refuse, now and then, a
+write that a pass would have let in. **The author has decided to
+leave the store as it is** (section 8, "The cost of a refused
+write"): the cost is the wait of a program that writes to a full
+disk, and no write is refused wrongly.
 
 ## 6. The cleaner
 
@@ -4459,8 +4536,14 @@ default leaf, as built").
   needless, as built"): in a trial on 1 GB a refused write
   takes 0.1 to 0.2 ms where it took 1.5 to 2.5, and on the mount, on
   2 GB, 0.2 to 0.4 ms where it took 0.7 to 1.5. What is left is 13
-  to 15 passes that a write or a commit waited for; which writes is
-  not known.
+  to 15 passes that a write or a commit waited for. Which writes
+  is now known (section 5, "The passes of a full disk that takes
+  small changes"): those larger than the margin of room that a full
+  disk keeps above the reserve, each after smaller changes got in.
+  One run on the mount made 334 such passes in a filling, 22.7 s
+  of its 55. To skip a pass that a commit of small changes sets
+  off would refuse, now and then, a write that the pass would have
+  let in. **Decided: the store stays as it is.**
   It is not measured on a disk of 8 GB.
 - **The free space after a removal.** Once the `full` phase had
   removed everything from a full disk of 2 GB, the store reported
