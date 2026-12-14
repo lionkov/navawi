@@ -87,7 +87,7 @@ Contents:
   run on the author's mount ("The run of the corrected store"): the
   store did not stick at any of the three leaf sizes, and a full disk
   of small holes gave up its copies.
-- Committed with this revision of the note: a write that a commit
+- In c486656: a write that a commit
   makes room for no longer runs a pass of the collector ("The pass
   that a commit makes needless, as built", section 5). No change to
   the format. On the author's mount the `full` phase ran a third of
@@ -95,12 +95,12 @@ Contents:
   An emptied disk then reported 16 MB free and none available: the
   free space after a removal on a full disk was counted later than
   before.
-- Committed with this revision of the note: statfs has the store
+- In c486656: statfs has the store
   look for the space of what was removed, where the room is below
   the low-water mark ("The space after a removal, as built",
   section 5). No change to the format. On the author's mount an
   emptied disk of 2 GB then reported 2,033 to 2,040 MB free.
-- Committed with this revision of the note: blocks fitted to gaps,
+- In 5ba14cd: blocks fitted to gaps,
   steps 1 to 3 ("Blocks fitted to gaps, as built", section 5). The sweep
   lists free blocks down to 4,152 bytes and the allocator puts each
   block into the smallest that holds it; the room that is promised
@@ -110,6 +110,15 @@ Contents:
   70 %, 43 % and 21 % of what had been removed at the three leaf
   sizes, where 60 %, 39 % and 16 % were written before; and the
   pieces of a file there now lie far apart.
+- Committed with this revision of the note: the allocator takes the
+  nearest free block that holds a block, a small one before a large
+  ("The nearest free block, as built", section 5). In the trial on
+  1 GB it writes as much as the choice by size and puts the pieces
+  of a file about where they lay before fitting. On the author's
+  mount it wrote 70 %, 44 % and 23 % of what had been removed, and
+  the next extent of a file lay within 64 KB of the last for 82 %,
+  70 % and 7 % of the extents, where 35 %, 16 % and 1 % did with
+  the choice by size.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -254,10 +263,13 @@ free block: | header 16 | ... |
   no entry holds a block's length.
 - **The allocator** takes the list of the segment with the most in
   large free blocks: it empties the record on the disk, syncs, and
-  then holds the free blocks in memory, by size. A commit writes on
-  where the chain ends for as long as the next block fits, and puts
-  a block that does not into the smallest free block held that has
-  room for it. `Close` puts what is left back on the lists.
+  then holds the free blocks in memory, by address. A commit writes
+  on where the chain ends for as long as the next block fits, and
+  puts a block that does not into the nearest free block held that
+  has room for it: onward in the segment that the chain ends in,
+  then from the start of that segment, then in the other segments
+  held; in each place a small free block before a large one.
+  `Close` puts what is left back on the lists.
 - **Fragment.** What one commit writes at the start of what is left of
   a free block: a header, then blocks. The header holds the fragment's
   size, its number, the address of the next fragment, the ID of the
@@ -2599,7 +2611,7 @@ count is not the cause.
 
 ### The pass that a commit makes needless, as built
 
-Committed with this revision of the note. The disk format does not
+Committed in c486656. The disk format does not
 change.
 
 "The run of the corrected store" left passes of the collector that
@@ -2742,7 +2754,7 @@ the removal of everything at the end.
 
 ### The space after a removal, as built
 
-Committed with this revision of the note. The disk format does not
+Committed in c486656. The disk format does not
 change.
 
 **The fault** is the last finding of the part before: a full disk
@@ -2948,7 +2960,7 @@ less is live, would choose no segment at all.
 
 ### Blocks fitted to gaps, as built
 
-Committed with this revision of the note. The layout of the disk does
+Committed in 5ba14cd. The layout of the disk does
 not change and the format stays version 4; what a free list may hold
 does (below).
 
@@ -2979,7 +2991,9 @@ Steps 1 to 3 of section 7, "Blocks fitted to gaps".
   allocator takes the list of another segment, the one with the most
   in large blocks, as before. What was left of the block that the
   chain leaves is lost until the collector sweeps its segment, as
-  before.
+  before. (The choice was changed after the run on the mount, from
+  the smallest block to the nearest: "The nearest free block, as
+  built", below.)
 - **A fragment names the place of the block to come.** The commit
   tells the allocator the size of the block that its next fragment
   begins with. Before, a fragment named the place after itself, and
@@ -3184,6 +3198,218 @@ change alone. About 1,005 MB are removed.
   mark, 13 of entry leaves, 9 of the format, 18 of the extents, 20
   of the counters, 52 of navafs. Fourteen of them were rewritten for
   the new text of the allocator and run again by themselves.
+
+### The nearest free block, as built
+
+Committed with this revision of the note. Nothing on the disk changes, and
+the format stays version 4.
+
+**Why.** On the mount the allocator of "Blocks fitted to gaps" wrote
+what the model said, and scattered the files that it wrote: it took
+the smallest free block that held a block, wherever in the segments
+held that block lay. Before, the next extent of a file lay within
+64 KB of the last for 91 %, 74 % and 8 % of the extents at the three
+leaf sizes; then for 35 %, 16 % and 1 %, and two fifths to a half lay
+more than a megabyte on, or behind.
+
+**Three choices tried,** in the trial on 1 GB, each in a copy of the
+store as committed (5ba14cd), one run of each.
+
+- *By size:* the smallest free block that holds the block, as
+  committed.
+- *By address:* the first that holds it, onward from the end of the
+  chain in its segment, then from the start of that segment, then in
+  the other segments held.
+- *Nearest small, then nearest large:* in the same places and the
+  same order, the first small free block that holds it, and a large
+  one only where no small one does.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Written after the removal, MB: before fitting | 307 | 187 | 57 |
+| By size | 353 | 236 | 101 |
+| By address | 356 | 196 | 75 |
+| Nearest small, then large | 357 | 235 | 103 |
+| Of it in small free blocks, MB: by size | 61 | 53 | 54 |
+| By address | 60 | 19 | 26 |
+| Nearest small, then large | 58 | 49 | 48 |
+| The next extent within 64 KB: before fitting | 90 % | 54 % | 10 % |
+| By size | 31 % | 10 % | 1 % |
+| By address | 96 % | 53 % | 11 % |
+| Nearest small, then large | 79 % | 54 % | 8 % |
+| The next extent 1 MB or more on, or back: before fitting | 0.3 % | 0.9 % | 24 % |
+| By size | 35 % | 59 % | 74 % |
+| By address | 0.2 % | 0.8 % | 20 % |
+| Nearest small, then large | 0.4 % | 3.9 % | 26 % |
+| The filling, MB/s: by size | 2.6 | 5.5 | 5.9 |
+| By address | 3.0 | 5.8 | 8.3 |
+| Nearest small, then large | 3.0 | 6.7 | 8.5 |
+| The writes waited, s: by size | 26.9 | 6.8 | 6.6 |
+| By address | 27.4 | 3.2 | 1.6 |
+| Nearest small, then large | 22.6 | 4.1 | 2.8 |
+| Extents of a long file: by size | 2.9 | 3.0 | 3.1 |
+| By address | 2.8 | 3.1 | 2.8 |
+| Nearest small, then large | 2.8 | 2.9 | 2.9 |
+
+- The trial shows what the mount showed: by size, a fifth to two
+  fifths of the extents lie behind the one before, and the distances
+  reach the size of a segment.
+- By address puts the files together again, and at the two larger
+  leaf sizes gives up most of what fitting gained. The first free
+  block onward is often a large one, and a small block that goes
+  there takes room that the store promises: 19 and 26 MB went into
+  small free blocks where 53 and 54 did.
+- The third choice writes what the choice by size writes, with the
+  files about where they lay before fitting, and no slower.
+
+**What is built:** the third choice, decided by the author on these
+figures.
+
+- The allocator holds the free blocks of a segment in the order of
+  their addresses.
+- For a block that does not fit where the chain ends, it looks in
+  three kinds of place, in this order: onward from the end of the
+  chain in its segment; that segment from its start; and each of
+  the other segments held, in the order in which they were taken.
+  In each place it takes the first small free block that holds the
+  block and the header of a fragment, and a large one only if the
+  place has no such small one.
+- The rest is as it was: a fragment that fills its free block, and
+  knows nothing of the block to come, names the largest block held;
+  the start of a pass lets go of the small blocks of segments where
+  no large one is held; the room that is promised is counted in the
+  large blocks, and the argument for it does not depend on the
+  order in which free blocks are used.
+- A difference from the copy that was tried: among the other
+  segments, the copy took a small block of any before a large one
+  of any, and the store looks segment by segment. The two differ
+  only where a segment that the chain has left still holds a large
+  block. The trial was run again with the store as built: 356, 241
+  and 99 MB written; 59, 53 and 54 MB of it in small free blocks;
+  the next extent within 64 KB for 79 %, 55 % and 7 %, and 1 MB or
+  more on, or back, for 0.4 %, 4.8 % and 25 %; 3.0, 5.6 and 8.2
+  MB/s. That is the copy's row, within what two runs differ by.
+
+**On the mount:** the author's run of `full` and `holes` on 2 GB
+(`navafs-runs/20261213-182700`), beside the run of the choice by
+size (`navafs-runs/20261213-103522`) and, for where the files lie,
+the run before fitting (`navafs-runs/20261212-145933`). The phase
+`holes`; about 1,005 MB are removed.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Written after the removal, MB: by size | 703 | 437 | 211 |
+| Nearest | 703 | 442 | 230 |
+| Of what was removed: by size | 70 % | 43 % | 21 % |
+| Nearest | 70 % | 44 % | 23 % |
+| Of it in fragments in small free blocks, MB: by size | 123 | 47 | 62 |
+| Nearest | 124 | 40 | 55 |
+| The phase took, s: by size | 254 | 100 | 53 |
+| Nearest | 258 | 84 | 58 |
+| MB/s over the phase: by size | 2.8 | 4.4 | 4.0 |
+| Nearest | 2.7 | 5.3 | 4.0 |
+| Fragments: by size | 69,206 | 20,294 | 6,016 |
+| Nearest | 69,954 | 18,006 | 4,500 |
+| Of them not followed by the next: by size | 69,114 | 19,774 | 5,185 |
+| Nearest | 69,871 | 17,773 | 4,169 |
+| The writes waited, s: by size | 71.5 | 17.2 | 8.2 |
+| Nearest | 69.7 | 5.5 | 5.3 |
+| Passes: by size | 16 | 55 | 12 |
+| Nearest | 10 | 23 | 33 |
+| Extents of a long file of the copy: by size | 4.38 | 5.43 | 7.82 |
+| Nearest | 4.81 | 4.96 | 7.68 |
+| The next extent of a file lies within 64 KB: before fitting | 91 % | 74 % | 8 % |
+| By size | 35 % | 16 % | 1 % |
+| Nearest | 82 % | 70 % | 7 % |
+| It lies more than 1 MB on, or back: before fitting | 0.4 % | 1.4 % | 16.8 % |
+| By size | 39.8 % | 50.1 % | 54.6 % |
+| Nearest | 0.6 % | 2.6 % | 16.7 % |
+| The last pass left in gaps too small to list, MB: by size | 259 | 39 | 31 |
+| Nearest | 261 | 39 | 30 |
+
+- **The pieces of a file lie together again**, nearly as before
+  fitting: within 64 KB for 82 %, 70 % and 7 % of the extents, and
+  more than a megabyte away for 0.6 %, 2.6 % and 16.7 %.
+- **The space written is that of the choice by size**, or a little
+  more: 70 %, 44 % and 23 % of what was removed. The mount agrees
+  with the trial on 1 GB.
+- It writes no slower: the same at 4,096 and 57,344 bytes, a fifth
+  faster at 16,384, in one run of each.
+- A file has as many extents as with the choice by size. The choice
+  by place moves the pieces nearer; it does not make them fewer.
+- The passes of the phase vary from run to run and are still not
+  explained: 16, 55 and 12 by size; 10, 23 and 33 here, 2.4 s of
+  the 58 at 57,344.
+- The counts of writes that waited and were refused do not compare
+  between the two runs at the two larger sizes. tar goes on through
+  the tree after the first refusal, so the counts follow the place
+  in a copy where the disk filled: here just after a copy ended, at
+  both sizes, and some 12,000 writes of the next were refused;
+  there near the end of a copy, and 371 and 856 were. The time the
+  writes waited does compare.
+- `full`, in both its parts, is as it was: nothing into small free
+  blocks, write amplification 1.01, and 2,035 to 2,040 MB free
+  after all is removed.
+
+**Limits.**
+
+- One run on the mount, of one tree, with one client.
+- The trial: one run of each choice, one tree, one client, 1 GB.
+- The search goes through the free blocks held of a segment one by
+  one, for each block that does not fit where the chain ends: at
+  the most some 4,000 in a segment of 16 MB. The filling was no
+  slower for it; the cost was not measured apart.
+- A large free block that is passed over for a small one further on
+  lies behind the chain from then on, and is used when nothing
+  onward holds a block.
+- After a mount the bytes in the small free blocks of one list stay
+  unknown beyond the first pass: the list of the segment that the
+  chain ends in, which no pass sweeps and the allocator takes when
+  it next writes. A test written for this change found it; nothing
+  depends on it.
+
+**Verified.**
+
+- `TestFitNearest` (`fit_test.go`) replaces `TestFitSmallest`: with
+  lists made for it, a block goes into the first small free block
+  onward from the end of the chain, past a large one that lies
+  nearer and though a small one behind would hold it; then into the
+  segment from its start; then into a large block; and a mount
+  follows the chain. `TestFitSameSegment` now expects the segment
+  taken earliest, and `TestFitRelease` a list with the new block.
+- `TestCrashFitted` passes as it did, with 18 to 23 fragments in
+  small free blocks for seeds 1–6.
+- Each part of the allocator's choice was removed in a scratch copy,
+  and a test failed for each: 38 of 38, six of them new. The first
+  run caught 36. Missed: an allocator that looks from the start of
+  the segment, not from the end of the chain, because no block
+  behind the chain would have held the test's block; and a sweep
+  that does not write a list again for its small free blocks alone.
+  `TestFitNearest` now has a block behind that fits, and
+  `TestFitHoles` compares, after the first pass that follows a
+  mount, the allocator's count of the bytes in small free blocks
+  with each list on the disk.
+- The tests that hold a call of the disk's (`background_test.go`,
+  and `TestSweepLeavesTaken`) waited without a deadline when the
+  store did not do what they waited for, and a test that failed
+  while a call of the collector's was held then waited in `Close`
+  for the collector, which hid its message. The waits now end in
+  ten seconds (`await`), and those tests free the disk before
+  `Close` runs. With a fault put in, 13 runs of the suite ended by a
+  timeout; ten of them now fail at once with the test's message.
+  The other three loop in the store, where the fault removes the
+  guard that ends a loop: a free list that goes back, a chain that
+  takes a fragment of any number, a mark that reads every block as
+  IDs.
+- All tests pass, and under the race detector. `TestCrash` and
+  `TestCrashFitted` pass for seeds 1–40, and the short suite 40
+  times in a row.
+- Each safeguard in the earlier lists was removed again in a scratch
+  copy, and a test failed for each: 7 of the commit beside held
+  roots, 21 of the holes, 57 of the full disk, 28 of the sweep and
+  the allocator, 18 of the chain, 17 of the hold rule, 27 of the
+  mark, 13 of entry leaves, 9 of the format, 18 of the extents, 20
+  of the counters, 52 of navafs.
 
 ## 6. The cleaner
 
@@ -3892,6 +4118,12 @@ Decided by the author after the run on the mount, 2026-12-13:
   space written and for the distances between extents.
 - The leaf size stays open until that is settled.
 
+Decided by the author on the trial of three choices, 2026-12-13
+(section 5, "The nearest free block, as built"): the allocator takes
+the nearest small free block that holds the block, and a large one
+only where no small one does. By address alone it gave up most of
+what fitting gained at the two larger leaf sizes.
+
 ### Running beside normal work (proposed)
 
 - **The mark** runs fully in parallel, for the reasons given above.
@@ -3991,11 +4223,13 @@ Decided by the author after the run on the mount, 2026-12-13:
   "Blocks fitted to gaps, as built"): in a trial on 1 GB, 71 % of
   the space came back at leaves of 4,096 bytes where 61 % did, and
   20 % at 57,344 where 11 % did; on the mount, 70 % where 60 and
-  21 % where 16, with the pieces of a file farther apart. What
-  is left waits for admission by size (section 7, "Blocks fitted to
-  gaps", step 4), which the author decides on after the mount has
-  run this; for evacuation (section 7); or for a smaller free
-  block. At leaves of 4,096 bytes the smallest free
+  21 % where 16, with the pieces of a file farther apart; the
+  choice of the nearest free block ("The nearest free block, as
+  built") puts them together again, in a trial and on the mount,
+  and writes as much. What is left waits for admission by size (section
+  7, "Blocks fitted to gaps", step 4), which the author has decided
+  not to build now; for evacuation (section 7); or for a smaller
+  free block. At leaves of 4,096 bytes the smallest free
   block is 8,288 bytes, because navafs lets an index node be 8,192;
   in one trial with index nodes of 4,096 bytes a quarter more of the
   space removed was written again ("The room in free blocks, as
@@ -4143,8 +4377,10 @@ author on 2026-12-09.
    left as it is. That is built (section 5, "Blocks fitted to gaps,
    as built"), and has run on the mount: it writes what the model
    said, and scatters the pieces of a file. Admission by size is
-   not built now. Next: an allocator that chooses by address, tried
-   beside this one; then the leaf size.**
+   not built now. An allocator that chooses by place is built
+   (section 5, "The nearest free block, as built") and has run on
+   the mount: it writes as much, and the pieces of a file lie
+   together again. Next the leaf size.**
 
 ## 11. Files and sources
 

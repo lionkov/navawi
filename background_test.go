@@ -19,12 +19,24 @@ type holdDisk struct {
 	reads     int           // the reads so far
 	held      chan struct{} // receives when a call is held
 	release   chan struct{} // lets the held call return
+	freed     sync.Once     // closes release
 }
 
 func (d *holdDisk) arm(read bool) {
 	d.mu.Lock()
 	d.holdRead, d.holdWrite = read, !read
 	d.mu.Unlock()
+}
+
+// free lets the held call return, and holds no call from here on. A test
+// that arms the disk defers it after Close: if the test fails while a
+// call of the collector's is held, Close would otherwise wait for the
+// collector without end.
+func (d *holdDisk) free() {
+	d.mu.Lock()
+	d.holdRead, d.holdWrite = false, false
+	d.mu.Unlock()
+	d.freed.Do(func() { close(d.release) })
 }
 
 func (d *holdDisk) nreads() int {
@@ -133,6 +145,21 @@ func waitPasses(t *testing.T, st *Store, n uint64) {
 			t.Fatalf("%d passes of the collector have ended, want %d", passCount(st), n)
 		}
 	}
+}
+
+// await receives from c. If nothing arrives in ten seconds the store has
+// gone wrong, and await fails the test, having freed d so that the store
+// can be closed.
+func await[T any](t *testing.T, d *holdDisk, c <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(10 * time.Second):
+	}
+	d.free()
+	t.Fatalf("waited ten seconds for %s", what)
+	panic("not reached")
 }
 
 // returned reports whether a value arrives on c within a short while.
@@ -400,10 +427,11 @@ func TestBackgroundPass(t *testing.T) {
 func TestWriteWaitsForPass(t *testing.T) {
 	st, d, roots, start := lowStore(t)
 	defer st.Close()
+	defer d.free()
 	letGo(t, st, roots[:30])
 	d.arm(true)
 	start()
-	<-d.held
+	await(t, d, d.held, "a pass in the background to read")
 
 	// The pass is in its mark. It has taken the promise of room.
 	sp, err := st.Space()
@@ -426,7 +454,7 @@ func TestWriteWaitsForPass(t *testing.T) {
 	// nothing calls for another.
 	start()
 	d.release <- struct{}{}
-	if err := <-done; err != nil {
+	if err := await(t, d, done, "the write to return"); err != nil {
 		t.Fatalf("the write, after the pass: %v", err)
 	}
 	for end := time.Now().Add(50 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
@@ -444,6 +472,7 @@ func TestWriteWaitsForPass(t *testing.T) {
 func TestCommitWaitsForPass(t *testing.T) {
 	st, d, roots, start := lowStore(t)
 	defer st.Close()
+	defer d.free()
 
 	// With nothing for a pass to find, a file of more blocks than the
 	// free blocks hold. The store would refuse it; the test lets it in.
@@ -469,7 +498,7 @@ func TestCommitWaitsForPass(t *testing.T) {
 	passes := passCount(st)
 	d.arm(true)
 	start()
-	<-d.held
+	await(t, d, d.held, "a pass in the background to read")
 
 	done := make(chan error, 1)
 	go func() { done <- st.Sync(root) }()
@@ -478,7 +507,7 @@ func TestCommitWaitsForPass(t *testing.T) {
 	}
 
 	d.release <- struct{}{}
-	if err := <-done; err != nil {
+	if err := await(t, d, done, "the commit to return"); err != nil {
 		t.Fatalf("the commit, after the pass: %v", err)
 	}
 	if n := passCount(st) - passes; n != 1 {
@@ -508,11 +537,11 @@ func TestCloseStopsPass(t *testing.T) {
 		// follows the mark.
 		d.arm(inMark)
 		start()
-		<-d.held
+		await(t, d, d.held, "a pass in the background to reach the disk")
 		reads := d.nreads()
 		st.gcstopped.Do(func() { close(st.gcstop) })
 		d.release <- struct{}{}
-		<-st.gcexited
+		await(t, d, st.gcexited, "the collector to stop")
 		if n := d.nreads() - reads; n != 0 {
 			t.Errorf("in the mark %v: the pass read %d times after it was told to stop", inMark, n)
 		}

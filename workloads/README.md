@@ -20,7 +20,9 @@ thirds of its passes of the collector ("The pass that a commit
 makes needless, as built"), and again for statfs after a removal
 ("The space after a removal, as built"). `full` and `holes` ran
 again, in 9 to 13 minutes a leaf size, for the allocator that fits
-blocks to gaps ("Blocks fitted to gaps, as built"). `sqlite` fails with
+blocks to gaps ("Blocks fitted to gaps, as built"), and once more,
+in 9 to 13 minutes, for the allocator that takes the nearest free
+block ("The nearest free block, as built"). `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
 `Documentation/filesystems/9p.rst`.
@@ -165,9 +167,10 @@ How they bear on what is open:
   how much could be written where so much was removed. The rest waits
   for neighbours to die, or for evacuation.
 - **Small free blocks.** The store lists free blocks from 4,152
-  bytes and puts each block into the smallest that holds it; it
-  promises room only in those that hold any block, the large ones
-  (`docs/forward.md`, section 5, "Blocks fitted to gaps, as built").
+  bytes and puts each block into the nearest that holds it, a small
+  one before a large; it promises room only in those that hold any
+  block, the large ones (`docs/forward.md`, section 5, "Blocks
+  fitted to gaps, as built" and "The nearest free block, as built").
   The column `small MB` gives the bytes of the fragments that went
   into small free blocks, and the line `holes:` how much of the
   phase's writing did. The same line gives the megabytes that the

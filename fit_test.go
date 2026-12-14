@@ -87,8 +87,8 @@ func fitFree(t *testing.T, sm *SegmentManager, what string, wantFree, wantRoom u
 }
 
 // The free blocks of the second segment in the tests below: one too
-// small to use, three small ones and two large; and those of the third,
-// a small one and a large.
+// small to use, three small ones, two large and a small one after them;
+// and those of the third, a small one and a large.
 var (
 	fitTiny = fitBlock(1, 4096, 200)
 	fitA    = fitBlock(1, 8192, 304)
@@ -96,29 +96,32 @@ var (
 	fitC    = fitBlock(1, 16384, 904)
 	fitD    = fitBlock(1, 20480, 3000)
 	fitE    = fitBlock(1, 28672, 5000)
+	fitH    = fitBlock(1, 36864, 904)
 	fitF    = fitBlock(2, 4096, 504)
 	fitG    = fitBlock(2, 8192, 2400)
 )
 
 func fitLists() map[uint64][]extent {
 	return map[uint64][]extent{
-		1: {fitTiny, fitA, fitB, fitC, fitD, fitE},
+		1: {fitTiny, fitA, fitB, fitC, fitD, fitE, fitH},
 		2: {fitF, fitG},
 	}
 }
 
 // A block that does not fit what is left of the free block that the chain
-// ends in goes to the smallest free block that holds it and the header of
-// a fragment; the next goes on there for as long as it fits. A commit
-// that knows the block to come names its place, and no fragment is
-// written only to lead the chain there. What goes into small free blocks
-// takes none of the room that is promised, which is in the large ones.
-func TestFitSmallest(t *testing.T) {
+// ends in goes to the nearest free block that holds it and the header of
+// a fragment: onward in the segment, a small one before a large, and from
+// the start of the segment when none lies onward. The next block goes on
+// there for as long as it fits. A commit that knows the block to come
+// names its place, and no fragment is written only to lead the chain
+// there. What goes into small free blocks takes none of the room that is
+// promised, which is in the large ones.
+func TestFitNearest(t *testing.T) {
 	d := fitDisk(t, 3, fitLists())
 	sm := fitManager(t, d)
 
 	// The chain ends where no free block is. A fragment leads it to
-	// the smallest block that holds the first block: of the second
+	// the first block that holds the first block: of the second
 	// segment, whose list has the most in large free blocks.
 	frag := fitAlloc(t, sm, 100, fitA.start, 2)
 	large := uint64(3000 + 5000 + 2400)
@@ -132,36 +135,53 @@ func TestFitSmallest(t *testing.T) {
 	}
 	sm.Unlock()
 
-	// The block to come does not fit the rest of the free block: the
-	// fragment names the smallest that it fits.
-	fitCommit(t, sm, frag, 100, 500)
+	// The block to come does not fit the rest of the free block, nor
+	// the next free block: the fragment names the one after that.
+	fitCommit(t, sm, frag, 100, 700)
 	fitFree(t, sm, "a fragment written into a small free block", large, room)
-	frag = fitAlloc(t, sm, 500, fitB.start, 3)
-	fitCommit(t, sm, frag, 500, 1500)
+	frag = fitAlloc(t, sm, 700, fitC.start, 3)
+	fitCommit(t, sm, frag, 700, 1500)
 	fitFree(t, sm, "two fragments written into small free blocks", large, room)
 
-	// A large free block. What the fragment leaves of it is less than
-	// a large free block, and promises no room.
+	// No small free block holds the next: the nearest large one. What
+	// the fragment leaves of it is less than a large free block, and
+	// promises no room.
 	frag = fitAlloc(t, sm, 1500, fitD.start, 4)
 	rest := uint64(3000 - fragmentSize(1500))
 	fitFree(t, sm, "a fragment in a large free block", rest+5000+2400, room-(3000-fitGap))
 	fitCommit(t, sm, frag, 1500, 0)
 
 	// A block that fits goes on where the chain ends.
-	frag = fitAlloc(t, sm, 600, fitD.start+uint64(fragmentSize(1500)), 5)
-	fitCommit(t, sm, frag, 600, 0)
+	frag = fitAlloc(t, sm, 1000, fitD.start+uint64(fragmentSize(1500)), 5)
+	fitCommit(t, sm, frag, 1000, 0)
 
 	// One that does not, of which the commit before knew nothing: a
-	// fragment leads the chain to the smallest block that holds it.
-	frag = fitAlloc(t, sm, 800, fitC.start, 7)
-	fitCommit(t, sm, frag, 800, 0)
+	// fragment leads the chain on. A large free block lies onward, and
+	// past it a small one that holds the block: the small one, though
+	// one behind the end of the chain holds the block as well. What
+	// was left of the free block that the chain leaves is lost.
+	frag = fitAlloc(t, sm, 550, fitH.start, 7)
+	fitFree(t, sm, "a fragment in a small free block past a large one", 5000+2400, room-(3000-fitGap))
+
+	// No free block onward holds the next: the first small one from
+	// the start of the segment that does, though a large one lies
+	// nearer.
+	fitCommit(t, sm, frag, 550, 400)
+	frag = fitAlloc(t, sm, 400, fitB.start, 8)
+
+	// No small free block holds the next: the large one that was
+	// passed over twice.
+	fitCommit(t, sm, frag, 400, 1000)
 
 	sm.Lock()
 	n, nbytes := sm.nfitted, sm.nfittedbytes
 	tip, number := sm.tip, sm.number
 	sm.Unlock()
-	if want := uint64(fragmentSize(100) + fragmentSize(500) + fragmentSize(800)); n != 3 || nbytes != want {
-		t.Errorf("%d fragments of %d bytes are counted as written into small free blocks; want 3 of %d", n, nbytes, want)
+	if want := uint64(fragmentSize(100) + fragmentSize(700) + fragmentSize(550) + fragmentSize(400)); n != 4 || nbytes != want {
+		t.Errorf("%d fragments of %d bytes are counted as written into small free blocks; want 4 of %d", n, nbytes, want)
+	}
+	if tip != fitE.start {
+		t.Errorf("the chain ends at %d; want it in the large free block at %d", tip, fitE.start)
 	}
 
 	// A mount follows the chain through all of them.
@@ -214,7 +234,7 @@ func TestFitRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkListOrder(t, d, nwrites, fitSeg)
-	want := []extent{fitB, fitC, rest, fitE}
+	want := []extent{fitB, fitC, rest, fitE, fitH}
 	first, free, count, err := readList(sm.dc, fitSeg)
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +249,7 @@ func TestFitRelease(t *testing.T) {
 	if free != 5000 || count != 1 || sm.listed[1] != 5000 || sm.nlisted[1] != 1 {
 		t.Fatalf("the record of the list counts %d bytes in %d large free blocks, and the allocator %d in %d; want 5000 in 1", free, count, sm.listed[1], sm.nlisted[1])
 	}
-	if want := uint32(600 + 904 + rest.end - rest.start); sm.small[1] != want {
+	if want := uint32(600 + 904 + 904 + rest.end - rest.start); sm.small[1] != want {
 		t.Errorf("the allocator counts %d bytes in the small free blocks of the list; want %d", sm.small[1], want)
 	}
 	fitFree(t, sm, "the lists after a release", 5000+2400, 5000+2400-2*fitGap)
@@ -242,7 +262,7 @@ func TestFitRelease(t *testing.T) {
 	sm.Lock()
 	held := heldBlocks(sm)
 	sm.Unlock()
-	if want := []extent{fitB, fitC, rest, fitE}; fmt.Sprint(held) != fmt.Sprint(want) {
+	if want := []extent{fitB, fitC, rest, fitE, fitH}; fmt.Sprint(held) != fmt.Sprint(want) {
 		t.Errorf("after a mount the allocator holds %v; want %v", held, want)
 	}
 }
@@ -307,10 +327,11 @@ func fitHeld(sm *SegmentManager) []uint64 {
 	return segs
 }
 
-// Of the free blocks that hold a block, the allocator takes the smallest
-// of the segment that the chain ends in, though another segment has a
-// smaller: the chain then needs no checkpoint. When that segment has
-// none, it takes the smallest of the others.
+// Of the free blocks that hold a block, the allocator takes one of the
+// segment that the chain ends in, though it lies behind the end of the
+// chain and segments taken earlier have one: the chain then needs no
+// checkpoint. When that segment has none, it takes the first of the
+// segment that it took earliest.
 func TestFitSameSegment(t *testing.T) {
 	sm := fitThree(t, -1)
 	if got := fmt.Sprint(fitHeld(sm)); got != "[3 2 1]" {
@@ -324,13 +345,13 @@ func TestFitSameSegment(t *testing.T) {
 	fitCommit(t, sm, frag, 350, 350)
 	frag = fitAlloc(t, sm, 350, fitS1.start+uint64(fragmentSize(350)), 11)
 
-	// The second segment has no block for the next. Of the others
-	// the third has the smallest that holds it, though the fourth,
-	// which the allocator took first, has one as well.
+	// The second segment has no block for the next. The fourth, which
+	// the allocator took first, has one after two that are too small,
+	// and the third has a smaller one that holds it as well.
 	fitCommit(t, sm, frag, 350, 350)
-	fitAlloc(t, sm, 350, fitS2b.start, 12)
-	if sm.ck.addr != fitS2b.start {
-		t.Errorf("the chain went to another segment, and the newest checkpoint names %d, not its end at %d", sm.ck.addr, fitS2b.start)
+	fitAlloc(t, sm, 350, fitS3c.start, 12)
+	if sm.ck.addr != fitS3c.start {
+		t.Errorf("the chain went to another segment, and the newest checkpoint names %d, not its end at %d", sm.ck.addr, fitS3c.start)
 	}
 }
 
@@ -525,6 +546,25 @@ func TestFitHoles(t *testing.T) {
 	check(st)
 	if c, err = st.Collect(); err != nil || c.Swept == 0 || c.Small == 0 {
 		t.Fatalf("the first pass after a mount: %+v, error %v; want lists with small free blocks written", c, err)
+	}
+	// The pass leaves the segment that the chain ends in, whose list
+	// the allocator takes when it next writes.
+	sm := st.sm
+	for seg := range sm.small {
+		if uint64(seg) == sm.tip/sm.segsz {
+			continue
+		}
+		first, _, _, err := readList(st.dc, uint64(seg)*sm.segsz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks, err := sm.readFreeBlocks(uint64(seg)*sm.segsz, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, small := sm.sizes(blocks); sm.small[seg] != small {
+			t.Errorf("after the first pass the allocator counts %d bytes in the small free blocks of segment %d; its list has %d", sm.small[seg], seg, small)
+		}
 	}
 	if c, err = st.Collect(); err != nil || c.Swept != 0 {
 		t.Fatalf("the second pass after a mount: %+v, error %v; want no list written", c, err)

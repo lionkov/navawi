@@ -47,10 +47,10 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 //
 // A commit writes its blocks as a fragment, at the start of what is left
 // of a free block, and goes on there for as long as the next block fits.
-// For a block that does not, it takes the smallest free block held that
-// holds the block and the header of a fragment, in the segment that the
-// chain ends in if that has one; what was left of the other is lost until
-// the collector sweeps its segment. The fragments form a chain: each has
+// For a block that does not, it takes the nearest free block held that
+// holds the block and the header of a fragment, a small one before a
+// large (fit); what was left of the other is lost until the collector
+// sweeps its segment. The fragments form a chain: each has
 // a number, one more than the last, and names the address where the next
 // will be written. A checkpoint record says where the chain starts: it
 // holds the number and the address of a fragment, and every fragment
@@ -171,8 +171,8 @@ type checkpoint struct {
 	roottab		uint64
 }
 
-// The free blocks of a segment that the allocator holds, by size and then
-// by address.
+// The free blocks of a segment that the allocator holds, in the order of
+// their addresses.
 type heldSegment struct {
 	seg	uint64
 	blocks	[]extent
@@ -753,14 +753,7 @@ func (sm *SegmentManager) hold(seg uint64, blocks []extent) {
 	}
 
 	h.blocks = append(h.blocks, blocks...)
-	sort.Slice(h.blocks, func(i, j int) bool {
-		a, b := h.blocks[i], h.blocks[j]
-		if na, nb := a.end-a.start, b.end-b.start; na != nb {
-			return na < nb
-		}
-
-		return a.start < b.start
-	})
+	sort.Slice(h.blocks, func(i, j int) bool { return h.blocks[i].start < h.blocks[j].start })
 
 	n := 0
 	for _, o := range sm.held {
@@ -793,33 +786,85 @@ func (sm *SegmentManager) nheld() int {
 	return n
 }
 
-// fit takes, from the free blocks that the allocator holds, the smallest
-// of at least size bytes: of the segment that the chain ends in, if that
-// has one, so that the chain stays in the segment and needs no
-// checkpoint; and otherwise of any segment. It returns false if no free
-// block held is that large.
+// fit takes, from the free blocks that the allocator holds, the nearest
+// of at least size bytes, so that the blocks of a file lie near each
+// other. It looks in the segment that the chain ends in, onward from the
+// end of the chain and then from the start of the segment: the chain
+// stays in the segment and needs no checkpoint. Then it looks in the
+// other segments, in the order in which the allocator took them. In each
+// of those places it takes the first small free block of that size, and
+// a large one only if the place has no such small one: what goes into a
+// small free block takes none of the room that is promised. It returns
+// false if no free block held is that large.
 // called with sm locked
 func (sm *SegmentManager) fit(size uint64) (extent, bool) {
+	gap := uint64(sm.mingap)
+
+	// first returns the place of the block to take among blocks, or -1.
+	first := func(blocks []extent) int {
+		large := -1
+		for j, e := range blocks {
+			n := e.end - e.start
+			if n < size {
+				continue
+			}
+
+			if n < gap {
+				return j
+			}
+
+			if large < 0 {
+				large = j
+			}
+		}
+
+		return large
+	}
+
 	tipseg := sm.tip / sm.segsz
+	for i, h := range sm.held {
+		if h.seg != tipseg {
+			continue
+		}
+
+		from := sort.Search(len(h.blocks), func(j int) bool { return h.blocks[j].start >= sm.tip })
+		if j := first(h.blocks[from:]); j >= 0 {
+			return sm.unhold(i, from+j), true
+		}
+
+		if j := first(h.blocks[0:from]); j >= 0 {
+			return sm.unhold(i, j), true
+		}
+
+		break
+	}
+
+	for i, h := range sm.held {
+		if h.seg == tipseg {
+			continue
+		}
+
+		if j := first(h.blocks); j >= 0 {
+			return sm.unhold(i, j), true
+		}
+	}
+
+	return extent{}, false
+}
+
+// largest takes the largest free block that the allocator holds. It
+// returns false if the allocator holds none.
+// called with sm locked
+func (sm *SegmentManager) largest() (extent, bool) {
 	best, at := -1, 0
 	for i, h := range sm.held {
-		j := sort.Search(len(h.blocks), func(j int) bool { return h.blocks[j].end-h.blocks[j].start >= size })
-		if j == len(h.blocks) {
-			continue
-		}
+		for j, e := range h.blocks {
+			if best >= 0 {
+				if b := sm.held[best].blocks[at]; e.end-e.start <= b.end-b.start {
+					continue
+				}
+			}
 
-		if h.seg == tipseg {
-			best, at = i, j
-			break
-		}
-
-		if best < 0 {
-			best, at = i, j
-			continue
-		}
-
-		b, e := sm.held[best].blocks[at], h.blocks[j]
-		if e.end-e.start < b.end-b.start {
 			best, at = i, j
 		}
 	}
@@ -829,30 +874,6 @@ func (sm *SegmentManager) fit(size uint64) (extent, bool) {
 	}
 
 	return sm.unhold(best, at), true
-}
-
-// largest takes the largest free block that the allocator holds. It
-// returns false if the allocator holds none.
-// called with sm locked
-func (sm *SegmentManager) largest() (extent, bool) {
-	best := -1
-	for i, h := range sm.held {
-		if best < 0 {
-			best = i
-			continue
-		}
-
-		b, e := sm.held[best].blocks, h.blocks
-		if lb, le := b[len(b)-1], e[len(e)-1]; le.end-le.start > lb.end-lb.start {
-			best = i
-		}
-	}
-
-	if best < 0 {
-		return extent{}, false
-	}
-
-	return sm.unhold(best, len(sm.held[best].blocks)-1), true
 }
 
 // unhold takes the free block at the given place from those of a segment
@@ -911,9 +932,9 @@ func (sm *SegmentManager) more() (bool, error) {
 	}
 }
 
-// find takes the smallest free block of at least size bytes that the
-// allocator holds, and takes the lists of more segments until it holds
-// one. It fails with ErrFull if no list gives one.
+// find takes the nearest free block of at least size bytes that the
+// allocator holds (fit), and takes the lists of more segments until it
+// holds one. It fails with ErrFull if no list gives one.
 // called with sm locked
 func (sm *SegmentManager) find(size uint64) (extent, error) {
 	for {
@@ -1007,8 +1028,12 @@ func (sm *SegmentManager) startPass() {
 	sm.busy[tipseg] = true
 	n := 0
 	for _, h := range sm.held {
-		// The largest is the last.
-		if e := h.blocks[len(h.blocks)-1]; h.seg != tipseg && e.end-e.start < uint64(sm.mingap) {
+		large := h.seg == tipseg
+		for _, e := range h.blocks {
+			large = large || e.end-e.start >= uint64(sm.mingap)
+		}
+
+		if !large {
 			continue
 		}
 
@@ -1245,8 +1270,8 @@ func fragmentSize(datasz uint32) uint32 {
 // AllocFragment gives the place of the next fragment, with room for at
 // least minsz bytes of data, which is the first block, and at most
 // datasz. The place is the end of the chain, if the first block fits
-// what is left of the free block there, and otherwise the smallest free
-// block that holds it. It fails with ErrFull if no free block has the
+// what is left of the free block there, and otherwise the nearest free
+// block that holds it (fit). It fails with ErrFull if no free block has the
 // room.
 func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error) {
 //	debug("SegmentManager.AllocFragment minsz %d datasz %d\n", minsz, datasz)
@@ -1373,8 +1398,8 @@ func (sm *SegmentManager) writeFragment(raw []byte, next, roottab uint64) error 
 // nextsz is the size of the block that the fragment after this one will
 // begin with, or zero if no block waits. The fragment names the place of
 // the next: after itself, if that block and the header of a fragment fit
-// there, and otherwise the smallest free block held that they fit. If
-// none does, the chain stays here and AllocFragment leads it on.
+// there, and otherwise the nearest free block held that they fit (fit).
+// If none does, the chain stays here and AllocFragment leads it on.
 func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab uint64, nextsz uint32) error {
 	datasz = fragmentSize(datasz)
 	if datasz > frag.size {

@@ -1102,6 +1102,7 @@ func TestSweepLeavesTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	defer d.free()
 	var roots []uint64
 	file := func() {
 		t.Helper()
@@ -1124,12 +1125,12 @@ func TestSweepLeavesTaken(t *testing.T) {
 		_, err := st.Collect()
 		done <- err
 	}()
-	<-d.held
+	await(t, d, d.held, "the pass to read")
 	for i := 0; i < 20; i++ {
 		file()
 	}
 	d.release <- struct{}{}
-	if err := <-done; err != nil {
+	if err := await(t, d, done, "the pass to end"); err != nil {
 		t.Fatal(err)
 	}
 
