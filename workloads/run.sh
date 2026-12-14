@@ -29,6 +29,7 @@ TREE=${TREE:-$(go env GOROOT)}	# a source tree with a Go toolchain in bin/
 REPO=${REPO:-$repo}		# a git repository whose history is replayed
 COMMITS=${COMMITS:-200}		# the most commits of it to check out
 ROUNDS=${ROUNDS:-6}		# rounds of the churn phase
+CYCLES=${CYCLES:-5}		# rounds of the holes phase: removals, each with its filling
 CACHE=${CACHE:-none}		# the client's cache mode; not mmap or loose (README.md)
 MSIZE=${MSIZE:-}		# the client's message size; the kernel's default if empty
 PORT=${PORT:-5640}
@@ -301,19 +302,48 @@ before_holes() {
 	discard "$MNT"/holes/b-*
 }
 
-# The disk is filled again, into the pieces that before_holes left. The
-# statistics are saved while it is full, for the report: removing the
-# copies starts a pass of the collector, which the statistics saved after
-# the phase may or may not have.
+# The disk is filled again, into the pieces that before_holes left: the
+# first of $CYCLES rounds. Each round after it removes every other copy
+# on the disk, in the order in which the copies were written, and fills
+# the disk again. So half of what the disk holds goes in each round,
+# old and new alike, and the first copy stays to the end.
+#
+# For the report, each round saves the statistics before its filling and
+# while the disk is full, and adds a line to holes-rounds: the round, the
+# bytes of the files removed, the seconds of the filling, and the bytes
+# of the files on the full disk. The statistics after the phase would
+# not do: removing the copies starts a pass of the collector, which they
+# may or may not have. The first copy that a round writes is measured for
+# how it lies, under the name holes in the first round and holes-N in
+# round N.
 #
 # The phase is the last, because it has left the store stuck (discard,
 # above). The script then goes on to the next leaf size; a phase that
 # came after this one would fail.
 phase_holes() {
 	nomount && return
-	fill "$MNT/holes" c
-	layout holes /holes/c-0
-	curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/holes-filled.json"
+	local round removed t secs gone
+	removed=$(cat "$dir/holes-removed")
+	for round in $(seq 1 "$CYCLES"); do
+		if [ "$round" != 1 ]; then
+			mapfile -t gone < <(printf '%s\n' "$MNT"/holes/* | sort -V | awk 'NR % 2 == 0')
+			removed=$(du -sbc "${gone[@]}" | tail -n 1 | cut -f 1)
+			discard "${gone[@]}"
+			[ ! -e "$dir/stuck" ] || break
+			sync "$MNT"
+		fi
+		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/holes-before-$round.json"
+		t=$(date +%s)
+		fill "$MNT/holes" "c$round"
+		secs=$(($(date +%s) - t))
+		if [ "$round" = 1 ]; then
+			layout holes "/holes/c$round-0"
+		else
+			layout "holes-$round" "/holes/c$round-0"
+		fi
+		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/holes-filled-$round.json"
+		echo "$round $removed $secs $(du -sb "$MNT/holes" | cut -f 1)" >> "$dir/holes-rounds"
+	done
 	discard "$MNT/holes"
 }
 

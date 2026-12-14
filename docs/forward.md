@@ -119,10 +119,21 @@ Contents:
   the next extent of a file lay within 64 KB of the last for 82 %,
   70 % and 7 % of the extents, where 35 %, 16 % and 1 % did with
   the choice by size.
-- Committed with this revision of the note: the default leaf is 16,384
+- In eb86b64: the default leaf is 16,384
   bytes, where it was 57,344 ("The default leaf, as built", section
   5). The format stays version 4, and a disk written with another
   leaf opens as before.
+- Committed with this revision of the note: the `holes` phase of
+  the workloads has rounds ("The rounds of the holes phase, as built",
+  section 5). After the first filling, each round removes every
+  other copy on the disk and fills it again. In a trial on 1 GB the
+  space that the first round left unused came back as its
+  neighbours died, and on the mount (2 GB) the same: after five
+  rounds the full disk holds 1,900, 1,881 and 1,816 MB of files at
+  leaves of 4,096, 16,384 and 57,344 bytes, where after the first
+  it held 1,712, 1,422 and 1,240. The first round at the largest
+  leaf made 334 passes of the collector, where earlier runs of the
+  same sequence made 33 and 12; that is not explained.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -3418,7 +3429,7 @@ the run before fitting (`navafs-runs/20261212-145933`). The phase
 
 ### The default leaf, as built
 
-Committed with this revision of the note. `DefaultConfig.Maxdatablocksz` is
+Committed in eb86b64. `DefaultConfig.Maxdatablocksz` is
 16,384 bytes, where it was 57,344, and with it the default of
 navafs's `-leaf`. The format stays version 4: the leaf size is not on
 the disk, and a store reads blocks of any size, so a disk written
@@ -3485,6 +3496,126 @@ each size. No run was of a disk larger than 8 GB, nor of a hard disk.
   chain, 17 of the hold rule, 27 of the mark, 13 of entry leaves, 9
   of the format, 18 of the extents, 20 of the counters, 52 of
   navafs.
+
+### The rounds of the holes phase, as built
+
+Committed with this revision of the note. Only the workloads
+change: `run.sh`, `report.py` and their README.
+
+**Why.** The `holes` phase removed once and filled once. It told how
+much of what was removed could be written again, 44 % at the default
+leaf, and not what becomes of the rest as the disk goes on being
+used: whether it comes back when its neighbours die, or more is lost
+with each removal. The decision on evacuation (section 10, step 6)
+wants that.
+
+**What is built.**
+
+- The phase has `CYCLES` rounds, 5 if not set. The first is the
+  phase as it was: the disk full of pairs of copies written two at
+  once, one of each pair removed, the disk filled with single copies.
+- Each round after it removes every other copy on the disk, taken
+  in the order in which the copies were written, and fills the disk
+  again. Half of what the disk holds dies in each round, old and
+  new alike; the first copy of all stays to the end.
+- For each round the script saves the statistics before the filling
+  and on the full disk, the bytes of the files removed, the seconds
+  of the filling, and the bytes of the files on the full disk; and
+  it measures how the first copy that the round wrote lies.
+- `report.py` prints a row for each round under the table of the
+  phases. It reads the runs from before the rounds as one round.
+
+**A trial** of the same sequence through ninep's client, without a
+mount: a disk of 1 GB, a tree of 108 MB, five rounds, one run at
+each leaf size, with the store of eb86b64.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Round 1: removed, MB | 495 | 497 | 498 |
+| Written, MB | 358 | 235 | 95 |
+| Written of what was removed, rounds 1 to 5 | 72, 110, 105, 102, 101 % | 47, 126, 113, 109, 100 % | 19, 146, 127, 116, 101 % |
+| Files on the full disk, MB, rounds 1 to 5 | 853, 895, 921, 932, 935 | 732, 822, 879, 917, 919 | 593, 735, 827, 889, 894 |
+| In fragments in small free blocks, MB | 60, 21, 14, 9, 12 | 49, 21, 14, 5, 5 | 47, 12, 0, 3, 2 |
+| In gaps too small to list, MB | 116, 75, 47, 38, 40 | 44, 27, 16, 9, 9 | 34, 19, 11, 7, 7 |
+| MB/s of the filling | 3.1, 5.0, 6.3, 8.3, 6.2 | 6.0, 6.6, 9.6, 9.5, 9.7 | 8.7, 9.4, 9.9, 9.8, 9.3 |
+| The writes waited, s | 20.4, 5.3, 4.5, 4.5, 22.2 | 6.3, 11.8, 5.8, 2.8, 1.2 | 1.9, 0.9, 0.2, 0.4, 0.5 |
+| Extents of a long file of the round's first copy | 2.82, 1.06, 1.02, 1.05, 1.04 | 2.97, 1.04, 1.00, 1.03, 1.02 | 3.06, 1.06, 1.01, 1.02, 1.01 |
+
+- No fault: every removal on the full disk went through, at each
+  size, and the server ended as it should.
+- **What the first round left unused came back.** After the first
+  round more is written than was removed, and by the fifth as much:
+  the full disk then holds 935, 919 and 894 MB of files, where
+  after the first round it held 853, 732 and 593.
+- The gaps too small to list shrink with it, to 40, 9 and 7 MB, and
+  little goes into small free blocks after the second round.
+- The first copy of a later round lies in one piece, or nearly:
+  1.00 to 1.06 extents for a long file, where that of the first
+  round has about 3.
+- The leaf sizes end within 41 MB of each other. What a large leaf
+  loses on a disk of small holes it loses in the first round.
+
+**On the mount.** Run `20261214-050717`: `PHASES=holes`, a disk of
+2 GB, a tree of 222 MB in 10,740 files, five rounds, the store of
+eb86b64. The whole phase took 1,114, 644 and 550 s.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Round 1: removed, MB | 1,003 | 1,009 | 1,009 |
+| Written, MB | 709 | 413 | 231 |
+| Written of what was removed, rounds 1 to 5 | 71, 108, 108, 103, 101 % | 41, 134, 115, 112, 100 % | 23, 146, 126, 112, 100 % |
+| Files on the full disk, MB, rounds 1 to 5 | 1,712, 1,783, 1,862, 1,894, 1,900 | 1,422, 1,647, 1,776, 1,881, 1,881 | 1,240, 1,546, 1,723, 1,818, 1,816 |
+| In fragments in small free blocks, MB | 120, 49, 26, 16, 28 | 40, 14, 10, 1, 1 | 56, 5, 3, 0, 0 |
+| In gaps too small to list, MB | 257, 186, 113, 95, 100 | 38, 22, 11, 10, 10 | 30, 14, 8, 7, 7 |
+| MB/s of the filling | 2.8, 4.1, 5.9, 9.5, 8.3 | 7.0, 10.3, 10.7, 12.6, 12.1 | 4.2, 12.9, 13.9, 12.8, 14.2 |
+| The writes waited, s | 74.8, 27.7, 24.0, 13.9, 37.6 | 12.9, 5.1, 13.9, 5.9, 4.4 | 27.6, 3.2, 0.6, 1.3, 0.8 |
+| Passes of the collector | 11, 12, 11, 10, 13 | 38, 31, 8, 9, 9 | 334, 21, 8, 14, 11 |
+| Extents of a long file of the round's first copy | 4.58, 1.04, 1.07, 1.05, 1.01 | 5.27, 1.02, 1.07, 1.01, 1.09 | 7.64, 1.03, 1.07, 1.03, 1.03 |
+
+- No fault: no removal stuck, at any size or in any round, and the
+  logs of the server and of the phase hold no error.
+- **The mount agrees with the trial.** After the first round more
+  is written than was removed, and by the fifth as much. The full
+  disk then holds 93, 92 and 89 % of its 2,048 MB in files, where
+  after the first round it held 84, 69 and 61 %.
+- The gaps too small to list shrink to 100, 10 and 7 MB. At 4,096
+  bytes they stay at 5 % of the disk; at the default leaf they are
+  half of one percent.
+- A long file of a later round's first copy lies in 1.01 to 1.09
+  extents, where that of the first round has 4.6 to 7.6.
+- The filling of a later round is faster than that of the first:
+  at the default leaf 10 to 13 MB/s, where the first made 7.0.
+- The first round at the default leaf wrote 413 MB, 41 % of what
+  was removed, where the run before this one wrote 442 MB, 44 %,
+  with the same store and sequence. The first round varies by that
+  much from run to run.
+- **The first round at 57,344 bytes made 334 passes**, which took
+  22.7 s of the 55 s of its filling; the two earlier runs of the
+  same sequence made 33 and 12, and the last of them had the same
+  store but for its default leaf, which the script sets itself.
+  Not explained. What the code allows: every commit that writes a
+  table of roots says that a pass may find space, so a write that
+  finds no room after such a commit runs a pass, 68 ms here; tar
+  goes on after a refusal, and as long as a few of its writes get
+  through (946 of the 12,565 that waited in that round were not
+  refused), commits and passes follow one another. The trial
+  through the client, which stops at the first refusal, made 4 to
+  7 passes a round. The cost is the wait of a program that goes on
+  writing to a full disk; nothing was lost or refused that should
+  not have been. Why one run makes ten times the passes of another
+  has not been looked into.
+
+**Limits.**
+
+- **Copies die whole.** A copy that is removed lay among others in
+  pieces, and its neighbours are as likely to die in the same round
+  or the next: free space joins again. Where single files die among
+  files that stay, the holes are of one file and their neighbours
+  live on. The phase does not make such a disk, and says nothing of
+  it.
+- One run at each size and one tree, on the mount as in the
+  trial. The client of the trial does not sync after a removal, as
+  the script does.
 
 ## 6. The cleaner
 
@@ -4463,7 +4594,14 @@ author on 2026-12-09.
    (section 5, "The nearest free block, as built") and has run on
    the mount: it writes as much, and the pieces of a file lie
    together again. The default leaf is then chosen: 16,384 bytes
-   (section 5, "The default leaf, as built").**
+   (section 5, "The default leaf, as built"). For the decision on
+   evacuation, the `holes` phase now repeats its removal and filling
+   (section 5, "The rounds of the holes phase, as built"), and has
+   run on the mount: what the first round leaves unused comes back
+   as its neighbours die, and after five rounds the full disk holds
+   89 to 93 % of its size in files at every leaf size. That is for
+   copies that die whole; a disk where single files die among files
+   that stay is not measured.**
 
 ## 11. Files and sources
 

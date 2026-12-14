@@ -22,7 +22,9 @@ makes needless, as built"), and again for statfs after a removal
 again, in 9 to 13 minutes a leaf size, for the allocator that fits
 blocks to gaps ("Blocks fitted to gaps, as built"), and once more,
 in 9 to 13 minutes, for the allocator that takes the nearest free
-block ("The nearest free block, as built"). `sqlite` fails with
+block ("The nearest free block, as built"). `holes` alone ran with
+five rounds, in 13 to 22 minutes a leaf size ("The rounds of the
+holes phase, as built"). `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
 `Documentation/filesystems/9p.rst`.
@@ -58,7 +60,10 @@ the phase reads from the device with nothing in the server's caches.
 The phase removes the large file and the copy when it has read them.
 Before the `holes` phase the script fills the disk with copies of the
 tree written two at once and removes one of each two; the statistics
-of that are saved under the name `pairs`. `holes` is the last phase
+of that are saved under the name `pairs`. The phase then fills the
+disk again, and that is the first of its `CYCLES` rounds: each round
+after it removes every other copy on the disk, in the order in which
+they were written, and fills the disk again. `holes` is the last phase
 because it has left the store stuck ("What to look out for", below).
 At the end the script unmounts, stops the server, and removes the disk
 file.
@@ -83,6 +88,7 @@ Settings, in the environment:
 | `REPO` | this repository | A git repository whose history is replayed |
 | `COMMITS` | `200` | The most commits of it to check out |
 | `ROUNDS` | `6` | Rounds of the `churn` phase |
+| `CYCLES` | `5` | Rounds of the `holes` phase: removals, each with its filling |
 | `CACHE` | `none` | The client's cache mode: `none` or `readahead` |
 | `MSIZE` | the kernel's default | The client's message size |
 | `NAVAFS_FLAGS` | none | More flags for navafs: `-reserve`, `-lowwater`, `-markmem`, in bytes |
@@ -104,7 +110,7 @@ to mean anything, give `REPO` a repository with years of history.
 | `churn` | Unpacks the tree `ROUNDS` times, removing each copy when the next is in place | Reuse of freed space; passes of the collector |
 | `writers` | Two unpacks, the database, and a loop of copies and removals, at once | Several writers |
 | `full` | Fills the disk until a write is refused, removes half, fills it again, removes all, and asks statfs | What is refused, who waits, and for how long; whether the space of what was removed is reported |
-| `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data | Reuse of space that no whole segment gives back; what the collector cannot list |
+| `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data; then `CYCLES` - 1 times removes every other copy on the disk and fills it again | Reuse of space that no whole segment gives back; what the collector cannot list; whether a disk that is filled and half emptied again and again goes on holding as much |
 
 `sqlite.py` uses a rollback journal. `JOURNAL=wal` picks the
 write-ahead log, which maps a file shared and writable and so needs a
@@ -124,7 +130,9 @@ The extents are measured of the same tree in six places: unpacked
 alone on an empty disk (`unpack`), into space that the collector freed
 (`churn`), beside three other writers (`writers-a`, `writers-b`, and
 `beside`, the copy that the `read` phase reads), on a disk filled once
-already (`full`), and into the pieces that `pairs` left (`holes`). The
+already (`full`), and into the pieces that `pairs` left (`holes`) and those
+that each later round of that phase left (`holes-2` and on, the first
+copy that the round wrote). The
 others are the build
 cache, which several compilers write at once (`build`), the repository
 (`git`), the database (`sqlite`, `writers-db`), and the copy made
@@ -163,18 +171,23 @@ How they bear on what is open:
   against that of `unpack` shows what writing into holes does to
   the files. Those two phases free whole copies of the tree, and so
   whole segments. `holes` frees one of each two copies whose blocks
-  lie among each other, and the line `holes:` under the table tells
-  how much could be written where so much was removed. The rest waits
-  for neighbours to die, or for evacuation.
+  lie among each other, and the table of its rounds, under that of
+  the phases, tells how much could be written where so much was
+  removed. The rest waits for neighbours to die, or for evacuation.
+  The later rounds show which: there half of the copies on the disk
+  die in each round, the neighbours of what was left unused among
+  them, and the column `held MB` tells whether the full disk goes on
+  holding as much.
 - **Small free blocks.** The store lists free blocks from 4,152
   bytes and puts each block into the nearest that holds it, a small
   one before a large; it promises room only in those that hold any
   block, the large ones (`docs/forward.md`, section 5, "Blocks
   fitted to gaps, as built" and "The nearest free block, as built").
   The column `small MB` gives the bytes of the fragments that went
-  into small free blocks, and the line `holes:` how much of the
-  phase's writing did. The same line gives the megabytes that the
-  last pass on the full disk found in gaps too small to list; the
+  into small free blocks, and the table of the rounds of `holes` how
+  much of each round's writing did. The same table gives the
+  megabytes that the last pass on the full disk found in gaps too
+  small to list; the
   line for the last pass of the run gives the same after `full`,
   with what the pass listed in small free blocks. The megabytes
   that the full disk still had free, beyond the reserve, are what

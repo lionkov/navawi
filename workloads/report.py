@@ -28,10 +28,25 @@ the statistics after the phase and those before it:
 A phase named restart is not a phase: the server started anew there, for
 the read phase, and its counters with it. The phase named pairs is what
 the holes phase begins from: the disk filled with copies of the tree
-written two at once, and one of each two removed. Under the table, for
-the holes phase, how much was written into the room of what was removed,
-how much of that went into small free blocks, and whether the store was
-stuck at the end: whether it refused to remove the copies.
+written two at once, and one of each two removed. The holes phase is
+several rounds, each a removal and a filling of the disk; its row is of
+all of them. Under the table, a row for each round, of its filling:
+
+  removed   the bytes of the files removed before it
+  written   the bytes the clients wrote into the room of what was removed
+  %         the second over the first
+  small MB  the bytes of the fragments that went into small free blocks
+  secs, MB/s
+            the time of the filling, and the bytes written over it
+  waited s  how long writes that found no room looked for it
+  passes    passes of the collector
+  held MB   the bytes of the files on the full disk
+  free MB   the free space of the full disk
+  gaps MB   what the last pass on the full disk found in gaps too small
+            to list
+
+and whether the store was stuck at the end: whether it refused to remove
+the copies.
 
 Then the last pass of the run; how the files lie on the disk, from the
 measurements that the phases asked for:
@@ -229,21 +244,46 @@ def read_times(leafdir, snaps):
 
 
 def holes(leafdir, snaps):
-    """For the holes phase: the bytes removed before it, the bytes written
-    in it, the bytes of the fragments that went into small free blocks,
-    and the statistics of the full disk; or None if it did not run."""
+    """The rounds of the holes phase, a line of the table for each: the
+    round, then what the docstring of this file lists. Empty if the phase
+    did not run."""
+    def stats(name):
+        with open(os.path.join(leafdir, name)) as f:
+            return json.load(f)
+
+    rounds = []  # round, bytes removed, seconds, bytes held, statistics before, statistics of the full disk
     try:
-        with open(os.path.join(leafdir, "holes-removed")) as f:
-            removed = int(f.read())
-        with open(os.path.join(leafdir, "holes-filled.json")) as f:
-            filled = json.load(f)
-    except (OSError, ValueError):
-        return None
-    for name, a in snaps:
-        if name == "pairs":
-            fitted = filled["Store"].get("FittedBytes", 0) - a["Store"].get("FittedBytes", 0)
-            return removed, filled["WrittenBytes"] - a["WrittenBytes"], fitted, filled
-    return None
+        with open(os.path.join(leafdir, "holes-rounds")) as f:
+            for line in f:
+                n, removed, secs, held = map(int, line.split())
+                rounds.append((n, removed, secs, held,
+                               stats("holes-before-%d.json" % n), stats("holes-filled-%d.json" % n)))
+    except OSError:
+        # A run from before the phase had rounds: one filling, which
+        # began from the statistics saved under the name pairs.
+        try:
+            with open(os.path.join(leafdir, "holes-removed")) as f:
+                removed = int(f.read())
+            before = [a for name, a in snaps if name == "pairs"]
+            rounds = [(1, removed, None, None, before[0], stats("holes-filled.json"))] if before else []
+        except (OSError, ValueError):
+            pass
+
+    lines = []
+    for n, removed, secs, held, a, b in rounds:
+        d = {key: b["Store"].get(key, 0) - a["Store"].get(key, 0)
+             for key in ("FittedBytes", "WriteWaitTime", "Passes")}
+        written = b["WrittenBytes"] - a["WrittenBytes"]
+        lines.append([
+            n, "%.0f" % (removed / MB), "%.0f" % (written / MB),
+            "%.0f" % (100 * written / removed) if removed else "-",
+            "%.0f" % (d["FittedBytes"] / MB),
+            secs if secs is not None else "-", "%.1f" % (written / MB / secs) if secs else "-",
+            "%.1f" % (d["WriteWaitTime"] / NS), d["Passes"],
+            "%.0f" % (held / MB) if held is not None else "-",
+            "%.0f" % (b["Space"]["Free"] / MB), "%.0f" % (b["Store"]["LastPass"]["Stranded"] / MB),
+        ])
+    return lines
 
 
 COLUMNS = [
@@ -302,14 +342,12 @@ def main():
 
         h = holes(leafdir, snaps)
         if h:
-            removed, written, fitted, filled = h
-            print("holes: %.0f MB written where %.0f MB had been removed, %.0f %%, %.0f MB of it in fragments "
-                  "in small free blocks; the disk then had %.0f MB free, "
-                  "and its last pass found %.0f MB in gaps too small to list" % (
-                      written / MB, removed / MB, 100 * written / removed if removed else 0, fitted / MB,
-                      filled["Space"]["Free"] / MB, filled["Store"]["LastPass"]["Stranded"] / MB))
+            print()
+            table(["holes", "removed MB", "written MB", "%", "small MB", "secs", "MB/s", "waited s", "passes",
+                   "held MB", "free MB", "gaps MB"], h)
             if os.path.exists(os.path.join(leafdir, "stuck")):
                 print("holes: the store was then stuck: it refused to remove the copies")
+            print()
 
         last = snaps[-1][1]
         p = last["Store"]["LastPass"]
