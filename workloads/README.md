@@ -5,7 +5,7 @@ navafs with the Linux kernel's 9P client, drive it with real programs
 at several leaf sizes, and collect the figures on which the open
 thresholds wait.
 
-All nine phases have run on the author's mount, at leaves of 4,096,
+The nine phases other than `thin` have run on the author's mount, at leaves of 4,096,
 16,384 and 57,344 bytes, with `cache=none`: in 17 to 20 minutes for
 each leaf size on a disk of 2 GB, and in 70 minutes on one of 8 GB
 with `ROUNDS=40` and `COMMITS=1000` (`docs/forward.md`, section 5,
@@ -24,7 +24,11 @@ blocks to gaps ("Blocks fitted to gaps, as built"), and once more,
 in 9 to 13 minutes, for the allocator that takes the nearest free
 block ("The nearest free block, as built"). `holes` alone ran with
 five rounds, in 13 to 22 minutes a leaf size ("The rounds of the
-holes phase, as built"). `sqlite` fails with
+holes phase, as built"). `thin` has run its five rounds twice, in
+26 to 34 minutes a leaf size ("The thin phase, as built"); an
+earlier run of it hung in the fifth round at leaves of 4,096
+bytes.
+`sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
 `Documentation/filesystems/9p.rst`.
@@ -63,8 +67,13 @@ tree written two at once and removes one of each two; the statistics
 of that are saved under the name `pairs`. The phase then fills the
 disk again, and that is the first of its `CYCLES` rounds: each round
 after it removes every other copy on the disk, in the order in which
-they were written, and fills the disk again. `holes` is the last phase
-because it has left the store stuck ("What to look out for", below).
+they were written, and fills the disk again. Before the `thin` phase
+the script fills the disk with copies written one after another; the
+statistics of that are saved under the name `copies`. Each of the
+phase's `CYCLES` rounds then removes half of the files on the disk,
+chosen at random among all the copies, and fills the disk again.
+`holes` and `thin` are the last phases because `holes` has left the
+store stuck ("What to look out for", below).
 At the end the script unmounts, stops the server, and removes the disk
 file.
 
@@ -88,7 +97,7 @@ Settings, in the environment:
 | `REPO` | this repository | A git repository whose history is replayed |
 | `COMMITS` | `200` | The most commits of it to check out |
 | `ROUNDS` | `6` | Rounds of the `churn` phase |
-| `CYCLES` | `5` | Rounds of the `holes` phase: removals, each with its filling |
+| `CYCLES` | `5` | Rounds of the `holes` and `thin` phases: removals, each with its filling |
 | `CACHE` | `none` | The client's cache mode: `none` or `readahead` |
 | `MSIZE` | the kernel's default | The client's message size |
 | `NAVAFS_FLAGS` | none | More flags for navafs: `-reserve`, `-lowwater`, `-markmem`, in bytes |
@@ -111,6 +120,7 @@ to mean anything, give `REPO` a repository with years of history.
 | `writers` | Two unpacks, the database, and a loop of copies and removals, at once | Several writers |
 | `full` | Fills the disk until a write is refused, removes half, fills it again, removes all, and asks statfs | What is refused, who waits, and for how long; whether the space of what was removed is reported |
 | `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data; then `CYCLES` - 1 times removes every other copy on the disk and fills it again | Reuse of space that no whole segment gives back; what the collector cannot list; whether a disk that is filled and half emptied again and again goes on holding as much |
+| `thin` | After `copies` has filled the disk, `CYCLES` times removes half of the files on it, chosen at random, and fills it again | The same where single files die among files that stay, so that the neighbours of a hole live on |
 
 `sqlite.py` uses a rollback journal. `JOURNAL=wal` picks the
 write-ahead log, which maps a file shared and writable and so needs a
@@ -130,9 +140,10 @@ The extents are measured of the same tree in six places: unpacked
 alone on an empty disk (`unpack`), into space that the collector freed
 (`churn`), beside three other writers (`writers-a`, `writers-b`, and
 `beside`, the copy that the `read` phase reads), on a disk filled once
-already (`full`), and into the pieces that `pairs` left (`holes`) and those
+already (`full`), into the pieces that `pairs` left (`holes`) and those
 that each later round of that phase left (`holes-2` and on, the first
-copy that the round wrote). The
+copy that the round wrote), and into the holes of single files that
+each round of `thin` left (`thin-1` and on). The
 others are the build
 cache, which several compilers write at once (`build`), the repository
 (`git`), the database (`sqlite`, `writers-db`), and the copy made
@@ -184,8 +195,8 @@ How they bear on what is open:
   block, the large ones (`docs/forward.md`, section 5, "Blocks
   fitted to gaps, as built" and "The nearest free block, as built").
   The column `small MB` gives the bytes of the fragments that went
-  into small free blocks, and the table of the rounds of `holes` how
-  much of each round's writing did. The same table gives the
+  into small free blocks, and the tables of the rounds of `holes` and
+  `thin` how much of each round's writing did. The same table gives the
   megabytes that the last pass on the full disk found in gaps too
   small to list; the
   line for the last pass of the run gives the same after `full`,
@@ -259,8 +270,9 @@ trial without the mount showed. The rest are guesses.
   If the phase cannot remove its copies all the same, the script
   says so, makes the file `stuck` beside the statistics, does not
   ask for the commit that would fail, and goes on to the next leaf
-  size; the report says that the store was stuck. A phase put after
-  `holes` in `PHASES` would then fail.
+  size; the report says that the store was stuck. `thin`, which
+  comes after `holes`, then skips itself; another phase put after
+  `holes` in `PHASES` would fail.
 - **The message size.** No write that the store sees is larger than
   the client's `msize`. The options that the script used are saved in
   `mount-options` beside the statistics.

@@ -123,7 +123,7 @@ Contents:
   bytes, where it was 57,344 ("The default leaf, as built", section
   5). The format stays version 4, and a disk written with another
   leaf opens as before.
-- Committed with this revision of the note: the `holes` phase of
+- In ed83fde: the `holes` phase of
   the workloads has rounds ("The rounds of the holes phase, as built",
   section 5). After the first filling, each round removes every
   other copy on the disk and fills it again. In a trial on 1 GB the
@@ -137,6 +137,18 @@ Contents:
   of a full disk that takes small changes", section 5): on a full
   disk each small change that gets in costs the next refused write
   a pass that finds nothing. The author has decided to leave it.
+- Committed with this revision of the note: a phase `thin` of the
+  workloads, in which single files die among files that stay ("The
+  thin phase, as built", section 5). Each round removes half of the
+  files on a full disk, chosen at random, and fills the disk again.
+  In a trial on 1 GB the full disk holds less with each round, by
+  less each time: after five rounds 907, 869 and 778 MB of files at
+  leaves of 4,096, 16,384 and 57,344 bytes, where the rounds of
+  `holes` ended at 935, 919 and 894, and a long file lies in about
+  two pieces. On the mount, on 2 GB, the full disk held 94, 90 and
+  83 % of its size in files after five rounds, where the rounds of
+  `holes` ended at 93, 92 and 89 %. At 57,344 bytes it had not
+  settled.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -3503,7 +3515,7 @@ each size. No run was of a disk larger than 8 GB, nor of a hard disk.
 
 ### The rounds of the holes phase, as built
 
-Committed with this revision of the note. Only the workloads
+Committed in ed83fde. Only the workloads
 change: `run.sh`, `report.py` and their README.
 
 **Why.** The `holes` phase removed once and filled once. It told how
@@ -3693,6 +3705,188 @@ write that a pass would have let in. **The author has decided to
 leave the store as it is** (section 8, "The cost of a refused
 write"): the cost is the wait of a program that writes to a full
 disk, and no write is refused wrongly.
+
+### The thin phase, as built
+
+Committed with this revision of the note. Only the workloads change:
+`run.sh`, `report.py` and their README. On the mount the phase has
+run its five rounds twice at each leaf size, in four runs: the
+first hung in its fifth round ("The request that had no answer",
+below).
+
+**Why.** In the rounds of the `holes` phase copies die whole: the
+neighbours of a hole die in the same round or the next, and free
+space joins again. That is the first limit of those rounds. The
+decision on evacuation (section 10, step 6) wants the other disk as
+well, where single files die among files that stay: a hole is then
+as wide as one file, and its neighbours live on.
+
+**What is built.**
+
+- A phase `thin`, the last of the script's. Before it the script
+  fills the disk with copies of the tree written one after another,
+  so that each file lies whole; those writes are in the statistics
+  as `copies`.
+- Each of `CYCLES` rounds, 5 if not set, removes half of the files
+  on the disk and fills the disk again with whole copies. The files
+  are chosen one by one, each with a chance of one half, among all
+  the copies, old and new alike.
+- The choice is awk's `rand`, seeded with the number of the round,
+  over the sorted names: the same list of files gives the same
+  choice.
+- For each round the script saves what a round of `holes` saves:
+  the statistics before the filling and on the full disk, the bytes
+  of the files removed, the seconds of the filling, and the bytes of
+  the files on the full disk; and it measures how the first copy
+  that the round wrote lies.
+- If the store refuses a removal the phase stops and marks the
+  store stuck, as `holes` does; and `thin` does not run if `holes`
+  left the store stuck.
+- `report.py` prints the rounds of `thin` in a table like that of
+  `holes`.
+
+**A trial** of the same sequence through ninep's client, without a
+mount: a disk of 1 GB, a tree of 108 MB, five rounds, one run at
+each leaf size, with the store of eb86b64. The disk full of copies
+written one after another held about 990 MB of files at each size.
+Each round removed half of the 80,000 to 100,000 files on the disk.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Removed, MB, rounds 1 to 5 | 488, 489, 475, 463, 463 | 491, 458, 434, 425, 445 | 491, 437, 412, 399, 394 |
+| Written of what was removed | 91, 97, 98, 99, 99 % | 82, 94, 98, 99, 100 % | 68, 93, 96, 98, 99 % |
+| Files on the full disk, MB | 945, 928, 917, 912, 907 | 909, 884, 873, 870, 869 | 836, 805, 790, 782, 778 |
+| In fragments in small free blocks, MB | 14, 19, 22, 24, 25 | 27, 38, 43, 46, 45 | 64, 100, 114, 115, 112 |
+| In gaps too small to list, MB | 39, 55, 61, 67, 70 | 28, 34, 36, 37, 39 | 23, 27, 27, 28, 28 |
+| MB/s of the filling | 4.4, 4.5, 4.3, 4.2, 4.2 | 7.5, 6.0, 5.9, 6.1, 5.6 | 7.4, 6.5, 6.7, 6.6, 7.0 |
+| The writes waited, s | 1.9, 5.4, 2.8, 3.2, 4.1 | 3.0, 4.5, 3.8, 5.2, 6.5 | 1.3, 3.1, 4.4, 2.2, 3.0 |
+| Passes of the collector | 5, 6, 5, 5, 6 | 6, 6, 6, 6, 6 | 5, 5, 6, 6, 6 |
+| Extents of a long file of the round's first copy | 1.42, 1.58, 1.67, 1.81, 1.89 | 1.53, 1.66, 1.97, 2.07, 2.01 | 1.58, 1.85, 2.20, 2.09, 2.16 |
+| Next extent within 64 KB of the last | 68, 76, 76, 79, 78 % | 50, 62, 68, 71, 71 % | 13, 31, 29, 25, 31 % |
+
+- No fault: every removal on the full disk went through, at each
+  size and in each round; the removal of everything at the end went
+  through; and the server ended as it should.
+- **Each round the full disk holds less, and the loss slows.** From
+  one round to the next the files on the full disk fall by 17, 11,
+  5 and 5 MB at 4,096 bytes; by 25, 11, 3 and 1 MB at the default
+  leaf; by 31, 15, 8 and 4 MB at 57,344. At the default leaf the
+  disk has all but settled after five rounds. At the other two it
+  still loses 4 or 5 MB a round.
+- **After five rounds the full disk holds 907, 869 and 778 MB of
+  files**, 89, 85 and 76 % of its 1,024 MB. The disk of whole
+  copies held 97 %, and the trial of the `holes` rounds ended at
+  935, 919 and 894 MB. Files that die singly cost 28, 50 and 116 MB
+  more than copies that die whole.
+- The gaps too small to list grow at 4,096 bytes, from 39 to 70 MB,
+  and have not stopped. At the other sizes they settle at 39 and
+  28 MB.
+- A long file of a round's first copy lies in about two pieces
+  after five rounds, where that of a later round of `holes` lies in
+  one. At 4,096 and 16,384 bytes most of the pieces lie within
+  64 KB of the one before; at 57,344 three in ten do.
+- The filling makes 4.2, 6 and 7 MB/s. The later rounds of the
+  `holes` trial made 5.0 to 8.3, 6.6 to 9.7 and 9.3 to 9.9.
+- **Not all of the room is counted.** Beside the files, the free
+  blocks that the store counts and the gaps too small to list, the
+  full disk of the fifth round has 24, 91 and 182 MB; that of the
+  first has 20, 64 and 138. That is the directories and trees,
+  which should not grow with the leaf, and the small free blocks that
+  took nothing, which no statistic counted then: `Space.Free` has
+  the large free blocks alone, and the pass counts the small ones
+  only of the lists that it writes. They are counted now ("The
+  small free blocks of a full disk", below).
+
+**On the mount.** Three runs of `PHASES=thin`, on a disk of 2 GB
+with a tree of 222 MB in 10,740 files, all with the store of
+eb86b64. Run `20261214-135158` ran four rounds at leaves of 4,096
+bytes and hung in the fifth, for a cause that is not the phase's as
+far as is known (the part that follows). Run `20261214-150252`,
+with the server of the part that follows, ran the five rounds at
+16,384 and at 57,344 bytes, in 29 and 27 minutes. Run
+`20261214-165948`, with the same server, ran the five at 4,096
+bytes, in 34 minutes; the table has that run for 4,096. The disk
+full of copies held 2,006 MB of files at 4,096 bytes and 2,017 at
+the other two.
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Removed, MB | 1,023, 943, 982, 962, 988 | 1,031, 928, 937, 966, 956 | 1,023, 877, 854, 930, 885 |
+| Written of what was removed | 96, 98, 99, 100, 100 % | 91, 96, 98, 99, 100 % | 82, 88, 100, 98, 98 % |
+| Files on the full disk, MB | 1,964, 1,947, 1,936, 1,931, 1,930 | 1,921, 1,881, 1,862, 1,852, 1,848 | 1,837, 1,731, 1,733, 1,718, 1,699 |
+| In fragments in small free blocks, MB | 14, 19, 22, 23, 23 | 14, 23, 23, 24, 24 | 45, 39, 66, 66, 68 |
+| In gaps too small to list, MB | 41, 57, 64, 69, 72 | 25, 31, 33, 34, 34 | 22, 23, 22, 22, 24 |
+| MB/s of the filling | 7.6, 7.0, 7.4, 6.3, 6.1 | 10.2, 9.4, 9.5, 8.5, 7.6 | 11.2, 12.4, 10.3, 9.7, 10.1 |
+| The writes waited, s | 4.5, 8.7, 7.7, 6.6, 10.8 | 3.8, 3.8, 2.2, 3.3, 2.9 | 3.0, 1.0, 2.4, 8.5, 2.9 |
+| Passes of the collector | 7, 10, 10, 9, 8 | 9, 10, 9, 12, 10 | 14, 7, 11, 50, 10 |
+| Extents of a long file of the round's first copy | 1.00, 1.09, 1.41, 1.60, 1.52 | 1.04, 1.20, 1.44, 1.72, 1.82 | 1.03, 1.28, 1.95, 1.89, 2.22 |
+
+- No fault in the two runs that ended: every removal went through,
+  no store stuck, and the script ended as it should.
+- **The run repeats.** The four rounds of the run that hung left
+  1,965, 1,947, 1,937 and 1,932 MB of files on the full disk: within
+  1 MB of the same rounds of the run in the table. A fourth run,
+  `20261214-191521`, of all three sizes with the count of small
+  free blocks ("The small free blocks of a full disk", below),
+  ended at 1,929, 1,850 and 1,700 MB: within 2 MB of the table. Its
+  rounds at 57,344 bytes differ from the table's by as much as
+  10 MB.
+- **The full disk holds 94, 90 and 83 % of its 2,048 MB in files**
+  after five rounds: 1,930, 1,848 and 1,699 MB. The trial on 1 GB
+  held 89, 85 and 76 %. The mount holds more than the trial at
+  every size; the order of the sizes and the shape of the rounds
+  are the same.
+- **Against copies that die whole.** The five rounds of `holes` on
+  the mount ended at 1,900, 1,881 and 1,816 MB. Files that die
+  singly cost 33 MB more at the default leaf and 117 MB more at
+  57,344 bytes. At 4,096 bytes they cost nothing: the disk of
+  `thin` held 30 MB more than that of `holes`.
+- **The two smaller sizes have all but settled; 57,344 has not.**
+  From one round to the next the files on the full disk fall by 17,
+  11, 5 and 1 MB at 4,096 bytes; by 40, 19, 10 and 4 MB at 16,384;
+  at 57,344 by 106 MB, then rise by 2, then fall by 15 and 19.
+- The gaps too small to list grow at 4,096 bytes, as in the trial,
+  from 41 to 72 MB, by 3 MB in the last round. At the other sizes
+  they stand at 34 and 24 MB.
+- **The room that is not counted grows with the leaf and with the
+  rounds.** Beside the files, the free blocks that the store counts
+  and the gaps too small to list, the full disk has 27 MB in the
+  first round and in the fifth at 4,096 bytes; 85 MB in the
+  first and 143 in the fifth at 16,384; 167 and 294 MB at 57,344,
+  a seventh of the disk. That is the directories and trees, and the
+  small free blocks that took nothing. No statistic tells the two
+  apart in these runs, so that the small free blocks hold most of
+  it at the two larger sizes is an inference. The run with the
+  count bears it out ("The small free blocks of a full disk",
+  below).
+- A long file of a round's first copy lies in 1.5, 1.8 and 2.2
+  pieces after five rounds. In the rounds after the first, 67 to
+  83 % of its next extents lie within 64 KB of the last at 4,096
+  bytes, 74 to 77 % at 16,384, and 25 to 53 % at 57,344.
+- The filling makes 6.1 to 7.6 MB/s at 4,096 bytes; 10.2 falling
+  to 7.6 at 16,384; and 10 to 12 at 57,344. The last two rounds of
+  `holes` made 9.5 and 8.3, 12.6 and 12.1, and 12.8 and 14.2.
+- The fourth round at 57,344 bytes made 50 passes of the collector,
+  where the others made 7 to 14, and its writes waited 8.5 s. That
+  is what "The passes of a full disk that takes small changes"
+  describes; the count of passes that found nothing was not taken.
+
+**Limits.**
+
+- On the mount each size has run its five rounds twice, with one
+  tree, on a disk of 2 GB.
+- The trial makes the sequence with another client, which does not
+  sync after a removal and which ends a copy at the first write
+  that is refused. tar goes on to the files that follow, and the
+  small ones among them may fit the small free blocks that the
+  trial left empty. The trial's tree is also another: its files
+  are half as long in the mean. Either may be why the mount held
+  more; which, is not found.
+- The trial is one run at each size, one tree, a disk of 1 GB.
+- Five rounds do not show where the disk settles at 57,344 bytes.
+- A half chosen at random is one extreme, as copies that die whole
+  are the other. The files of a real disk die in groups: a
+  directory, a build, the files of one day.
 
 ## 6. The cleaner
 
@@ -4683,8 +4877,17 @@ author on 2026-12-09.
    run on the mount: what the first round leaves unused comes back
    as its neighbours die, and after five rounds the full disk holds
    89 to 93 % of its size in files at every leaf size. That is for
-   copies that die whole; a disk where single files die among files
-   that stay is not measured.**
+   copies that die whole. For a disk where single files die among
+   files that stay, the `thin` phase is written (section 5, "The
+   thin phase, as built"). In a trial on 1 GB such a disk holds 76
+   to 89 % of its size in files after five rounds, and at two of
+   the three leaf sizes it had not settled. On the mount, on 2 GB,
+   it holds 94, 90 and 83 % after five rounds at 4,096, 16,384 and
+   57,344 bytes. At the default leaf single deaths cost 33 MB of
+   2,048 more than whole ones and the disk has all but settled; at
+   57,344 bytes they cost 117 MB and it still loses 15 to 19 MB a
+   round. One run of the phase hung ("The request that had no
+   answer").**
 
 ## 11. Files and sources
 

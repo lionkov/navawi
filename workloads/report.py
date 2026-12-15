@@ -45,8 +45,13 @@ all of them. Under the table, a row for each round, of its filling:
   gaps MB   what the last pass on the full disk found in gaps too small
             to list
 
-and whether the store was stuck at the end: whether it refused to remove
-the copies.
+The phase named copies is what the thin phase begins from: the disk
+filled with copies of the tree written one after another. The thin
+phase is rounds as well, each the removal of half of the files on the
+disk, chosen at random, and a filling; it has the same table of rounds.
+
+Then whether the store was stuck at the end: whether it refused a
+removal.
 
 Then the last pass of the run; how the files lie on the disk, from the
 measurements that the phases asked for:
@@ -243,34 +248,35 @@ def read_times(leafdir, snaps):
     return out
 
 
-def holes(leafdir, snaps):
-    """The rounds of the holes phase, a line of the table for each: the
-    round, then what the docstring of this file lists. Empty if the phase
-    did not run."""
+def rounds(leafdir, snaps, phase):
+    """The rounds of the phase, holes or thin, a line of the table for
+    each: the round, then what the docstring of this file lists. Empty if
+    the phase did not run."""
     def stats(name):
         with open(os.path.join(leafdir, name)) as f:
             return json.load(f)
 
-    rounds = []  # round, bytes removed, seconds, bytes held, statistics before, statistics of the full disk
+    rs = []  # round, bytes removed, seconds, bytes held, statistics before, statistics of the full disk
     try:
-        with open(os.path.join(leafdir, "holes-rounds")) as f:
+        with open(os.path.join(leafdir, "%s-rounds" % phase)) as f:
             for line in f:
                 n, removed, secs, held = map(int, line.split())
-                rounds.append((n, removed, secs, held,
-                               stats("holes-before-%d.json" % n), stats("holes-filled-%d.json" % n)))
+                rs.append((n, removed, secs, held,
+                           stats("%s-before-%d.json" % (phase, n)), stats("%s-filled-%d.json" % (phase, n))))
     except OSError:
-        # A run from before the phase had rounds: one filling, which
-        # began from the statistics saved under the name pairs.
+        # A run from before the holes phase had rounds: one filling,
+        # which began from the statistics saved under the name pairs.
         try:
             with open(os.path.join(leafdir, "holes-removed")) as f:
                 removed = int(f.read())
             before = [a for name, a in snaps if name == "pairs"]
-            rounds = [(1, removed, None, None, before[0], stats("holes-filled.json"))] if before else []
+            if phase == "holes" and before:
+                rs = [(1, removed, None, None, before[0], stats("holes-filled.json"))]
         except (OSError, ValueError):
             pass
 
     lines = []
-    for n, removed, secs, held, a, b in rounds:
+    for n, removed, secs, held, a, b in rs:
         d = {key: b["Store"].get(key, 0) - a["Store"].get(key, 0)
              for key in ("FittedBytes", "WriteWaitTime", "Passes")}
         written = b["WrittenBytes"] - a["WrittenBytes"]
@@ -340,13 +346,17 @@ def main():
             note("write amplification", r["phase"], leaf, r["wa"])
         table([title for _, title in COLUMNS], lines)
 
-        h = holes(leafdir, snaps)
-        if h:
-            print()
-            table(["holes", "removed MB", "written MB", "%", "small MB", "secs", "MB/s", "waited s", "passes",
-                   "held MB", "free MB", "gaps MB"], h)
+        ran = False
+        for phase in ("holes", "thin"):
+            h = rounds(leafdir, snaps, phase)
+            if h:
+                print()
+                table([phase, "removed MB", "written MB", "%", "small MB", "secs", "MB/s", "waited s", "passes",
+                       "held MB", "free MB", "gaps MB"], h)
+                ran = True
+        if ran:
             if os.path.exists(os.path.join(leafdir, "stuck")):
-                print("holes: the store was then stuck: it refused to remove the copies")
+                print("the store was then stuck: it refused a removal")
             print()
 
         last = snaps[-1][1]

@@ -24,12 +24,12 @@ fi
 MNT=${MNT:-/mnt/navafs}
 LEAVES=${LEAVES:-"4096 16384 57344"}
 DISKMB=${DISKMB:-2048}
-PHASES=${PHASES:-"unpack build git read sqlite churn writers full holes"}
+PHASES=${PHASES:-"unpack build git read sqlite churn writers full holes thin"}
 TREE=${TREE:-$(go env GOROOT)}	# a source tree with a Go toolchain in bin/
 REPO=${REPO:-$repo}		# a git repository whose history is replayed
 COMMITS=${COMMITS:-200}		# the most commits of it to check out
 ROUNDS=${ROUNDS:-6}		# rounds of the churn phase
-CYCLES=${CYCLES:-5}		# rounds of the holes phase: removals, each with its filling
+CYCLES=${CYCLES:-5}		# rounds of the holes and thin phases: removals, each with its filling
 CACHE=${CACHE:-none}		# the client's cache mode; not mmap or loose (README.md)
 MSIZE=${MSIZE:-}		# the client's message size; the kernel's default if empty
 PORT=${PORT:-5640}
@@ -281,6 +281,25 @@ discard() {
 	fi
 }
 
+# discard_files LIST: as discard, for the files that LIST names, one to
+# a line.
+discard_files() {
+	if xargs -r -d '\n' -a "$1" rm -f 2> "$dir/thin-rm.log"; then
+		rm "$dir/thin-rm.log"
+	else
+		echo "  the store is stuck: it refused to remove the files; the first refusals:"
+		head -n 3 "$dir/thin-rm.log"
+		touch "$dir/stuck"
+	fi
+}
+
+# stuck tells whether an earlier phase left the store stuck, so that
+# this one cannot run.
+stuck() {
+	[ -e "$dir/stuck" ] || return 1
+	echo "  skipped: the store is stuck"
+}
+
 # before_holes fills the disk with copies of the tree that are written
 # two at once, so that the blocks of the two lie among each other, and
 # removes one of each two. What it leaves free is in small pieces among
@@ -317,9 +336,9 @@ before_holes() {
 # how it lies, under the name holes in the first round and holes-N in
 # round N.
 #
-# The phase is the last, because it has left the store stuck (discard,
-# above). The script then goes on to the next leaf size; a phase that
-# came after this one would fail.
+# The phase has left the store stuck (discard, above). The thin phase,
+# which follows it, then skips itself, and the script goes on to the
+# next leaf size; another phase that came after this one would fail.
 phase_holes() {
 	nomount && return
 	local round removed t secs gone
@@ -345,6 +364,51 @@ phase_holes() {
 		echo "$round $removed $secs $(du -sb "$MNT/holes" | cut -f 1)" >> "$dir/holes-rounds"
 	done
 	discard "$MNT/holes"
+}
+
+# before_thin fills the disk with copies of the tree, written one after
+# another, so that each file lies whole. Its writes are in the
+# statistics under the name copies.
+before_thin() {
+	nomount && return
+	stuck && return
+	fill "$MNT/thin" a
+}
+
+# Single files die among files that stay. Each of $CYCLES rounds removes
+# half of the files on the disk, chosen at random among all the copies,
+# old and new alike, and fills the disk again with whole copies. A hole
+# is then of one file, or of the few that lay together and were chosen,
+# and its neighbours live on. In the holes phase copies die whole, and
+# the neighbours of a hole die with it or soon after. The choice is the
+# same from run to run: awk's rand, seeded with the number of the round,
+# over the sorted names.
+#
+# Each round saves what a round of the holes phase saves, under the name
+# thin: the statistics before its filling and while the disk is full,
+# and a line of thin-rounds. The first copy that round N writes is
+# measured for how it lies, under the name thin-N.
+phase_thin() {
+	nomount && return
+	stuck && return
+	local round removed t secs
+	for round in $(seq 1 "$CYCLES"); do
+		find "$MNT/thin" -type f | LC_ALL=C sort |
+			awk -v seed="$round" 'BEGIN { srand(seed) } rand() < 0.5' > "$dir/thin-gone"
+		removed=$(xargs -r -d '\n' -a "$dir/thin-gone" stat -c %s | awk '{ s += $1 } END { print s + 0 }')
+		discard_files "$dir/thin-gone"
+		[ ! -e "$dir/stuck" ] || break
+		sync "$MNT"
+		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/thin-before-$round.json"
+		t=$(date +%s)
+		fill "$MNT/thin" "c$round"
+		secs=$(($(date +%s) - t))
+		layout "thin-$round" "/thin/c$round-0"
+		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/thin-filled-$round.json"
+		echo "$round $removed $secs $(du -sb "$MNT/thin" | cut -f 1)" >> "$dir/thin-rounds"
+	done
+	rm -f "$dir/thin-gone"
+	discard "$MNT/thin"
 }
 
 # The disk is filled until a write is refused; half of what filled it is
@@ -434,6 +498,11 @@ for leaf in $LEAVES; do
 		if [ "$phase" = holes ]; then
 			attempt before-holes before_holes
 			snap pairs
+		fi
+
+		if [ "$phase" = thin ]; then
+			attempt before-thin before_thin
+			snap copies
 		fi
 
 		attempt "$phase" "phase_$phase"
