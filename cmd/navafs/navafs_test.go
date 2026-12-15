@@ -1711,6 +1711,69 @@ func TestStats(t *testing.T) {
 	}
 }
 
+// A countConn counts the bytes that pass through a connection.
+type countConn struct {
+	net.Conn
+	read, written atomic.Uint64
+}
+
+func (c *countConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.read.Add(uint64(n))
+	return n, err
+}
+
+func (c *countConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.written.Add(uint64(n))
+	return n, err
+}
+
+// The server counts the requests that it begins and those that it
+// answers, with their bytes. Once the client has its answers, as many are
+// answered as were begun, and the bytes are those that passed through the
+// connection, whether a request succeeded or failed.
+func TestRequestCounters(t *testing.T) {
+	tf := newTestFs(t, "9P2000.L")
+	sc, cc := net.Pipe()
+	fs.NewConn(sc)
+	conn := &countConn{Conn: cc}
+	c, err := clnt.MountConnVersion(conn, "", 8192, ninep.OsUsers.Uid2User(os.Geteuid()), tf.version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf.clients = append(tf.clients, c)
+
+	data := make([]byte, 100000)
+	rand.New(rand.NewSource(12)).Read(data)
+	writeFile(t, c, "/f", data)
+	if got := readFile(t, c, "/f"); !bytes.Equal(got, data) {
+		t.Fatal("the file read differs from the file written")
+	}
+	if _, err := c.FWalk("/missing"); err == nil {
+		t.Fatal("a walk to a file that does not exist succeeded")
+	}
+
+	st, err := stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Requests < 4 || st.Answered != st.Requests || st.RequestBytes != conn.written.Load() || st.ReplyBytes != conn.read.Load() {
+		t.Errorf("%d requests begun and %d answered, %d bytes of requests and %d of answers; the client sent %d bytes and received %d",
+			st.Requests, st.Answered, st.RequestBytes, st.ReplyBytes, conn.written.Load(), conn.read.Load())
+	}
+}
+
+// The server writes the stacks of its goroutines: the one that asks is
+// among them.
+func TestGoroutines(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveGoroutines(rec, httptest.NewRequest(http.MethodGet, "/navafs/goroutines", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "TestGoroutines") {
+		t.Errorf("the goroutines over HTTP: status %d: %s", rec.Code, rec.Body)
+	}
+}
+
 // The server reports how the files under a path lie on the disk: a file
 // written alone is in one piece, and two written in turns are not.
 func TestExtents(t *testing.T) {

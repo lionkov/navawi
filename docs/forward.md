@@ -137,7 +137,7 @@ Contents:
   of a full disk that takes small changes", section 5): on a full
   disk each small change that gets in costs the next refused write
   a pass that finds nothing. The author has decided to leave it.
-- Committed with this revision of the note: a phase `thin` of the
+- In cc6c6b8: a phase `thin` of the
   workloads, in which single files die among files that stay ("The
   thin phase, as built", section 5). Each round removes half of the
   files on a full disk, chosen at random, and fills the disk again.
@@ -149,6 +149,15 @@ Contents:
   83 % of its size in files after five rounds, where the rounds of
   `holes` ended at 93, 92 and 89 %. At 57,344 bytes it had not
   settled.
+- Committed with this revision of the note: navafs counts the 9P requests
+  that it begins and answers, with their bytes, and serves the
+  stacks of its goroutines ("The request that had no answer",
+  section 5). The run of `thin` on the mount hung in its fifth
+  round: tar waited for an answer, and the server had no request in
+  hand. The cause is not found. The counters and the stacks are to
+  tell, the next time, whether the kernel, ninep or navafs lost the
+  request. The three runs after it, with the counters, did not
+  hang.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -376,7 +385,7 @@ records it, and a fragment that does not holds the one before.
 | Tool | Purpose |
 |---|---|
 | `cmd/navafmt` | Format a disk |
-| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters and the clients' writes, reads and syncs, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters, the clients' writes, reads and syncs, and the 9P requests begun and answered with their bytes, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk; `/navafs/goroutines` gives the stack of every goroutine of the server |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
 | `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
@@ -3708,7 +3717,7 @@ disk, and no write is refused wrongly.
 
 ### The thin phase, as built
 
-Committed with this revision of the note. Only the workloads change:
+Committed in cc6c6b8. Only the workloads change:
 `run.sh`, `report.py` and their README. On the mount the phase has
 run its five rounds twice at each leaf size, in four runs: the
 first hung in its fifth round ("The request that had no answer",
@@ -3887,6 +3896,115 @@ the other two.
 - A half chosen at random is one extreme, as copies that die whole
   are the other. The files of a real disk die in groups: a
   directory, a build, the files of one day.
+
+### The request that had no answer
+
+Committed with this revision of the note: `cmd/navafs` and its test. The
+store and the format are untouched.
+
+**What happened.** Run `20261214-135158` hung in the fifth round of
+`thin` at leaves of 4,096 bytes, while tar wrote the fourth copy of
+the filling. It is the one hang of its kind in the 22 runs under
+`navafs-runs`. What was seen before the server was stopped:
+
+- tar waited in the kernel's 9P client for an answer, for 17
+  minutes in the end. It held no file open: it had written two
+  files of a directory and was about to make the third.
+- The server used no processor. It answered its statistics page and
+  reported 124 MB available: the disk was not full.
+- A second client, over a connection of its own, listed the same
+  directory, made a file at the root and made a directory beside
+  tar's files, each at once. The tree and the store were free.
+- On the kernel's connection every byte sent had been received, in
+  both directions, and nothing had passed since the hang began. The
+  connection had carried 27.6 million messages each way.
+- The kernel's log has no line about 9P.
+
+**The stacks.** The server was then killed with SIGQUIT, which
+prints the stack of every goroutine (`leaf-4096/navafs.log` of the
+run). None had a request in hand. The reader of the kernel's
+connection waited on the socket and the sender waited for an answer
+to send, both for 17 minutes. No handler of navafs ran; the
+collector and the commit process were idle.
+
+**So** the server had answered, as far as it knew, every request
+that it had begun, and tar waited. Three causes fit, and what is
+left of the run does not tell them apart:
+
+1. The kernel's client did not send tar's request, or lost the
+   wake-up for its answer. This kernel (7.0.0-1025-nvidia) has
+   failed in its 9P client before, with `cache=mmap`
+   (`workloads/README.md`, "What to look out for"); the run used
+   `cache=none`.
+2. The server received the request and never began it, or began it
+   and returned without an answer: ninep's handling of a tag that
+   is used again, or a handler of navafs. Reading the handlers of
+   navafs found none that returns without an answer; the reading
+   was not thorough.
+3. An answer was sent shorter than its header says, and the kernel
+   waits for the rest.
+
+Nothing ties the hang to the phase, which makes, removes and writes
+files as the other phases do.
+
+**What is built,** so that the next hang tells which:
+
+- `/navafs/stats` has four more numbers, for all the connections
+  together: `Requests`, the 9P requests that the server began to
+  serve; `Answered`, those that it answered; `RequestBytes` and
+  `ReplyBytes`, the bytes of the requests and of the answers.
+  navafs counts them in ninep's hooks around a request, with four
+  atomic additions for each request and no lock.
+- `/navafs/goroutines` gives the stack of every goroutine, as
+  SIGQUIT does, without ending the server.
+
+**How to read them** when a client waits and the server is idle.
+`ss -ti` shows the bytes that the server's socket received and
+sent; a mount has one connection, so the numbers of navafs are that
+connection's as long as no other 9P client has connected.
+
+- A handler in the stacks: the request waits in the server, and the
+  stack says for what.
+- No handler, and more requests begun than answered: a handler
+  returned without an answer.
+- The socket received more than `RequestBytes`: ninep holds a
+  request that it never began.
+- `ReplyBytes` is more than the socket sent: an answer was not
+  sent, or not whole.
+- All equal: the server answered everything, and the fault is the
+  kernel's.
+
+**How it was verified.** `TestRequestCounters` writes and reads a
+file and makes a request that fails, over a connection that counts
+its bytes: as many requests are answered as begun, and the two
+byte counts are those of the connection. `TestGoroutines` finds its
+own stack in the page. `go build ./... && go vet ./...`; `go test
+./...`; `go test -race ./cmd/navafs`. On a scratch server a copy of
+a directory made 79 requests, all answered, and the page listed the
+server's goroutines. On the mount, the three runs after the hang
+made 28 to 30 million requests a leaf size; at each of the 78 times
+that the script saved the statistics, as many were answered as
+begun. None of them hung.
+
+**Limits.**
+
+- The cause of the hang is not found, and nothing is fixed. The
+  numbers tell only at the next hang, and it took 19 runs to see
+  the first.
+- On the mount the byte counts were not compared with the socket's.
+- A flush disturbs the counts: a request that was flushed is
+  counted as answered, with the bytes of an answer that is not
+  sent, and one flushed before it began is not counted as begun.
+  The kernel flushes a request when a signal interrupts the program
+  that waits for it.
+- The numbers are of all the connections together. A second client
+  that connects makes them unequal to one socket's.
+
+**Seen on the way.** ninep does not close the socket of a
+connection whose client has hung up: the reader returns, and the
+socket stays half closed until the Go runtime collects it. Four
+connections of the second client stood so for minutes. It keeps a
+descriptor for a while, and is not the cause of the hang.
 
 ## 6. The cleaner
 
@@ -4739,6 +4857,12 @@ default leaf, as built").
   off would refuse, now and then, a write that the pass would have
   let in. **Decided: the store stays as it is.**
   It is not measured on a disk of 8 GB.
+- **The request that had no answer.** One run on the mount hung:
+  tar waited for an answer to a 9P request, and the server had no
+  request in hand (section 5, "The request that had no answer").
+  Whether the kernel, ninep or navafs lost it is not known. navafs
+  now counts its requests and serves its stacks, to tell at the
+  next hang. The three runs after it did not hang.
 - **The free space after a removal.** Once the `full` phase had
   removed everything from a full disk of 2 GB, the store reported
   12 to 16 MB free and nothing available (section 5, "The pass that

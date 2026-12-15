@@ -60,6 +60,22 @@ func qidOf(f *File) *ninep.Qid {
 	return &qid
 }
 
+// ReqProcess and ReqRespond are ninep's hooks around a request: the first
+// runs the request, the second finishes one that has its answer, before
+// the answer is sent. They do what ninep does without them, and count the
+// requests for the statistics.
+func (*Fs) ReqProcess(req *srv.Req) {
+	counters.requests.Add(1)
+	counters.tbytes.Add(uint64(req.Tc.Size))
+	req.Process()
+}
+
+func (*Fs) ReqRespond(req *srv.Req) {
+	counters.answered.Add(1)
+	counters.rbytes.Add(uint64(req.Rc.Size))
+	req.PostProcess()
+}
+
 func (*Fs) ConnOpened(conn *srv.Conn) {
 	if conn.Srv.Debuglevel > 0 {
 		log.Println("connected")

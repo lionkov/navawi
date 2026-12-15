@@ -26,8 +26,8 @@ block ("The nearest free block, as built"). `holes` alone ran with
 five rounds, in 13 to 22 minutes a leaf size ("The rounds of the
 holes phase, as built"). `thin` has run its five rounds twice, in
 26 to 34 minutes a leaf size ("The thin phase, as built"); an
-earlier run of it hung in the fifth round at leaves of 4,096
-bytes.
+earlier run of it hung in the fifth round at leaves of 4,096 bytes
+("A run that hangs", below).
 `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
@@ -226,12 +226,13 @@ How they bear on what is open:
 The raw statistics are JSON, one file for each phase, as
 `/navafs/stats` on the server's statistics port gives them: the
 settings, the space, the store's counters (`Counters` in
-`counters.go`), and the clients' writes, reads and syncs.
+`counters.go`), the clients' writes, reads and syncs, and the 9P
+requests that the server began and answered, with their bytes.
 
 ## What to look out for
 
-The first two items are what the runs showed, and the third what a
-trial without the mount showed. The rest are guesses.
+The first three items are what the runs showed, and the fourth what
+a trial without the mount showed. The rest are guesses.
 
 - **Ownership.** navafs checks no permissions, but the kernel checks
   the owner and mode that navafs reports, and navafs makes a file the
@@ -259,6 +260,17 @@ trial without the mount showed. The rest are guesses.
   two modes on such a kernel. `cache=loose` failed as well, but its
   output was overwritten by the next run, so that it failed in the
   same way is an assumption.
+- **A run that hangs.** One run stopped with tar waiting for an
+  answer from a server that was idle and had no request in hand
+  (`docs/forward.md`, section 5, "The request that had no answer").
+  The cause is not known, and the three runs after it did not hang. If a
+  run stands still, save three things
+  before stopping anything, with the port of the statistics (6060)
+  and that of the server (5640):
+  `curl http://127.0.0.1:6060/navafs/stats`,
+  `curl http://127.0.0.1:6060/navafs/goroutines`, and
+  `ss -tni '( sport = :5640 )'`. The part of the note says how to
+  read them.
 - **A stuck store.** On a full disk whose free space is in small
   holes the store came to refuse every write, the removal of a file
   among them, until it started anew: at two of three leaf sizes on

@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/pprof"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -36,6 +37,11 @@ var counters struct {
 	writes, written	atomic.Uint64	// writes, and their bytes
 	reads, read	atomic.Uint64	// reads, and the bytes returned
 	syncs		atomic.Uint64	// requests to make the file system durable
+
+	// The 9P requests of all the connections: those begun and those
+	// answered, and the bytes of the requests and of the answers.
+	requests, answered	atomic.Uint64
+	tbytes, rbytes		atomic.Uint64
 }
 
 // The largest and the smallest data block that the flag allows. A block's
@@ -87,6 +93,7 @@ func main() {
 	store.HandleStats(http.DefaultServeMux)
 	http.HandleFunc("/navafs/stats", serveStats)
 	http.HandleFunc("/navafs/extents", serveExtents)
+	http.HandleFunc("/navafs/goroutines", serveGoroutines)
 	go func() {
 		if err := http.ListenAndServe(*statsaddr, nil); err != nil {
 			log.Println(err)
@@ -101,6 +108,16 @@ func main() {
 // A Stats is what /navafs/stats reports: the settings of the store, the
 // room on its disk, its counters, and what the clients have done. The
 // write amplification is Store.FragmentBytes over WrittenBytes.
+//
+// The last four tell where a client that waits for an answer waits. They
+// count the 9P requests of all the connections: those that the server
+// began to serve and those that it answered, with the bytes of the
+// requests and of the answers. While no request is being served the two
+// numbers are equal, RequestBytes is what the connections received, and
+// ReplyBytes what they sent; `ss -ti` shows the last two for a socket. A
+// flush disturbs this: a request that was flushed is counted as answered,
+// with the bytes of an answer, though none is sent, and one flushed
+// before it began is not counted as begun.
 type Stats struct {
 	Config	navawi.Config
 	Space	navawi.Space
@@ -109,6 +126,9 @@ type Stats struct {
 	Writes, WrittenBytes	uint64
 	Reads, ReadBytes	uint64
 	Syncs			uint64
+
+	Requests, Answered		uint64
+	RequestBytes, ReplyBytes	uint64
 }
 
 func stats() (*Stats, error) {
@@ -126,6 +146,10 @@ func stats() (*Stats, error) {
 		Reads:		counters.reads.Load(),
 		ReadBytes:	counters.read.Load(),
 		Syncs:		counters.syncs.Load(),
+		Requests:	counters.requests.Load(),
+		Answered:	counters.answered.Load(),
+		RequestBytes:	counters.tbytes.Load(),
+		ReplyBytes:	counters.rbytes.Load(),
 	}, nil
 }
 
@@ -141,6 +165,16 @@ func serveStats(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.Encode(st)
+}
+
+// serveGoroutines writes the stack of every goroutine, as the runtime
+// prints them when the server is killed with SIGQUIT. It is for a server
+// that does not answer a client: the stacks show the request that waits,
+// and for what. The runtime stops the server's goroutines while it
+// collects them.
+func serveGoroutines(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	pprof.Lookup("goroutine").WriteTo(w, 2)
 }
 
 // extents measures how the file or directory at path, and the files
@@ -208,6 +242,10 @@ func setup(d navawi.Disk, c navawi.Config) error {
 	counters.reads.Store(0)
 	counters.read.Store(0)
 	counters.syncs.Store(0)
+	counters.requests.Store(0)
+	counters.answered.Store(0)
+	counters.tbytes.Store(0)
+	counters.rbytes.Store(0)
 
 	fs = new(Fs)
 	fs.Dotu = true
