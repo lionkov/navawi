@@ -41,7 +41,11 @@ all of them. Under the table, a row for each round, of its filling:
   waited s  how long writes that found no room looked for it
   passes    passes of the collector
   held MB   the bytes of the files on the full disk
-  free MB   the free space of the full disk
+  free MB   the free space of the full disk: its large free blocks
+  small free MB
+            what the store knows to lie in the small free blocks of the
+            full disk, which took nothing; - if the server did not
+            report it
   gaps MB   what the last pass on the full disk found in gaps too small
             to list
 
@@ -287,7 +291,9 @@ def rounds(leafdir, snaps, phase):
             secs if secs is not None else "-", "%.1f" % (written / MB / secs) if secs else "-",
             "%.1f" % (d["WriteWaitTime"] / NS), d["Passes"],
             "%.0f" % (held / MB) if held is not None else "-",
-            "%.0f" % (b["Space"]["Free"] / MB), "%.0f" % (b["Store"]["LastPass"]["Stranded"] / MB),
+            "%.0f" % (b["Space"]["Free"] / MB),
+            "%.0f" % (b["Space"]["Small"] / MB) if "Small" in b["Space"] else "-",
+            "%.0f" % (b["Store"]["LastPass"]["Stranded"] / MB),
         ])
     return lines
 
@@ -352,7 +358,7 @@ def main():
             if h:
                 print()
                 table([phase, "removed MB", "written MB", "%", "small MB", "secs", "MB/s", "waited s", "passes",
-                       "held MB", "free MB", "gaps MB"], h)
+                       "held MB", "free MB", "small free MB", "gaps MB"], h)
                 ran = True
         if ran:
             if os.path.exists(os.path.join(leafdir, "stuck")):

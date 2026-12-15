@@ -86,6 +86,13 @@ func fitFree(t *testing.T, sm *SegmentManager, what string, wantFree, wantRoom u
 	}
 }
 
+func fitSmall(t *testing.T, sm *SegmentManager, what string, want uint64) {
+	t.Helper()
+	if small := sm.smallBytes(); small != want {
+		t.Fatalf("%s: %d bytes are counted in small free blocks; want %d", what, small, want)
+	}
+}
+
 // The free blocks of the second segment in the tests below: one too
 // small to use, three small ones, two large and a small one after them;
 // and those of the third, a small one and a large.
@@ -127,6 +134,11 @@ func TestFitNearest(t *testing.T) {
 	large := uint64(3000 + 5000 + 2400)
 	room := large - 3*fitGap
 	fitFree(t, sm, "a fragment in a small free block", large, room)
+
+	// The small free blocks of that segment are counted, less the
+	// place of the fragment. Those of the third are not: its list was
+	// read from the disk, and its record counts the large ones alone.
+	fitSmall(t, sm, "a fragment in a small free block", 304-uint64(fragmentSize(100))+600+904+904)
 	sm.Lock()
 	for _, e := range heldBlocks(sm) {
 		if e.end-e.start < fitFloor {
@@ -139,9 +151,14 @@ func TestFitNearest(t *testing.T) {
 	// the next free block: the fragment names the one after that.
 	fitCommit(t, sm, frag, 100, 700)
 	fitFree(t, sm, "a fragment written into a small free block", large, room)
+
+	// What the fragment left of its free block is lost, and counted
+	// no longer.
+	fitSmall(t, sm, "a fragment written into a small free block", 600+904+904)
 	frag = fitAlloc(t, sm, 700, fitC.start, 3)
 	fitCommit(t, sm, frag, 700, 1500)
 	fitFree(t, sm, "two fragments written into small free blocks", large, room)
+	fitSmall(t, sm, "two fragments written into small free blocks", 600+904)
 
 	// No small free block holds the next: the nearest large one. What
 	// the fragment leaves of it is less than a large free block, and

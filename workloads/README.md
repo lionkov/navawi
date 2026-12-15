@@ -25,9 +25,10 @@ in 9 to 13 minutes, for the allocator that takes the nearest free
 block ("The nearest free block, as built"). `holes` alone ran with
 five rounds, in 13 to 22 minutes a leaf size ("The rounds of the
 holes phase, as built"). `thin` has run its five rounds twice, in
-26 to 34 minutes a leaf size ("The thin phase, as built"); an
-earlier run of it hung in the fifth round at leaves of 4,096 bytes
-("A run that hangs", below).
+26 to 34 minutes a leaf size ("The thin phase, as built" and "The
+small free blocks of a full disk"); an earlier run of it hung in
+the fifth round at leaves of 4,096 bytes ("A run that hangs",
+below).
 `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
@@ -197,6 +198,10 @@ How they bear on what is open:
   The column `small MB` gives the bytes of the fragments that went
   into small free blocks, and the tables of the rounds of `holes` and
   `thin` how much of each round's writing did. The same table gives the
+  megabytes that the store knows to lie in the small free blocks of
+  the full disk, which took nothing (`small free MB`;
+  `docs/forward.md`, section 5, "The small free blocks of a full
+  disk"), and the
   megabytes that the last pass on the full disk found in gaps too
   small to list; the
   line for the last pass of the run gives the same after `full`,

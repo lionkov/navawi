@@ -1109,6 +1109,25 @@ func TestReclaim(t *testing.T) {
 	}
 }
 
+// checkCounted checks that the store counts every free block that is
+// listed or held, among the large ones or among the small ones. The
+// store has written every list on the disk since it was opened, and
+// nothing writes to it.
+func checkCounted(t *testing.T, st *Store, what string) {
+	t.Helper()
+	total, err := checkFree(st, false)
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	sp, err := st.Space()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	if free, _, _ := st.sm.freeBytes(); free+sp.Small != total {
+		t.Fatalf("%s: %d bytes are counted in large free blocks and %d in small ones; the lists and the allocator have %d", what, free, sp.Small, total)
+	}
+}
+
 // A disk whose free space is in small holes among live data. A commit
 // cannot use all of a hole: it loses the end that the next block does
 // not fit in, and the headers of fragments. A write is let in only for
@@ -1206,6 +1225,7 @@ func TestFullOfHoles(t *testing.T) {
 		if holes < len(names)/4 {
 			t.Fatalf("seed %d: %d files of %d were removed, and the free blocks are %d", seed, len(names)/2, len(names), holes)
 		}
+		checkCounted(t, st, fmt.Sprintf("seed %d: the holes", seed))
 
 		// The holes are filled until a write is refused. The files
 		// stay held, and are committed only when a write finds no
@@ -1253,6 +1273,7 @@ func TestFullOfHoles(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Logf("seed %d: %d files, %d bytes removed in %d holes, %d written; %+v", seed, len(names), removed, holes, written, sp)
+		checkCounted(t, st, fmt.Sprintf("seed %d: the full disk", seed))
 		if sp.Avail > 4096 {
 			t.Errorf("seed %d: the full disk: %+v", seed, sp)
 		}

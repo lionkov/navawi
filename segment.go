@@ -392,6 +392,43 @@ func (sm *SegmentManager) freeBytes() (free, room uint64, ok bool) {
 	return free, room, true
 }
 
+// smallBytes returns the bytes in the small free blocks that the manager
+// knows of: those on the lists that the collector or release wrote since
+// the store was opened, those that the allocator holds, and what is left
+// of a small one that the chain ends in. With the bytes that freeBytes
+// counts they are all that is listed or held. Two kinds are not known: the
+// small free blocks of a list read from the disk, whose record counts the
+// large ones alone, and those that the allocator let go of, until the
+// collector sweeps their segments.
+func (sm *SegmentManager) smallBytes() uint64 {
+	sm.Lock()
+	defer sm.Unlock()
+	small := uint64(0)
+	for _, n := range sm.small {
+		small += uint64(n)
+	}
+
+	gap := uint64(sm.mingap)
+	for _, h := range sm.held {
+		for _, e := range h.blocks {
+			if n := e.end - e.start; n < gap {
+				small += n
+			}
+		}
+	}
+
+	if sm.tipsmall {
+		start := sm.tip
+		if sm.frag!=nil {
+			start = sm.frag.offset + uint64(sm.frag.size)
+		}
+
+		small += sm.tipend - min(sm.tipend, start)
+	}
+
+	return small
+}
+
 // bodyBytes returns the size of all the segments less their headers. The
 // lists have been read.
 func (sm *SegmentManager) bodyBytes() uint64 {

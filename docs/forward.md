@@ -149,7 +149,7 @@ Contents:
   83 % of its size in files after five rounds, where the rounds of
   `holes` ended at 93, 92 and 89 %. At 57,344 bytes it had not
   settled.
-- Committed with this revision of the note: navafs counts the 9P requests
+- In ec33447: navafs counts the 9P requests
   that it begins and answers, with their bytes, and serves the
   stacks of its goroutines ("The request that had no answer",
   section 5). The run of `thin` on the mount hung in its fifth
@@ -158,6 +158,14 @@ Contents:
   tell, the next time, whether the kernel, ninep or navafs lost the
   request. The three runs after it, with the counters, did not
   hang.
+- Committed with this revision of the note: `Space` reports the bytes in
+  the small free blocks that the store knows of, and the report of
+  the workloads prints them for each round ("The small free blocks
+  of a full disk", section 5). On the mount, after five rounds of
+  `thin` on 2 GB, the small free blocks of the full disk, which
+  took nothing, hold 2, 128 and 282 MB at leaves of 4,096, 16,384
+  and 57,344 bytes: 0.1, 6 and 14 % of the disk. What the full disk
+  loses in files from round to round, it gains in them.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -354,7 +362,8 @@ free block: | header 16 | ... |
   refuses a write the store commits; if the write still finds no
   room, the store runs a pass of the collector, if one may find
   some. `Space` reports the size of the disk, the bytes that are
-  free, and the room for longer files.
+  free, the room for longer files, and the bytes in the small free
+  blocks that the store knows of.
 - **Offset order is no longer time order.** A block's address says
   nothing of its age once space is reused. The fragment number is the
   order of writing.
@@ -3899,7 +3908,7 @@ the other two.
 
 ### The request that had no answer
 
-Committed with this revision of the note: `cmd/navafs` and its test. The
+Committed in ec33447: `cmd/navafs` and its test. The
 store and the format are untouched.
 
 **What happened.** Run `20261214-135158` hung in the fifth round of
@@ -4005,6 +4014,125 @@ connection whose client has hung up: the reader returns, and the
 socket stays half closed until the Go runtime collects it. Four
 connections of the second client stood so for minutes. It keeps a
 descriptor for a while, and is not the cause of the hang.
+
+### The small free blocks of a full disk
+
+Committed with this revision of the note. The disk format is unchanged.
+
+**Why.** On the full disks of `thin` the files, the free blocks that
+the store counted and the gaps too small to list left room that
+nothing counted: 143 and 294 MB of 2,048 on the mount at leaves of
+16,384 and 57,344 bytes. That it lay in small free blocks which took
+nothing was an inference, and the decision on evacuation needs the
+number.
+
+**What is built.**
+
+- `Space` has a fourth number, `Small`: the bytes in the small free
+  blocks that the store knows of. Those are the small free blocks on
+  the lists that a pass or `Close` wrote since the store was opened,
+  those that the allocator holds, and what is left of a small one
+  that the chain ends in. It is not in `Free`, and no room is
+  promised for it.
+- navafs gives it with the rest of `Space` in `/navafs/stats`.
+  statfs is as it was.
+- `report.py` prints it for each round of `holes` and `thin`, in the
+  column `small free MB`; for a run made before the server reported
+  it, the column has a dash.
+
+**Cost.** Nothing in a read, a write or a commit. `Space` adds up a
+number for each segment and looks at the blocks that the allocator
+holds, under the segment manager's lock, when the statistics or
+statfs are asked for.
+
+**What it does not count.**
+
+- The small free blocks of a list read from the disk: the record of
+  a list counts its large blocks alone. After a mount the number is
+  low until a pass has written the lists again.
+- The small free blocks that the allocator took and let go of, and
+  what a fragment left of a free block, until a pass sweeps their
+  segments.
+- Gaps below the smallest free block that is listed, 4,152 bytes;
+  the pass counts those.
+
+**How it was verified.** `TestFitNearest` follows the count through
+an allocation in a small free block, its commit and the next.
+`TestFullOfHoles` checks, on a disk of holes and again when that
+disk is full, that the bytes counted in large free blocks and in
+small ones are together all that the lists and the allocator have.
+`go build ./... && go vet ./...`; `go test ./...`; `go test -race .`.
+
+**A trial** of the `thin` sequence through ninep's client, as before:
+1 GB, a tree of 108 MB, five rounds, one run at each leaf size. The
+full disk of each round:
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Files, MB | 945, 928, 918, 914, 909 | 910, 881, 875, 871, 871 | 837, 802, 783, 787, 783 |
+| In large free blocks, MB | 20, 21, 22, 21, 23 | 23, 25, 25, 26, 25 | 28, 30, 33, 33, 36 |
+| In small free blocks, MB | 1, 1, 2, 2, 2 | 51, 72, 74, 75, 75 | 125, 155, 170, 164, 166 |
+| In gaps too small to list, MB | 39, 54, 62, 68, 70 | 28, 34, 37, 38, 40 | 24, 27, 26, 26, 27 |
+| The rest of the 1,024 MB | 19, 20, 20, 19, 20 | 12, 12, 13, 14, 13 | 10, 10, 12, 14, 12 |
+
+- **The count accounts for the room.** What is left over is 10 to
+  20 MB at every size and does not grow with the rounds: the
+  directories, the trees and the headers.
+- **A full disk of single deaths keeps 0.2, 7 and 16 % of itself in
+  small free blocks that took nothing**: 2, 75 and 166 MB after five
+  rounds. Each such block has 4,152 bytes or more and less than a
+  large one, which is 8,288, 16,480 and 57,440 bytes at the three
+  sizes. The disk is full when the large ones are used, because room
+  is promised in those alone.
+- With the gaps too small to list, that is 72, 115 and 193 MB that
+  lie between live blocks: 7, 11 and 19 % of the disk. At 4,096
+  bytes nearly all of it is in gaps too small to list; at the two
+  larger sizes most of it is in blocks that are listed.
+- The files held agree with the first trial to within 5 MB: 909, 871
+  and 783 MB against 907, 869 and 778.
+- No fault: every removal went through, the removal of everything
+  went through, and the server ended as it should.
+
+**On the mount.** Run `20261214-191521`: `PHASES=thin`, a disk of
+2 GB, a tree of 222 MB in 10,740 files, five rounds at each leaf
+size, in 34, 30 and 26 minutes. The full disk of each round:
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| Files, MB | 1,965, 1,947, 1,937, 1,935, 1,929 | 1,920, 1,878, 1,865, 1,853, 1,850 | 1,829, 1,735, 1,732, 1,728, 1,700 |
+| In large free blocks, MB | 16, 17, 20, 18, 20 | 17, 21, 21, 23, 20 | 22, 26, 26, 26, 31 |
+| In small free blocks, MB | 0, 1, 2, 1, 2 | 71, 104, 114, 123, 128 | 164, 254, 257, 260, 282 |
+| In gaps too small to list, MB | 41, 57, 64, 67, 70 | 25, 31, 33, 34, 35 | 21, 23, 22, 23, 23 |
+| The rest of the 2,048 MB | 26, 26, 25, 27, 27 | 15, 14, 15, 15, 15 | 12, 10, 11, 11, 12 |
+
+- **The count accounts for the room on the mount as well.** The
+  rest is 10 to 27 MB and does not grow. The 143 and 294 MB that
+  nothing counted in the run before lay in small free blocks.
+- **After five rounds the small free blocks that took nothing hold
+  2, 128 and 282 MB: 0.1, 6 and 14 % of the disk.** The trial had
+  0.2, 7 and 16 %.
+- **What the full disk loses in files, it gains in small free
+  blocks.** At the default leaf the files fall by 42, 13, 12 and
+  3 MB from round to round and the small free blocks grow by 33,
+  10, 9 and 5; at 57,344 bytes the files fall by 94, 3, 4 and 28
+  and the small free blocks grow by 90, 3, 3 and 22.
+- The gaps too small to list hold 70, 35 and 23 MB: 3, 2 and 1 % of
+  the disk. The trial, whose files are half as long, had about
+  twice those shares. With the gaps, 72, 163 and 305 MB lie between
+  live blocks: 4, 8 and 15 % of the disk.
+- No fault and no hang: every removal went through, and as many
+  requests were answered as begun.
+
+**Limits.**
+
+- One run on the mount and one trial, each with one tree; disks of
+  2 GB and 1 GB.
+- The number is of the store's knowledge, not of the disk: it is low
+  after a mount, and it leaves out what the allocator let go of. On
+  these full disks a pass had just swept, and the rest that the
+  tables show is small.
+- It does not say why a small free block took nothing: whether no
+  block that fits it came, or the write of one was refused first.
 
 ## 6. The cleaner
 
@@ -5011,7 +5139,11 @@ author on 2026-12-09.
    2,048 more than whole ones and the disk has all but settled; at
    57,344 bytes they cost 117 MB and it still loses 15 to 19 MB a
    round. One run of the phase hung ("The request that had no
-   answer").**
+   answer"). What such a disk holds in small free blocks that took
+   nothing is now counted ("The small free blocks of a full disk"):
+   on the mount 0.1, 6 and 14 % of the disk, beside 3, 2 and 1 % in
+   gaps too small to list; what the full disk loses in files from
+   round to round, it gains in small free blocks.**
 
 ## 11. Files and sources
 

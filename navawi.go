@@ -242,6 +242,15 @@ type Space struct {
 	// free blocks: little where they are large, and most of Free
 	// where they are small holes among live data.
 	Avail	uint64
+
+	// Small is what lies in the small free blocks that the store
+	// knows of. It is not in Free, and no room is promised for it: a
+	// small free block holds some blocks and not others. The store
+	// does not know of the small free blocks on a list that no pass
+	// of the collector has written since the store was opened, nor of
+	// those that the allocator took and let go of, until a pass lists
+	// them again.
+	Small	uint64
 }
 
 // Space reports the room on the disk. The first call after the store is
@@ -259,7 +268,7 @@ func (s *Store) Space() (Space, error) {
 		return Space{}, err
 	}
 
-	sp := Space{Total: s.sm.bodyBytes()}
+	sp := Space{Total: s.sm.bodyBytes(), Small: s.sm.smallBytes()}
 	bc.Lock()
 	sp.Free = bc.free - min(bc.free, uint64(bc.ucsize))
 	if room := bc.room(); room > bc.reserve {
