@@ -158,7 +158,7 @@ Contents:
   tell, the next time, whether the kernel, ninep or navafs lost the
   request. The three runs after it, with the counters, did not
   hang.
-- Committed with this revision of the note: `Space` reports the bytes in
+- In 5c50cc2: `Space` reports the bytes in
   the small free blocks that the store knows of, and the report of
   the workloads prints them for each round ("The small free blocks
   of a full disk", section 5). On the mount, after five rounds of
@@ -166,6 +166,15 @@ Contents:
   took nothing, hold 2, 128 and 282 MB at leaves of 4,096, 16,384
   and 57,344 bytes: 0.1, 6 and 14 % of the disk. What the full disk
   loses in files from round to round, it gains in them.
+- Recorded with this revision of the note, a finding with no change
+  of code: why those small free blocks take nothing ("Why the small
+  free blocks take nothing", section 5). In a trial, three fifths of
+  them at the default leaf are the ends of free blocks that the
+  chain left when the next block did not fit, which the allocator
+  does not keep; a quarter were held by the allocator and passed
+  over some 2,000 times each; a tenth lay in segments that it had
+  not come to when the disk was full. Next to none lay where it
+  could not take them.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -4017,7 +4026,7 @@ descriptor for a while, and is not the cause of the hang.
 
 ### The small free blocks of a full disk
 
-Committed with this revision of the note. The disk format is unchanged.
+Committed in 5c50cc2. The disk format is unchanged.
 
 **Why.** On the full disks of `thin` the files, the free blocks that
 the store counted and the gaps too small to list left room that
@@ -4131,8 +4140,107 @@ size, in 34, 30 and 26 minutes. The full disk of each round:
   after a mount, and it leaves out what the allocator let go of. On
   these full disks a pass had just swept, and the rest that the
   tables show is small.
-- It does not say why a small free block took nothing: whether no
-  block that fits it came, or the write of one was refused first.
+- It does not say why a small free block took nothing; the part
+  that follows does.
+
+### Why the small free blocks take nothing
+
+Found with the store of 5c50cc2; nothing is changed. Only the note
+changes.
+
+**The question.** A full disk of single deaths keeps 6 % of itself
+in small free blocks at the default leaf and 14 % at 57,344 bytes.
+The allocator takes the list of a segment only for a large free
+block on it (`more`), so one guess was that those blocks lay in
+segments that it never took. Whether evacuation alone can regain
+the room depends on why they took nothing.
+
+**The measurement.** The `thin` sequence through ninep's client:
+1 GB, a tree of 108 MB, five rounds, at each leaf size, twice. A
+copy of the store, outside the tree, recorded for each filling the
+small free blocks that the allocator took with a segment's list,
+those that it let go of with the number of its searches (`fit`)
+while it held them, and the end of each free block that the chain
+left. When a pass wrote a list, it sorted the small free blocks on
+it by those records; the full disk was then read off the lists that
+the allocator had not taken since. The classes add up to
+`Space.Small` to the byte in every round. The second run also
+recorded where the chain had stopped in a free block that it left,
+and what each search asked for and got. The full disk of the fifth
+round, second run:
+
+| Leaf, bytes | 4,096 | 16,384 | 57,344 |
+|---|---|---|---|
+| In small free blocks, MB | 2.9 | 78.6 | 161.4 |
+| Ends of free blocks that the chain left, MB | 0.0 | 47.8 | 62.0 |
+| Their number, and their mean size | 3 | 5,626, 8.7 KB | 4,106, 15.5 KB |
+| Of them in segments whose lists have no large free block, MB | 0.0 | 43.4 | 53.8 |
+| Held by the allocator in the filling and let go of unused, MB | 0.0 | 20.7 | 51.3 |
+| Their number, and the searches that passed each over | 0 | 2,993, 2,217 | 4,425, 1,511 |
+| Not held in the filling, on a list with a large free block, MB | 2.9 | 8.2 | 44.0 |
+| Not held in the filling, on a list with none, MB | 0.0 | 0.0 | 0.2 |
+| Held when the disk was full, MB | 0.0 | 1.9 | 3.9 |
+| Searches of the filling that gave a small free block, a large one, none | 6,033, 13,295, 0 | 6,195, 8,371, 116 | 6,601, 2,577, 103 |
+| Searches for a block of the largest size | 5 | 7,327 | 1,973 |
+
+- **The guess was wrong.** Next to nothing lies in segments that
+  the allocator could not take: every small free block that was not
+  held in the filling is on a list with a large free block, in a
+  segment that the allocator had not come to when the disk was
+  full. That is a tenth of the small free blocks at the default
+  leaf and a quarter at 57,344 bytes, where the full disk still has
+  35 MB in large free blocks that promise next to no room, each
+  being little more than the smallest.
+- **Most at the default leaf, three fifths, is what the chain
+  leaves.** When the next block does not fit the rest of a free
+  block the chain goes elsewhere, and the allocator does not keep
+  the rest: it is lost until a pass lists it again. In a filling
+  8,371 searches end in a large free block, and the chain leaves
+  5,626 such ends of 4,152 bytes or more, of 8.7 KB in the mean;
+  the ends below that are among the gaps too small to list. Over
+  99 % of their bytes are what the chain itself left, not blocks
+  beside it that died. Nine tenths of them are then in segments
+  with no large free block, which the allocator does not take
+  again.
+- **A quarter at the default leaf, a third at 57,344, was held and
+  passed over.** Each such block was in the allocator's hands
+  through 1,500 to 2,200 searches, and none took it.
+- **A small free block is offered a block only when the chain must
+  move,** and half of those moments at the default leaf come from a
+  block of the largest size, which no small free block holds. A
+  filling makes 6,195 searches that end in a small free block, and
+  some 9,600 small free blocks are left over when the disk is full.
+- **At 4,096 bytes the question does not arise.** The smallest free
+  block that is listed is the fragment of a block of 4,096 bytes:
+  every small free block holds a whole leaf, and the fillings leave
+  3 MB in them.
+- The shares hold from round to round. At the default leaf the ends
+  are 56 to 62 % of the small free blocks in every round and the
+  blocks passed over 25 to 33 %; at 57,344 bytes the ends rise from
+  30 to 38 % and the blocks passed over fall from 47 to 32 %.
+- The first run agrees: at the fifth round 49.6, 19.7 and 5.4 MB in
+  the three classes at the default leaf, and 64.3, 48.2 and 46.3 at
+  57,344.
+
+**What follows for step 6.** The blocks are not out of the
+allocator's reach by where they lie. At the default leaf three
+fifths are ends that it drops by rule, and a quarter are blocks that
+it held and that the block in hand did not fit. That suggests that
+part of this room is the allocator's to use without moving data.
+How much, only a change would show: an end that is kept joins the
+blocks that are passed over. The decision is the author's; nothing
+is proposed here.
+
+**Limits.**
+
+- Two runs of a trial on 1 GB with one tree, through ninep's
+  client. Not measured on the mount.
+- A block is told by its bounds. One whose neighbour died since the
+  allocator held it counts as not held; the classes of held and
+  left blocks are so many at the least.
+- The searches are counted, not what each passed over: whether the
+  blocks passed over are the smallest is not measured.
+- The instrumented store is not in the tree.
 
 ## 6. The cleaner
 
@@ -5143,7 +5251,11 @@ author on 2026-12-09.
    nothing is now counted ("The small free blocks of a full disk"):
    on the mount 0.1, 6 and 14 % of the disk, beside 3, 2 and 1 % in
    gaps too small to list; what the full disk loses in files from
-   round to round, it gains in small free blocks.**
+   round to round, it gains in small free blocks. Why they take
+   nothing is measured in a trial ("Why the small free blocks take
+   nothing"): at the default leaf three fifths are ends of free
+   blocks that the allocator drops, and a quarter are blocks that
+   it held and passed over.**
 
 ## 11. Files and sources
 
