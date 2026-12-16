@@ -49,8 +49,9 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 // of a free block, and goes on there for as long as the next block fits.
 // For a block that does not, it takes the nearest free block held that
 // holds the block and the header of a fragment, a small one before a
-// large (fit); what was left of the other is lost until the collector
-// sweeps its segment. The fragments form a chain: each has
+// large (fit). What was left of the other, if it is large enough to use,
+// stays among the free blocks held (keep); less than that is lost until
+// the collector sweeps its segment. The fragments form a chain: each has
 // a number, one more than the last, and names the address where the next
 // will be written. A checkpoint record says where the chain starts: it
 // holds the number and the address of a fragment, and every fragment
@@ -204,8 +205,10 @@ type SegmentManager struct {
 	tipsmall bool
 
 	// The other free blocks that the allocator holds, by their
-	// segments, in the order in which it took those; and the most that
-	// it holds beside those of the segment that it took last.
+	// segments, in the order in which it took those; a segment of
+	// which it held nothing when it kept what the chain left there
+	// comes after them. And the most that it holds beside the blocks
+	// of the segment that it took last.
 	held	[]heldSegment
 	maxheld	int
 
@@ -927,8 +930,37 @@ func (sm *SegmentManager) unhold(i, at int) extent {
 	return e
 }
 
+// keep adds to the free blocks that the allocator holds what the chain
+// leaves, from start on, of the free block that it ends in, if that is
+// large enough to use. It is a small free block: no block is turned away
+// from a large one. The allocator then holds no more blocks than before
+// it took the one that the chain goes to.
+// called with sm locked
+func (sm *SegmentManager) keep(start uint64) {
+	if sm.tipend < start || sm.tipend-start < uint64(sm.floor) {
+		return
+	}
+
+	e := extent{start, sm.tipend}
+	seg := start / sm.segsz
+	for i := range sm.held {
+		h := &sm.held[i]
+		if h.seg != seg {
+			continue
+		}
+
+		at := sort.Search(len(h.blocks), func(j int) bool { return h.blocks[j].start > start })
+		h.blocks = append(h.blocks, extent{})
+		copy(h.blocks[at+1:], h.blocks[at:])
+		h.blocks[at] = e
+		return
+	}
+
+	sm.held = append(sm.held, heldSegment{seg, []extent{e}})
+}
+
 // moveTo makes e the free block that the chain ends in. What was left of
-// the one before is lost until the collector sweeps its segment.
+// the one before is the caller's to keep (keep).
 // called with sm locked
 func (sm *SegmentManager) moveTo(e extent) {
 	sm.tipend = e.end
@@ -1308,8 +1340,8 @@ func fragmentSize(datasz uint32) uint32 {
 // least minsz bytes of data, which is the first block, and at most
 // datasz. The place is the end of the chain, if the first block fits
 // what is left of the free block there, and otherwise the nearest free
-// block that holds it (fit). It fails with ErrFull if no free block has the
-// room.
+// block that holds it (fit); what the chain leaves is kept (keep). It
+// fails with ErrFull if no free block has the room.
 func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error) {
 //	debug("SegmentManager.AllocFragment minsz %d datasz %d\n", minsz, datasz)
 	// add the space for the header and the padding
@@ -1336,12 +1368,13 @@ func (sm *SegmentManager) AllocFragment(minsz, datasz uint32) (*Fragment, error)
 		// The chain must lead to the free block of the fragment: an
 		// empty fragment here says so. Whoever named the end of the
 		// chain as the place of a fragment left room there for the
-		// header of one.
+		// header of one. What lies after that header is kept.
 		e, err := sm.find(uint64(minsz))
 		if err!=nil {
 			return nil, err
 		}
 
+		sm.keep(sm.tip + FGHeaderSize)
 		sm.moveTo(e)
 		err = sm.writeFragment(make([]byte, FGHeaderSize), e.start, sm.roottab)
 		if err!=nil {
@@ -1435,8 +1468,9 @@ func (sm *SegmentManager) writeFragment(raw []byte, next, roottab uint64) error 
 // nextsz is the size of the block that the fragment after this one will
 // begin with, or zero if no block waits. The fragment names the place of
 // the next: after itself, if that block and the header of a fragment fit
-// there, and otherwise the nearest free block held that they fit (fit).
-// If none does, the chain stays here and AllocFragment leads it on.
+// there, and otherwise the nearest free block held that they fit (fit);
+// what the chain leaves after the fragment is kept (keep). If none does,
+// the chain stays here and AllocFragment leads it on.
 func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab uint64, nextsz uint32) error {
 	datasz = fragmentSize(datasz)
 	if datasz > frag.size {
@@ -1472,6 +1506,7 @@ func (sm *SegmentManager) CommitFragment(frag *Fragment, datasz uint32, roottab 
 		}
 
 		if ok {
+			sm.keep(next)
 			sm.moveTo(e)
 			next = e.start
 		}

@@ -152,8 +152,8 @@ func TestFitNearest(t *testing.T) {
 	fitCommit(t, sm, frag, 100, 700)
 	fitFree(t, sm, "a fragment written into a small free block", large, room)
 
-	// What the fragment left of its free block is lost, and counted
-	// no longer.
+	// What the fragment left of its free block is too small to use:
+	// it is lost, and counted no longer.
 	fitSmall(t, sm, "a fragment written into a small free block", 600+904+904)
 	frag = fitAlloc(t, sm, 700, fitC.start, 3)
 	fitCommit(t, sm, frag, 700, 1500)
@@ -176,9 +176,16 @@ func TestFitNearest(t *testing.T) {
 	// fragment leads the chain on. A large free block lies onward, and
 	// past it a small one that holds the block: the small one, though
 	// one behind the end of the chain holds the block as well. What
-	// was left of the free block that the chain leaves is lost.
+	// was left of the free block that the chain leaves, after the
+	// fragment that leads the chain on, is large enough to use: the
+	// allocator keeps it, as a small free block.
 	frag = fitAlloc(t, sm, 550, fitH.start, 7)
 	fitFree(t, sm, "a fragment in a small free block past a large one", 5000+2400, room-(3000-fitGap))
+	left := uint64(3000 - fragmentSize(1500) - fragmentSize(1000) - FGHeaderSize)
+	if left < fitFloor {
+		t.Fatalf("%d bytes are left of the free block that the chain leaves; the test is of a small free block there", left)
+	}
+	fitSmall(t, sm, "a fragment in a small free block past a large one", 600+left+904-uint64(fragmentSize(550)))
 
 	// No free block onward holds the next: the first small one from
 	// the start of the segment that does, though a large one lies
@@ -202,6 +209,88 @@ func TestFitNearest(t *testing.T) {
 	}
 
 	// A mount follows the chain through all of them.
+	sm = fitManager(t, d)
+	if sm.tip != tip || sm.number != number {
+		t.Errorf("after a mount the chain ends at %d with fragment %d; it ended at %d with %d", sm.tip, sm.number, tip, number)
+	}
+}
+
+// What the chain leaves of a free block, when the block to come does not
+// fit there, stays with the allocator if it is large enough to use. It is
+// counted as a small free block, takes a later block that fits it, and
+// goes back on its segment's list when the store is closed. None of that
+// touches the room that is promised.
+//
+// The allocator used to drop what the chain left, until a pass of the
+// collector listed it again: on a full disk where single files had died,
+// three fifths of the bytes in small free blocks were such ends.
+func TestFitKeepsEnd(t *testing.T) {
+	d := fitDisk(t, 3, fitLists())
+	sm := fitManager(t, d)
+	large := uint64(3000 + 5000 + 2400)
+	room := large - 3*fitGap
+	frag := fitAlloc(t, sm, 100, fitA.start, 2)
+	fitCommit(t, sm, frag, 100, 500)
+	frag = fitAlloc(t, sm, 500, fitB.start, 3)
+	fitCommit(t, sm, frag, 500, 300)
+
+	// The block to come does not fit the rest of the third small free
+	// block, which is large enough to use. The chain goes to the small
+	// one past the large ones.
+	frag = fitAlloc(t, sm, 300, fitC.start, 4)
+	fitCommit(t, sm, frag, 300, 600)
+	endC := extent{fitC.start + uint64(fragmentSize(300)), fitC.end}
+	if n := endC.end - endC.start; n < uint64(fragmentSize(500)) || n >= uint64(fragmentSize(600)) {
+		t.Fatalf("%d bytes are left of the free block that the chain leaves; the test is of an end that holds the block after the next", n)
+	}
+	fitSmall(t, sm, "the chain left a small free block", endC.end-endC.start+904)
+	fitFree(t, sm, "the chain left a small free block", large, room)
+
+	// The block after that fits what was kept, behind the end of the
+	// chain, and goes there, not to a large free block. What the
+	// chain leaves this time is kept as well.
+	frag = fitAlloc(t, sm, 600, fitH.start, 5)
+	fitCommit(t, sm, frag, 600, 500)
+	endH := extent{fitH.start + uint64(fragmentSize(600)), fitH.end}
+	if n := endH.end - endH.start; n < fitFloor {
+		t.Fatalf("%d bytes are left of the free block that the chain leaves; the test is of an end large enough to use", n)
+	}
+	frag = fitAlloc(t, sm, 500, endC.start, 6)
+	fitSmall(t, sm, "a fragment in what the chain had left", endC.end-endC.start-uint64(fragmentSize(500))+endH.end-endH.start)
+	fitFree(t, sm, "a fragment in what the chain had left", large, room)
+	sm.Lock()
+	held := heldBlocks(sm)
+	sm.Unlock()
+	if want := []extent{endC, fitD, fitE, endH}; fmt.Sprint(held) != fmt.Sprint(want) {
+		t.Fatalf("the allocator holds %v; want %v", held, want)
+	}
+
+	// The fragment fills what was kept. The allocator still holds the
+	// other end, and puts it on the list with the large free blocks.
+	fitCommit(t, sm, frag, 500, 0)
+	if sm.tip != fitE.start {
+		t.Fatalf("the chain ends at %d; want it in the largest free block, at %d", sm.tip, fitE.start)
+	}
+	tip, number := sm.tip, sm.number
+	if err := sm.release(); err != nil {
+		t.Fatal(err)
+	}
+	first, free, count, err := readList(sm.dc, fitSeg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := sm.readFreeBlocks(fitSeg, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []extent{fitD, fitE, endH}; fmt.Sprint(blocks) != fmt.Sprint(want) {
+		t.Fatalf("the list of the second segment is %v; want %v", blocks, want)
+	}
+	if free != 3000+5000 || count != 2 || uint64(sm.small[1]) != endH.end-endH.start {
+		t.Errorf("the record of the list counts %d bytes in %d large free blocks, and the allocator %d in small ones; want %d in 2, and %d", free, count, sm.small[1], 3000+5000, endH.end-endH.start)
+	}
+
+	// A mount follows the chain into what was kept and out of it.
 	sm = fitManager(t, d)
 	if sm.tip != tip || sm.number != number {
 		t.Errorf("after a mount the chain ends at %d with fragment %d; it ended at %d with %d", sm.tip, sm.number, tip, number)

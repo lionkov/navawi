@@ -569,6 +569,137 @@ func TestCrashFitted(t *testing.T) {
 	crashTest(t, gens, 3, true)
 }
 
+// TestCrashKeptEnd crashes, at every write, an allocator whose chain goes
+// into what it kept of a free block, from there into what it kept of
+// another, and on to a large one, as in TestFitKeepsEnd. What the
+// allocator kept is on no list. The allocator that opens the disk finds
+// the end of the chain no earlier than the last fragment that was
+// durable, at the place that the fragment before it named; no list has a
+// free block that a fragment was written into; and the chain goes on.
+func TestCrashKeptEnd(t *testing.T) {
+	d := fitDisk(t, 3, fitLists())
+	initial := append([]byte(nil), d.data...)
+	nformat := len(d.writes)
+	sm := fitManager(t, d)
+
+	// Where each fragment goes, by its number; and the number of the
+	// fragment to come after each step, with the writes made by then.
+	// A step returns when its fragment is durable.
+	type step struct {
+		nwrites int
+		number  uint64
+	}
+	tips := map[uint64]uint64{sm.number: sm.tip}
+	var steps []step
+	alloc := func(size uint32, want uint64, number uint64) *Fragment {
+		t.Helper()
+		frag := fitAlloc(t, sm, size, want, number)
+		tips[sm.number] = sm.tip
+		steps = append(steps, step{len(d.writes) - nformat, sm.number})
+		return frag
+	}
+	commit := func(frag *Fragment, size, next uint32) {
+		t.Helper()
+		fitCommit(t, sm, frag, size, next)
+		tips[sm.number] = sm.tip
+		steps = append(steps, step{len(d.writes) - nformat, sm.number})
+	}
+
+	endC := fitC.start + uint64(fragmentSize(300))
+	endH := fitH.start + uint64(fragmentSize(600))
+	frag := alloc(100, fitA.start, 2)
+	commit(frag, 100, 500)
+	frag = alloc(500, fitB.start, 3)
+	commit(frag, 500, 300)
+	frag = alloc(300, fitC.start, 4)
+	commit(frag, 300, 600)
+	frag = alloc(600, fitH.start, 5)
+	commit(frag, 600, 500)
+	frag = alloc(500, endC, 6)
+	commit(frag, 500, 200)
+	frag = alloc(200, endH, 7)
+	commit(frag, 200, 0)
+	if sm.tip != fitE.start {
+		t.Fatalf("the chain ends at %d; want it in the largest free block, at %d", sm.tip, fitE.start)
+	}
+	last := sm.number
+
+	writes := d.writes[nformat:]
+	var dsyncs []int
+	for _, n := range d.syncs {
+		if n >= nformat {
+			dsyncs = append(dsyncs, n-nformat)
+		}
+	}
+
+	ncrashes := 0
+	rnd := rand.New(rand.NewSource(*crashSeed))
+	crashStates(initial, writes, dsyncs, true, rnd, func(what string, n int, state []byte) bool {
+		ncrashes++
+		cd := &memDisk{data: append([]byte(nil), state...)}
+		fail := func(format string, args ...interface{}) bool {
+			t.Errorf("crash at write %d of %d, %s: %s", n, len(writes), what, fmt.Sprintf(format, args...))
+			return false
+		}
+
+		csm, err := NewSegmentManager(NewDiskCache(cd, 4096, 16), cd, fitGap, fitFloor)
+		if err != nil {
+			return fail("%v", err)
+		}
+
+		min := uint64(1)
+		for _, s := range steps {
+			if s.nwrites <= n {
+				min = s.number
+			}
+		}
+		if csm.number < min || csm.number > last || csm.tip != tips[csm.number] {
+			return fail("the chain ends at %d with fragment %d; fragment %d was durable, and that one goes at %d", csm.tip, csm.number, min-1, tips[csm.number])
+		}
+
+		// The fragments whose writes had begun, whole or torn.
+		var frags []extent
+		for i, w := range writes {
+			if magic, _ := gint32(w.data); i <= n && magic == FGMagic {
+				frags = append(frags, extent{uint64(w.off), uint64(w.off) + uint64(len(w.data))})
+			}
+		}
+		for seg := uint64(0); seg < 3; seg++ {
+			first, _, _, err := readList(csm.dc, seg*fitSeg)
+			if err != nil {
+				return fail("%v", err)
+			}
+			blocks, err := csm.readFreeBlocks(seg*fitSeg, first)
+			if err != nil {
+				return fail("%v", err)
+			}
+			for _, e := range blocks {
+				for _, f := range frags {
+					if f.start < e.end && e.start < f.end {
+						return fail("the list of segment %d has the free block %v, and a fragment was written at %v", seg, e, f)
+					}
+				}
+			}
+		}
+
+		// The chain goes on, and a mount follows it.
+		cfrag, err := csm.AllocFragment(100, 100)
+		if err == nil {
+			err = csm.CommitFragment(cfrag, 100, IDNull, 0)
+		}
+		if err != nil {
+			return fail("a fragment after the crash: %v", err)
+		}
+		again, err := NewSegmentManager(NewDiskCache(cd, 4096, 16), cd, fitGap, fitFloor)
+		if err != nil || again.number != csm.number || again.tip != csm.tip {
+			return fail("after a fragment more and a mount the chain ends at %d with fragment %d, error %v; it ended at %d with %d", again.tip, again.number, err, csm.tip, csm.number)
+		}
+		return true
+	})
+
+	t.Logf("%d disk writes, %d crashes", len(writes), ncrashes)
+}
+
 // crashTest runs a workload of gens generations of the data file on a
 // disk of nseg segments, with the pebbles beside it if pebbled is set,
 // then crashes it at every write and checks the store that recovers.

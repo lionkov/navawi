@@ -26,7 +26,9 @@ block ("The nearest free block, as built"). `holes` alone ran with
 five rounds, in 13 to 22 minutes a leaf size ("The rounds of the
 holes phase, as built"). `thin` has run its five rounds twice, in
 26 to 34 minutes a leaf size ("The thin phase, as built" and "The
-small free blocks of a full disk"); an earlier run of it hung in
+small free blocks of a full disk"), and a third time, in 27 to 33
+minutes, for the allocator that keeps the ends of free blocks ("The
+ends that the chain leaves, as built"); an earlier run of it hung in
 the fifth round at leaves of 4,096 bytes ("A run that hangs",
 below).
 `sqlite` fails with

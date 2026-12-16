@@ -528,10 +528,10 @@ func TestCloseStopsPass(t *testing.T) {
 	for _, inMark := range []bool{true, false} {
 		st, d, roots, start := lowStore(t)
 		letGo(t, st, roots[:30])
-		before, err := checkFree(st, false)
-		if err != nil {
+		if _, err := checkFree(st, false); err != nil {
 			t.Fatal(err)
 		}
+		before, _, _ := st.sm.freeBytes()
 
 		// A read is the mark's; a write, the checkpoint that
 		// follows the mark.
@@ -554,15 +554,22 @@ func TestCloseStopsPass(t *testing.T) {
 		if !garbage || passing || passerr != nil {
 			t.Errorf("in the mark %v: after the pass was stopped: space to find %v, a pass under way %v, error %v", inMark, garbage, passing, passerr)
 		}
-		if after, err := checkFree(st, false); err != nil || after != before {
-			t.Errorf("in the mark %v: %d bytes are free, error %v; %d were", inMark, after, err, before)
+
+		// A pass lists large free blocks where files died. When it
+		// begins, the allocator lets go of small ones that it holds,
+		// which are then on no list until a pass ends.
+		if _, err := checkFree(st, false); err != nil {
+			t.Errorf("in the mark %v: %v", inMark, err)
+		}
+		if after, _, _ := st.sm.freeBytes(); after != before {
+			t.Errorf("in the mark %v: %d bytes are in large free blocks; %d were", inMark, after, before)
 		}
 
 		if err := st.Close(); err != nil {
 			t.Fatal(err)
 		}
 		conf := testConfig
-		st, err = OpenDisk(d, conf)
+		st, err := OpenDisk(d, conf)
 		if err != nil {
 			t.Fatal(err)
 		}

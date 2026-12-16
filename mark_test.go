@@ -503,6 +503,14 @@ func TestMarkLimit(t *testing.T) {
 			if m.Dropped != len(segs) || m.Memory != 0 {
 				t.Errorf("limit %d, which no list fits: %d lists dropped of %d, %d bytes", limit, m.Dropped, len(segs), m.Memory)
 			}
+		case limit == 64:
+			// One list of sixteen blocks fits. The mark keeps
+			// that of the segment it comes to last, if the
+			// segment has no more live blocks than that; where
+			// the blocks lie is the allocator's choice.
+			if m.Dropped < len(segs)-1 {
+				t.Errorf("limit %d, which one list fits: %d lists dropped of %d", limit, m.Dropped, len(segs))
+			}
 		case m.Dropped == 0 || m.Dropped >= len(segs):
 			t.Errorf("limit %d: %d lists dropped of %d", limit, m.Dropped, len(segs))
 		}

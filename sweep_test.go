@@ -271,10 +271,10 @@ func TestCollect(t *testing.T) {
 		t.Fatalf("the dead file: cached %v, its uncommitted ID resolves %v, at %d with the chain's end at %d", cached, resolved, idOffset(deadID), st.sm.tip)
 	}
 
-	free, err := checkFree(st, false)
-	if err != nil {
+	if _, err := checkFree(st, false); err != nil {
 		t.Fatal(err)
 	}
+	large, _, _ := st.sm.freeBytes()
 
 	c, err := st.Collect()
 	if err != nil {
@@ -287,8 +287,12 @@ func TestCollect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after != free+c.Gained {
-		t.Errorf("%d bytes were free, the pass gained %d, and %d are free", free, c.Gained, after)
+
+	// The gain is counted in the large free blocks. The allocator held
+	// small ones as well, which the chain had left, and the pass lists
+	// those as part of the large ones that their segments now are.
+	if got, _, _ := st.sm.freeBytes(); got != large+c.Gained {
+		t.Errorf("%d bytes were in large free blocks, the pass gained %d, and %d are", large, c.Gained, got)
 	}
 
 	// The lists are those that the live blocks call for. The segment

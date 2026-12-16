@@ -166,7 +166,7 @@ Contents:
   took nothing, hold 2, 128 and 282 MB at leaves of 4,096, 16,384
   and 57,344 bytes: 0.1, 6 and 14 % of the disk. What the full disk
   loses in files from round to round, it gains in them.
-- Recorded with this revision of the note, a finding with no change
+- In b857d59, a finding with no change
   of code: why those small free blocks take nothing ("Why the small
   free blocks take nothing", section 5). In a trial, three fifths of
   them at the default leaf are the ends of free blocks that the
@@ -175,6 +175,16 @@ Contents:
   over some 2,000 times each; a tenth lay in segments that it had
   not come to when the disk was full. Next to none lay where it
   could not take them.
+- Committed with this revision of the note: the allocator keeps
+  what the chain leaves of a free block, if that is at least the
+  floor, and offers it to later blocks ("The ends that the chain
+  leaves, as built", section 5).
+  No change to the format or to the room that is promised. In a
+  trial on 1 GB the full disk of `thin` then holds 13 MB more in
+  files at leaves of 16,384 bytes and 14 MB more at 57,344, and
+  nothing more at 4,096. On the mount, in one run on 2 GB
+  (`20261215-175546`), it holds 10 to 12 MB and 18 to 19 MB more:
+  0.5 and 0.9 % of the disk.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -324,7 +334,9 @@ free block: | header 16 | ... |
   puts a block that does not into the nearest free block held that
   has room for it: onward in the segment that the chain ends in,
   then from the start of that segment, then in the other segments
-  held; in each place a small free block before a large one.
+  held; in each place a small free block before a large one. What
+  the chain leaves of a free block stays among the blocks held, if
+  it is at least the floor.
   `Close` puts what is left back on the lists.
 - **Fragment.** What one commit writes at the start of what is left of
   a free block: a header, then blocks. The header holds the fragment's
@@ -3737,8 +3749,10 @@ disk, and no write is refused wrongly.
 
 Committed in cc6c6b8. Only the workloads change:
 `run.sh`, `report.py` and their README. On the mount the phase has
-run its five rounds twice at each leaf size, in four runs: the
-first hung in its fifth round ("The request that had no answer",
+run its five rounds three times at each leaf size, in five runs:
+the first hung in its fifth round ("The request that had no
+answer", below), and the last was of the allocator that keeps the
+ends of free blocks ("The ends that the chain leaves, as built",
 below).
 
 **Why.** In the rounds of the `holes` phase copies die whole: the
@@ -4145,8 +4159,8 @@ size, in 34, 30 and 26 minutes. The full disk of each round:
 
 ### Why the small free blocks take nothing
 
-Found with the store of 5c50cc2; nothing is changed. Only the note
-changes.
+Committed in b857d59. Found with the store of 5c50cc2; nothing is
+changed. Only the note changes.
 
 **The question.** A full disk of single deaths keeps 6 % of itself
 in small free blocks at the default leaf and 14 % at 57,344 bytes.
@@ -4241,6 +4255,217 @@ is proposed here.
 - The searches are counted, not what each passed over: whether the
   blocks passed over are the smallest is not measured.
 - The instrumented store is not in the tree.
+
+### The ends that the chain leaves, as built
+
+Committed with this revision of the note. The disk format is
+unchanged, and so is the room that is promised.
+
+**Why.** At the default leaf, three fifths of the bytes in the small
+free blocks of a full disk of single deaths were the ends of free
+blocks that the chain had left for another ("Why the small free
+blocks take nothing", above). The allocator dropped such an end
+until a pass listed it again, and then it lay, nine times in ten,
+on a list with no large free block, which the allocator does not
+take.
+
+**What is built.**
+
+- **The allocator keeps the end** (`keep`, in `segment.go`). When
+  the chain leaves the free block that it ends in, what is left of
+  that block goes among the free blocks that the allocator holds,
+  with those of its segment, if it is at least the floor: 4,152
+  bytes in a store of the default configuration. Less than that is
+  lost as before. The two places that lead the chain away call it:
+  `CommitFragment`, which names another free block for the block to
+  come, keeps what follows its fragment; `AllocFragment`, which
+  writes an empty fragment to lead the chain on, keeps what follows
+  that fragment's header.
+- **An end is a small free block.** No block is turned away from
+  what is left of a free block while that is as large as a large
+  one. So an end is counted in `Space.Small` and not in `Free`, the
+  store promises no room for it, and `fit` takes it as it takes any
+  small free block that it holds: the nearest that holds the block.
+- **It is held in memory only,** as every free block held is.
+  `Close` puts it on its segment's list. After a crash it is on no
+  list until a pass sweeps its segment; the list was emptied, and
+  that made durable, when the allocator took the segment. When a
+  pass begins, the allocator lets go of it with the other small
+  free blocks of segments where it holds no large one, and the pass
+  lists it.
+- **The allocator holds no more blocks for it.** Each end kept
+  follows a block taken, the one that the chain goes to.
+
+**The trial.** The `thin` sequence through ninep's client: 1 GB, a
+tree of 108 MB, five rounds, at each leaf size. Megabytes in files
+on the full disk; three runs without the change (those of "The small
+free blocks of a full disk" and "Why the small free blocks take
+nothing") and three with it, the last with the server of the tree:
+
+| Leaf, bytes | Round | Without the change | Ends kept |
+|---|---|---|---|
+| 4,096 | 5 | 909, 910, 910 | 909, 909, 909 |
+| 16,384 | 1 | 910, 912, 912 | 917, 917, 917 |
+| | 2 | 881, 885, 883 | 893, 889, 890 |
+| | 3 | 875, 875, 873 | 890, 884, 884 |
+| | 4 | 871, 871, 872 | 881, 883, 884 |
+| | 5 | 871, 870, 867 | 884, 882, 880 |
+| 57,344 | 1 | 837, 841, 837 | 839, 856, 851 |
+| | 2 | 802, 806, 790 | 818, 813, 814 |
+| | 3 | 783, 792, 787 | 800, 798, 808 |
+| | 4 | 787, 787, 789 | 804, 808, 795 |
+| | 5 | 783, 789, 788 | 805, 800, 797 |
+
+- **The full disk of the fifth round holds 9 to 17 MB more in files
+  at the default leaf, and 8 to 22 MB more at 57,344 bytes:** 13 and
+  14 MB in the mean, 1.3 and 1.4 % of the disk. At 4,096 bytes it
+  holds what it held: there the chain leaves no end of the floor's
+  size.
+- **The small free blocks hold that much less:** 58 to 62 MB where
+  they held 75 to 79 at the default leaf, 140 to 145 where they
+  held 159 to 166 at 57,344 bytes.
+- **A filling takes as long.** At the default leaf the fifth takes
+  72 to 74 s, against 69 to 73; at 57,344 bytes 47 to 54 s, against
+  48 to 51; at 4,096 bytes 100 to 113 s, against 97 to 115.
+- **A file lies in as many pieces:** in the fifth round 1.95 to
+  1.99 extents a file at the default leaf, against 1.93 to 2.05,
+  and 2.15 to 2.28 at 57,344 bytes, against 2.11 to 2.22.
+
+**What becomes of the ends.** The first two runs with the change
+were of the copy of the store that classes the small free blocks
+("Why the small free blocks take nothing"), with the change in it.
+In the filling of the fifth round, in the two runs:
+
+| Leaf, bytes | 16,384 | 57,344 |
+|---|---|---|
+| Ends kept, and their megabytes | 5,993 and 5,974; 49.7 and 49.6 | 4,868 and 4,460; 71.3 and 64.3 |
+| Taken for a later block, and their megabytes | 2,453 and 2,396; 21.8 and 21.1 | 1,795 and 1,705; 34.5 and 30.5 |
+| Let go of unused and on a list when the disk was full, and their megabytes | 3,465 and 3,495; 27.3 and 27.9 | 2,970 and 2,600; 35.3 and 32.1 |
+| Searches that passed each of those over | 2,698 and 3,158 | 1,761 and 1,813 |
+| Of their megabytes, on lists with no large free block | 25.9 and 24.7 | 31.6 and 29.9 |
+
+Two ends in five take a later block. The others are in the
+allocator's hands through some 1,800 to 3,200 searches, none of
+which they fit, until a pass begins and it lets go of them; a
+filling of the trial makes five or six passes. They are then where
+the dropped ends were: on lists with no large free block. The gain
+is a quarter to a third of the 48 MB that the ends held at the
+default leaf.
+
+**On the mount.** Run `20261215-175546`: `PHASES=thin` with the
+server of the working tree, a disk of 2 GB, a tree of 222 MB in
+10,740 files, five rounds at each leaf size, in 33, 30 and 27
+minutes. Megabytes in files on the full disk, beside the two runs
+of each size without the change: that of the table in "The thin
+phase, as built", and `20261214-191521`.
+
+| Leaf, bytes | Round | Without the change | Ends kept |
+|---|---|---|---|
+| 4,096 | 5 | 1,930, 1,929 | 1,929 |
+| 16,384 | 1 | 1,921, 1,920 | 1,923 |
+| | 2 | 1,881, 1,878 | 1,887 |
+| | 3 | 1,862, 1,865 | 1,874 |
+| | 4 | 1,852, 1,853 | 1,866 |
+| | 5 | 1,848, 1,850 | 1,860 |
+| 57,344 | 1 | 1,837, 1,829 | 1,833 |
+| | 2 | 1,731, 1,735 | 1,752 |
+| | 3 | 1,733, 1,732 | 1,742 |
+| | 4 | 1,718, 1,728 | 1,733 |
+| | 5 | 1,699, 1,700 | 1,718 |
+
+- **The full disk of the fifth round holds 10 to 12 MB more in
+  files at the default leaf, and 18 to 19 MB more at 57,344 bytes:
+  0.5 and 0.9 % of the disk.** The two runs without the change end
+  within 2 MB of each other. From the second round on, the disk
+  holds more in every round: 6 to 14 MB at the default leaf, 5 to
+  21 MB at 57,344 bytes. At 4,096 bytes it holds what it held, in
+  every round, as in the trial.
+- **In megabytes that is the trial's gain; as a share of the disk
+  it is less:** the trial gained 13 and 14 MB on half the disk,
+  1.3 and 1.4 %.
+- **The small free blocks hold 15 and 16 MB less:** 113 MB where
+  they held 128 at the default leaf, 266 where they held 282 at
+  57,344 bytes; 5.5 and 13 % of the disk. The fifth filling wrote
+  33 MB into small free blocks at the default leaf, where it wrote
+  23 and 24, and 74 MB at 57,344 bytes, where it wrote 65 and 68.
+- The gaps too small to list hold 2 to 3 MB more: 37 MB against 34
+  and 35, and 26 MB against 23 and 24. An end that takes a block
+  leaves less than the floor behind it.
+- **A filling is as fast:** 8.0 to 10.1 MB/s at the default leaf,
+  against 7.6 to 10.2 in the two runs before; 9.5 to 11.4 at
+  57,344 bytes, against 9.0 to 12.4; 6.0 to 7.1 at 4,096 bytes,
+  against 5.7 to 7.7. It makes as many passes: 8 to 13 at the two
+  larger sizes.
+- The writes of the five fillings at the default leaf waited 20 s
+  in all, against 15 and 16 s. At 57,344 bytes they waited 15 s,
+  against 14 and 18; at 4,096 bytes 36 s, against 38 and 43. One
+  run does not tell whether the 20 s is the change.
+- **A file lies in as many pieces.** A long file of the fifth
+  round's first copy has 1.87 extents at the default leaf, where it
+  had 1.82 and 1.61; 2.11 at 57,344 bytes, where it had 2.22 and
+  2.60; 1.63 at 4,096 bytes, where it had 1.52 and 1.58.
+- **The first filling of an empty disk goes back to the ends of
+  segments.** In `copies`, 67 fragments at the default leaf and
+  127 at 57,344 bytes, 0.5 and 2.0 MB of 2,017, went into what the
+  chain had left at the end of a segment; before, none did. At
+  4,096 bytes none does.
+- No fault and no hang: every removal went through, as many
+  requests were answered as begun, and the script ended as it
+  should.
+
+**Tests.**
+
+- `TestFitKeepsEnd` (`fit_test.go`): the chain leaves a small free
+  block whose end holds the block after the next; the end is
+  counted as a small free block, the later block goes there and not
+  to a large free block, the room that is promised does not change,
+  `Close` lists the end that is still held, and a mount follows the
+  chain. `TestFitNearest` checks the end that the chain leaves
+  behind an empty fragment.
+- `TestCrashKeptEnd` (`crash_test.go`): the chain goes into an end
+  that was kept, from there into another, and on to a large free
+  block; the test crashes it at each of the 9 writes, 82 states.
+  The allocator that opens the disk finds the end of the chain no
+  earlier than the last fragment that was durable, where the
+  fragment before it named; no list has a free block that a
+  fragment was written into; and the chain goes on.
+- The three fail with the allocator of b857d59.
+- Three tests assumed what no longer holds, and are changed.
+  `TestCollect` and `TestCloseStopsPass` compared all the free
+  bytes before a pass and after it. A pass that begins lets go of
+  ends, and one that ends lists them as parts of large free blocks
+  where their neighbours died; the tests now compare the bytes in
+  large free blocks, which is what `Gained` counts, and still check
+  that no free block covers a live one. `TestMarkLimit` had a
+  segment of few live blocks that the mark met last, whose list a
+  limit of 64 bytes kept. With blocks in the ends no segment is
+  such, and the test now lets that limit drop every list;
+  `TestMarkDrop` has the case of a list kept at the limit.
+- `TestCrash` and `TestCrashFitted` pass; the second leads the
+  chain into two to four kept ends in a run. That is not asserted:
+  under load the workload varies with the timing of the pass in the
+  background, and in 5 of 72 runs no fragment went into one.
+- `go test ./...` passed 30 times in a row, the tests of the store
+  72 times with six running at once, and `go test -race .` passes.
+
+**Limits.**
+
+- One run on the mount with the change, beside two without it, and
+  three trials of each on 1 GB; one tree in each.
+- Why the mount gains a smaller share of the disk than the trial
+  is not found. A filling on the mount makes 8 to 13 passes, where
+  one of the trial makes five or six, and each pass lets go of the
+  ends; what became of the ends is counted in the trial only.
+- More than half of the ends still take nothing. For those the
+  finding stands: a small free block is offered a block only when
+  the chain must move, and is taken only from a list with a large
+  free block.
+- `fit` looks through the blocks held one by one, and holds more of
+  them for longer. The trial's fillings take no longer; a disk with
+  many more small free blocks is not measured.
+- A pass that is stopped, which only `Close` does, leaves the ends
+  that the allocator let go of at its start on no list until the
+  next pass. The same was true of every small free block held.
 
 ## 6. The cleaner
 
@@ -5255,7 +5480,12 @@ author on 2026-12-09.
    nothing is measured in a trial ("Why the small free blocks take
    nothing"): at the default leaf three fifths are ends of free
    blocks that the allocator drops, and a quarter are blocks that
-   it held and passed over.**
+   it held and passed over. The allocator now keeps those ends
+   ("The ends that the chain leaves, as built"): in a trial two in
+   five take a later block, and the full disk holds 1.3 to 1.4 %
+   more of its size in files at the two larger leaf sizes. On the
+   mount, in one run, it holds 0.5 and 0.9 % more, and the small
+   free blocks still hold 5.5 and 13 % of the disk.**
 
 ## 11. Files and sources
 
