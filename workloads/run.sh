@@ -281,10 +281,12 @@ discard() {
 	fi
 }
 
-# discard_files LIST: as discard, for the files that LIST names, one to
-# a line.
+# discard_files LIST DIR: as discard, for the files that LIST names, one
+# to a line, and then for the directories under DIR that are left
+# empty.
 discard_files() {
-	if xargs -r -d '\n' -a "$1" rm -f 2> "$dir/thin-rm.log"; then
+	if xargs -r -d '\n' -a "$1" rm -f 2> "$dir/thin-rm.log" &&
+	   find "$2" -mindepth 1 -type d -empty -delete 2>> "$dir/thin-rm.log"; then
 		rm "$dir/thin-rm.log"
 	else
 		echo "  the store is stuck: it refused to remove the files; the first refusals:"
@@ -384,6 +386,11 @@ before_thin() {
 # same from run to run: awk's rand, seeded with the number of the round,
 # over the sorted names.
 #
+# A directory goes when its last file has gone. Left in place, the
+# directories of every copy gathered from round to round, until the
+# disk had more of them than files (docs/forward.md, section 5,
+# "Fifteen rounds of the thin phase").
+#
 # Each round saves what a round of the holes phase saves, under the name
 # thin: the statistics before its filling and while the disk is full,
 # and a line of thin-rounds. The first copy that round N writes is
@@ -396,7 +403,7 @@ phase_thin() {
 		find "$MNT/thin" -type f | LC_ALL=C sort |
 			awk -v seed="$round" 'BEGIN { srand(seed) } rand() < 0.5' > "$dir/thin-gone"
 		removed=$(xargs -r -d '\n' -a "$dir/thin-gone" stat -c %s | awk '{ s += $1 } END { print s + 0 }')
-		discard_files "$dir/thin-gone"
+		discard_files "$dir/thin-gone" "$MNT/thin"
 		[ ! -e "$dir/stuck" ] || break
 		sync "$MNT"
 		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/thin-before-$round.json"

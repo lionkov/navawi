@@ -28,7 +28,10 @@ holes phase, as built"). `thin` has run its five rounds twice, in
 26 to 34 minutes a leaf size ("The thin phase, as built" and "The
 small free blocks of a full disk"), and a third time, in 27 to 33
 minutes, for the allocator that keeps the ends of free blocks ("The
-ends that the chain leaves, as built"); an earlier run of it hung in
+ends that the chain leaves, as built"), and twice for fifteen rounds
+at leaves of 16,384 bytes, in 94 and 88 minutes, the second time
+with the removal of emptied directories ("Fifteen rounds of the
+thin phase"); an earlier run of it hung in
 the fifth round at leaves of 4,096 bytes ("A run that hangs",
 below).
 `sqlite` fails with
@@ -74,7 +77,8 @@ they were written, and fills the disk again. Before the `thin` phase
 the script fills the disk with copies written one after another; the
 statistics of that are saved under the name `copies`. Each of the
 phase's `CYCLES` rounds then removes half of the files on the disk,
-chosen at random among all the copies, and fills the disk again.
+chosen at random among all the copies, with the directories that
+this leaves empty, and fills the disk again.
 `holes` and `thin` are the last phases because `holes` has left the
 store stuck ("What to look out for", below).
 At the end the script unmounts, stops the server, and removes the disk
@@ -123,7 +127,7 @@ to mean anything, give `REPO` a repository with years of history.
 | `writers` | Two unpacks, the database, and a loop of copies and removals, at once | Several writers |
 | `full` | Fills the disk until a write is refused, removes half, fills it again, removes all, and asks statfs | What is refused, who waits, and for how long; whether the space of what was removed is reported |
 | `holes` | Fills the disk again, after `pairs` has left its free space in small pieces among live data; then `CYCLES` - 1 times removes every other copy on the disk and fills it again | Reuse of space that no whole segment gives back; what the collector cannot list; whether a disk that is filled and half emptied again and again goes on holding as much |
-| `thin` | After `copies` has filled the disk, `CYCLES` times removes half of the files on it, chosen at random, and fills it again | The same where single files die among files that stay, so that the neighbours of a hole live on |
+| `thin` | After `copies` has filled the disk, `CYCLES` times removes half of the files on it, chosen at random, and the directories left empty, and fills it again | The same where single files die among files that stay, so that the neighbours of a hole live on |
 
 `sqlite.py` uses a rollback journal. `JOURNAL=wal` picks the
 write-ahead log, which maps a file shared and writable and so needs a

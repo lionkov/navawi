@@ -175,16 +175,32 @@ Contents:
   over some 2,000 times each; a tenth lay in segments that it had
   not come to when the disk was full. Next to none lay where it
   could not take them.
-- Committed with this revision of the note: the allocator keeps
-  what the chain leaves of a free block, if that is at least the
-  floor, and offers it to later blocks ("The ends that the chain
-  leaves, as built", section 5).
+- In 52e964e: the allocator keeps what the chain leaves of a free
+  block, if that is at least the floor, and offers it to later
+  blocks ("The ends that the chain leaves, as built", section 5).
   No change to the format or to the room that is promised. In a
   trial on 1 GB the full disk of `thin` then holds 13 MB more in
   files at leaves of 16,384 bytes and 14 MB more at 57,344, and
   nothing more at 4,096. On the mount, in one run on 2 GB
   (`20261215-175546`), it holds 10 to 12 MB and 18 to 19 MB more:
   0.5 and 0.9 % of the disk.
+- Recorded with this revision of the note, a finding: fifteen
+  rounds of `thin` at the default leaf (`20261216-090202`; "Fifteen
+  rounds of the thin phase", section 5). The full disk does not
+  settle: after the fifth round it loses 3 MB a round, and it holds
+  89.3 % of its size in files after the fifteenth. The phase
+  removed files and left their directories, which accumulated, so
+  the run measured that as well as single deaths.
+- Committed with this revision of the note: a round of `thin`
+  removes the directories that it leaves empty
+  (`workloads/run.sh`). In a trial on 1 GB the full disk then
+  settles after three rounds at 85 to 86 % of its size in files; as
+  the phase was, it goes on losing. On the mount
+  (`20261216-125316`) it settles at 90 %: 1,848 to 1,852 MB of
+  2,048 from the seventh round to the fifteenth.
+- In 82163ca, a fault of the original code: `FormatDisk` made a
+  segment that ran past the end of a disk whose size is not a whole
+  number of segments. It now makes whole segments only.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -3753,7 +3769,9 @@ run its five rounds three times at each leaf size, in five runs:
 the first hung in its fifth round ("The request that had no
 answer", below), and the last was of the allocator that keeps the
 ends of free blocks ("The ends that the chain leaves, as built",
-below).
+below). Two more runs made fifteen rounds at the default leaf,
+the second with the directories that a round empties removed
+("Fifteen rounds of the thin phase", below).
 
 **Why.** In the rounds of the `holes` phase copies die whole: the
 neighbours of a hole die in the same round or the next, and free
@@ -4258,8 +4276,8 @@ is proposed here.
 
 ### The ends that the chain leaves, as built
 
-Committed with this revision of the note. The disk format is
-unchanged, and so is the room that is promised.
+Committed in 52e964e. The disk format is unchanged, and so is the
+room that is promised.
 
 **Why.** At the default leaf, three fifths of the bytes in the small
 free blocks of a full disk of single deaths were the ends of free
@@ -4466,6 +4484,196 @@ phase, as built", and `20261214-191521`.
 - A pass that is stopped, which only `Close` does, leaves the ends
   that the allocator let go of at its start on no list until the
   next pass. The same was true of every small free block held.
+
+### Fifteen rounds of the thin phase
+
+Committed with this revision of the note: the change to `run.sh`.
+The change to `FormatDisk`, for a fault found on the way, is in
+82163ca. The disk format is unchanged.
+
+**Why.** Five rounds of `thin` do not show where a disk of single
+deaths settles, and the decision on evacuation wants to know. At
+the default leaf the files on the full disk fell by 36, 13, 8 and
+6 MB from round to round in the last run of five.
+
+**The run.** `20261216-090202`: `PHASES=thin LEAVES=16384
+CYCLES=15`, the store of 52e964e, a disk of 2 GB, the tree of
+222 MB in 10,740 files; 94 minutes. Megabytes in files on the full
+disk, by round:
+
+| Rounds | Files, MB |
+|---|---|
+| 1 to 5 | 1,926, 1,888, 1,878, 1,864, 1,858 |
+| 6 to 10 | 1,849, 1,850, 1,847, 1,840, 1,843 |
+| 11 to 15 | 1,845, 1,836, 1,831, 1,833, 1,829 |
+
+The full disk of three of the rounds:
+
+| Round | 5 | 10 | 15 |
+|---|---|---|---|
+| Files, MB | 1,858 | 1,843 | 1,829 |
+| In large free blocks, MB | 22 | 26 | 23 |
+| In small free blocks, MB | 118 | 123 | 131 |
+| In gaps too small to list, MB | 35 | 39 | 46 |
+| The rest of the 2,048 MB | 15.0 | 16.3 | 18.5 |
+| Live blocks | 234,241 | 240,975 | 254,847 |
+
+- **The disk does not settle in fifteen rounds.** After the fifth
+  it loses 15 MB in five rounds and 14 MB in the next five: 3 MB a
+  round, 0.14 % of the disk, with rounds that gain 1 to 3 MB among
+  them. It holds 89.3 % of its size in files after the fifteenth,
+  where it held 90.7 % after the fifth.
+- **What it loses lies in three places.** Of the 29 MB lost after
+  the fifth round, 13 are in small free blocks, 11 in gaps too
+  small to list, and 3.5 in the rest: what is neither in files nor
+  free.
+- **The first five rounds repeat:** 1,858 MB after the fifth, where
+  the run before had 1,860.
+- **A filling does not slow further.** 7.0 to 8.4 MB/s in rounds 6
+  to 15, where the first five made 7.9 to 9.1.
+- **A file does not go on breaking up.** A long file of a round's
+  first copy has 1.63 extents in the fifth round, 1.70 to 2.28 in
+  the ten after it, and 1.84 in the fifteenth, with no trend after
+  the eighth.
+- Round 13 made 56 passes of the collector and its writes waited
+  12 s, where the other rounds made 8 to 28 passes and waited 2 to
+  9 s ("The passes of a full disk that takes small changes").
+- No fault and no hang: every removal went through, and the 92.6
+  million requests that were begun were answered.
+
+**A flaw of the phase, which this run shows.** A round removes
+files only (`find -type f`, in `run.sh`); the directories of every
+copy stay, emptied or not. A copy has 1,224 directories. `copies`
+and the fifteen rounds wrote 82 trees, 16 of them in part, so the
+disk of the fifteenth round carries 80,000 to 100,000 directories
+beside some 89,000 files, and each round adds 4,000 to 6,000 that
+never die. The live blocks rise by 11 % from the first round to
+the fifteenth while the files fall by 5 %, and the rest rises from
+13.8 to 18.5 MB.
+
+So the phase cannot settle as it is written, and what this run
+measures is two things at once: single deaths, and small blocks
+that accumulate without end among them. Of the 29 MB, the 3.5 MB
+by which the rest grew is probably the directories' own; that is
+inferred from the count of live blocks, not measured. How much of
+the 24 MB in small free blocks and in gaps they cause, by lying
+between files that die, is not measured either. The runs of five
+rounds have the same flaw to a smaller degree: 35 trees of
+directories by the fifth round, beside the files of some eight.
+
+**What is changed.** A round of `thin` now removes, after its
+files, the directories that this leaves empty, and those that hold
+nothing but such (`discard_files`, in `run.sh`). A directory goes
+when its last file has gone.
+
+**The trial.** The sequence through ninep's client, without a
+mount: 1 GB, a tree of 108 MB, the default leaf, the store of
+52e964e, fifteen rounds; once as the phase was and once with the
+removal. Megabytes in files on the full disk, and the directories
+on it:
+
+| Rounds | Directories left | Directories removed |
+|---|---|---|
+| 1 to 5 | 917, 891, 884, 883, 886 | 917, 889, 882, 883, 883 |
+| 6 to 10 | 881, 873, 876, 871, 868 | 880, 875, 878, 880, 877 |
+| 11 to 15 | 868, 870, 870, 860, 861 | 876, 881, 880, 884, 884 |
+| Directories, rounds 1, 5, 10, 15 | 16,249, 36,830, 61,750, 86,596 | 13,977, 19,072, 19,604, 19,499 |
+| Live blocks, the same rounds | 161,352, 172,688, 181,698, 193,120 | 161,112, 168,091, 167,663, 166,446 |
+| In small free blocks, MB, the same rounds | 43, 56, 65, 64 | 43, 59, 62, 56 |
+| In gaps too small to list, MB, the same rounds | 29, 42, 47, 52 | 30, 41, 44, 45 |
+| The rest of the 1,024 MB, the same rounds | 12.1, 14.0, 15.4, 17.7 | 12.1, 13.0, 13.1, 12.3 |
+
+- **With the directories removed the disk settles.** From the
+  third round to the fifteenth it holds 875 to 884 MB in files,
+  85 to 86 % of its size, and 884 at the end. The directories stand
+  at 19,100 to 19,600 from the fifth round, the live blocks do not
+  grow, and the gaps too small to list stand at 43 to 45 MB from
+  the sixth.
+- **As the phase was, it loses 25 MB in the ten rounds after the
+  fifth,** 0.24 % of the disk a round, where the mount lost 0.14 %;
+  by the fifteenth round the disk has as many directories as
+  files, 86,596 and 85,747. The gaps too small to list grow by 10 MB in
+  those rounds and the rest by 3.7.
+- **So in the trial the loss after the fifth round is the
+  directories' doing:** files alone, dying singly, cost the disk
+  nothing more after three rounds. Whether the mount agrees, the
+  run of the changed phase will show.
+- A filling keeps its pace with the directories removed, 5.7 to
+  6.3 MB/s from the third round on; with them left it falls to
+  4.8 in the fifteenth.
+- A long file of a round's first copy lies in 1.9 to 2.2 pieces
+  from the fourth round on, in both: 2.03 in the fourth and 2.18 in
+  the fifteenth with the directories removed.
+- No fault in either: every removal went through, the servers
+  ended as they should, and as many requests were answered as
+  begun.
+
+**On the mount, the changed phase.** Run `20261216-125316`: as the
+run above, with the removal of the directories; 88 minutes.
+Megabytes on the full disk, beside the run of the phase as it was:
+
+| Rounds | Files, as it was | Files, directories removed |
+|---|---|---|
+| 1 to 5 | 1,926, 1,888, 1,878, 1,864, 1,858 | 1,923, 1,889, 1,877, 1,862, 1,856 |
+| 6 to 10 | 1,849, 1,850, 1,847, 1,840, 1,843 | 1,855, 1,851, 1,850, 1,849, 1,852 |
+| 11 to 15 | 1,845, 1,836, 1,831, 1,833, 1,829 | 1,850, 1,848, 1,851, 1,849, 1,850 |
+
+| Round, directories removed | 5 | 10 | 15 |
+|---|---|---|---|
+| Files, MB | 1,856 | 1,852 | 1,850 |
+| In large free blocks, MB | 22 | 20 | 22 |
+| In small free blocks, MB | 121 | 125 | 123 |
+| In gaps too small to list, MB | 35 | 37 | 39 |
+| The rest of the 2,048 MB | 13.6 | 14.3 | 14.1 |
+| Live blocks | 229,210 | 230,593 | 229,682 |
+
+- **The disk settles on the mount as well.** From the seventh
+  round to the fifteenth it holds 1,848 to 1,852 MB in files,
+  90.3 % of its size; it loses 5 MB after the fifth round, where
+  the phase as it was lost 29. The live blocks and the rest do not
+  grow.
+- **A full disk of single deaths, at the default leaf, holds 90 %
+  of its size in files, 6 % in small free blocks that take nothing
+  and 2 % in gaps too small to list.** The small free blocks stand
+  at 120 to 127 MB from the fifth round. The gaps too small to list
+  rise from 35 to 39 MB in the ten rounds after it: 0.3 MB a round.
+- **The runs of five rounds stand.** In its first five rounds the
+  changed phase is within 3 MB of the phase as it was.
+- A filling makes 6.8 to 8.9 MB/s in rounds 6 to 15, with no trend.
+  A long file of a round's first copy lies in 1.7 to 2.1 pieces in
+  those rounds, 1.77 in the fifteenth, with no trend.
+- Rounds 4, 7, 9 and 14 made 59, 21, 28 and 35 passes of the
+  collector, where the others make 8 to 11; in the fourth the
+  writes waited 11 s.
+- No fault and no hang: every removal went through, of files and
+  of directories, and the 85.7 million requests that were begun
+  were answered.
+
+**A fault of the original code, found on the way.** `FormatDisk`
+gave a disk whose size is not a whole number of segments one
+segment more than lay in it: the last ran past the end of the disk.
+The store counted room that the disk did not have; a read there
+failed, and on a file the server then refused everything. A first
+try of the trial on 300 MB met it. `FormatDisk` now makes the
+segments that lie whole in the disk, leaves the remainder unused,
+and refuses a disk smaller than one segment.
+`TestFormatPartSegment` (`chain_test.go`) fails without the change.
+The runs and trials of this note were all on disks of whole
+segments.
+
+**Limits.**
+
+- One run of each kind on the mount and one trial of each on
+  1 GB; one tree in each; the default leaf alone.
+- The directories on the mount are not counted; that they went is
+  read from the live blocks and the rest, which do not grow.
+- The trial keeps the top directory of each copy, emptied or not:
+  at most 82 directories.
+- The runs of five rounds before this were of the phase as it was,
+  at all three leaf sizes. That they stand is measured at the
+  default leaf alone.
+- Whether the disk settles at 57,344 bytes, where five rounds did
+  not show it, is not measured.
 
 ## 6. The cleaner
 
@@ -5485,7 +5693,17 @@ author on 2026-12-09.
    five take a later block, and the full disk holds 1.3 to 1.4 %
    more of its size in files at the two larger leaf sizes. On the
    mount, in one run, it holds 0.5 and 0.9 % more, and the small
-   free blocks still hold 5.5 and 13 % of the disk.**
+   free blocks still hold 5.5 and 13 % of the disk. Fifteen rounds
+   at the default leaf ("Fifteen rounds of the thin phase") do not
+   settle: after the fifth the disk loses 3 MB a round and holds
+   89.3 % in files at the end. The phase left the directories of
+   every copy on the disk, more of them than files by then. It now
+   removes those that a round empties; in a trial on 1 GB the disk
+   then settles after three rounds at 85 to 86 % in files, and as
+   the phase was it goes on losing. On the mount the changed phase
+   settles too: 1,848 to 1,852 MB in files from the seventh round
+   to the fifteenth, 90 % of the disk, with 6 % in small free
+   blocks and 2 % in gaps too small to list.**
 
 ## 11. Files and sources
 
