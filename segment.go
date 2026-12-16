@@ -528,6 +528,8 @@ func FormatSegment(disk Disk, offset uint64, size uint32, prev, next uint64) err
 // records and have room for a fragment after them.
 const minSegmentSize = 3*CKSize + FGHeaderSize + FBHeaderSize
 
+// FormatDisk makes of the first disksz bytes of the disk as many segments
+// of segsz bytes as lie whole in them; what is left over is not used.
 func FormatDisk(disk Disk, disksz uint64, segsz uint32) error {
 	var prev, offset uint64
 
@@ -535,10 +537,14 @@ func FormatDisk(disk Disk, disksz uint64, segsz uint32) error {
 		return errors.New(fmt.Sprintf("invalid segment size %d", segsz))
 	}
 
+	if disksz < uint64(segsz) {
+		return errors.New(fmt.Sprintf("a disk of %d bytes holds no segment of %d", disksz, segsz))
+	}
+
 	segnum := 0
-	for prev, offset = ^uint64(0), 0; offset < disksz; offset += uint64(segsz) {
+	for prev, offset = ^uint64(0), 0; offset + uint64(segsz) <= disksz; offset += uint64(segsz) {
 		next := offset + uint64(segsz)
-		if next >= disksz {
+		if next + uint64(segsz) > disksz {
 			next = ^uint64(0)
 		}
 

@@ -317,6 +317,44 @@ func TestChainCrash(t *testing.T) {
 	}
 }
 
+// A disk whose size is not a whole number of segments gets the segments
+// that lie whole in it. FormatDisk made one more, which ran past the end
+// of the disk: the store counted room that the disk did not have, and a
+// read there failed.
+func TestFormatPartSegment(t *testing.T) {
+	const segsz = 64 * 1024
+
+	for _, size := range []int{segsz, segsz + 1, 2*segsz + segsz/2, 3*segsz - 1, 3 * segsz} {
+		d := newMemDisk(size)
+		if err := FormatDisk(d, uint64(size), segsz); err != nil {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+		dc := NewDiskCache(d, 4096, 16)
+		n := 0
+		for offset := uint64(0); offset != ^uint64(0); n++ {
+			s, err := readSegmentHeader(dc, offset)
+			if err != nil {
+				t.Fatalf("%d bytes: segment %d at %d: %v", size, n, offset, err)
+			}
+			if offset+uint64(s.size) > uint64(size) {
+				t.Fatalf("%d bytes: segment %d at %d ends at %d", size, n, offset, offset+uint64(s.size))
+			}
+			offset = s.next
+		}
+		if n != size/segsz {
+			t.Errorf("%d bytes: %d segments, want %d", size, n, size/segsz)
+		}
+		if _, err := NewSegmentManager(dc, d, 4096, 4096); err != nil {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+	}
+
+	d := newMemDisk(segsz)
+	if err := FormatDisk(d, segsz-1, segsz); err == nil {
+		t.Error("formatted a disk smaller than a segment")
+	}
+}
+
 // A disk with no valid checkpoint record does not mount.
 func TestNoCheckpoint(t *testing.T) {
 	const segsz = 64 * 1024
