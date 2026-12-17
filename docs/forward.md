@@ -199,7 +199,7 @@ Contents:
 - In 82163ca, a fault of the original code: `FormatDisk` made a
   segment that ran past the end of a disk whose size is not a whole
   number of segments. It now makes whole segments only.
-- Committed with this revision of the note, a fault of the original
+- In 58dd6b1, a fault of the original
   code: a write that began where a leaf ended wrote that leaf
   again, unchanged ("The leaf before a write, as built, and the
   trial of the cut", section 5). The leaf now stays. No change to
@@ -208,6 +208,10 @@ Contents:
   and from 1.95 to 1.56 at 4,096. Tried in a scratch copy and not
   built: an overwrite that cuts the leaves at its bounds, which
   brings the default leaf to 1.63.
+- Recorded with this revision of the note: the `sqlite` phase on
+  the mount with the leaf that stays (`20261217-055852`). It gives
+  the replay's figures, 2.73 and 1.56, and 6.85 at leaves of
+  57,344 bytes, where it was 7.06.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -4686,7 +4690,7 @@ segments.
 
 ### The leaf before a write, as built, and the trial of the cut
 
-Committed with this revision of the note: the change to `Write`
+In 58dd6b1: the change to `Write`
 (`btree.go`) and its tests (`leafend_test.go`). The disk format is
 unchanged. The cut is tried in a scratch copy and is not built.
 
@@ -4784,10 +4788,37 @@ and how the database of 26.5 MB lies:
 - In all five replays the database read back was what was
   written, and the server ended without a fault. The suite passes
   in the scratch copy under each variant.
-- The store of this revision, replayed at both leaf sizes, writes what
+- The store of 58dd6b1, replayed at both leaf sizes, writes what
   the scratch copy with the leaf that stays wrote, 803.7 and
   459.7 MB, and leaves the database in the same leaves and
   extents.
+
+**On the mount.** The `sqlite` phase alone, with the store of
+58dd6b1, on a new disk of 2 GB at each of the three leaf sizes
+(`20261217-055852`); the whole run that it is compared with had a
+disk of 8 GB and the other phases before this one. Per sync, in
+KB:
+
+| Leaf | Written | WA | Plain data | Index | Leaves | Extents | Of them back |
+|---|---|---|---|---|---|---|---|
+| 4,096, as it was | 36.0 | 1.96 | 26.6 | 8.9 | 6,470 | 3,375 | 1,278 |
+| 4,096, the leaf stays | 28.7 | 1.56 | 19.5 | 8.9 | 6,470 | 4,021 | 1,468 |
+| 16,384, as it was | 59.1 | 3.21 | 54.4 | 4.1 | 1,618 | 1,391 | 631 |
+| 16,384, the leaf stays | 50.2 | 2.73 | 45.7 | 4.1 | 1,618 | 1,545 | 697 |
+| 57,344, as it was | 129.9 | 7.06 | 128.0 | 1.4 | 463 | 440 | 216 |
+| 57,344, the leaf stays | 125.9 | 6.85 | 124.2 | 1.4 | 463 | 457 | 225 |
+
+- The mount gives what the replay gave. At 16,384 and 4,096 bytes
+  it wrote 803.7 and 459.7 MB, within 600 bytes of the replay,
+  and left the database in the replay's leaves and extents.
+- At 57,344 bytes the fault cost 3 %. Where the leaves are full,
+  one page in fourteen begins at the end of such a leaf; at 16,384
+  bytes one in four does.
+- At 57,344 bytes the store wrote 2,016 MB to a disk of 2,147 and
+  made one pass, in the background: 7 ms, 1,976 MB gained, and no
+  write waited. At the other two sizes it made none.
+- The phase took 46, 49 and 45 s at 4,096, 16,384 and 57,344
+  bytes.
 
 **The cut, tried and not built.** The rule that was tried, for
 leaves of plain data: a write that replaces bytes of the file, and
@@ -4818,10 +4849,10 @@ its pieces, and each later one writes the page alone.
 
 **Limits.**
 
-- One workload, replayed once for each row. The replay of the
-  unchanged store is compared with the mount; the others have no
-  run on the mount to be compared with, and the change has not run
-  there.
+- One workload, replayed once for each row and run once on the
+  mount at each leaf size. The unchanged store and the store with
+  the leaf that stays are each compared with the mount; the cut has
+  no run there.
 - The replays took 47 to 49 s whatever the store: the time is the
   requests', and says nothing of the store's speed.
 - Of the cut, not measured: what the mark and the lists pay for
@@ -5636,8 +5667,9 @@ default leaf, as built").
   default (section 5, "The default leaf, as built"). Part of the
   3.21 was a fault, now removed: a write that began where a leaf
   ended wrote that leaf again (section 5, "The leaf before a write,
-  as built, and the trial of the cut"). In a replay the default
-  leaf is then at 2.73 and leaves of 4,096 bytes at 1.56. What is
+  as built, and the trial of the cut"). On the mount the default
+  leaf is then at 2.73, leaves of 4,096 bytes at 1.56 and leaves of
+  57,344 at 6.85. What is
   left of the question: whether an overwrite should cut the leaves
   at its bounds, so that a file overwritten in pages comes to have
   leaves of a page. In the same replay that brings the default
