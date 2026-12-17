@@ -554,7 +554,21 @@ func TestCrash(t *testing.T) {
 	if testing.Short() {
 		gens = 50
 	}
-	crashTest(t, gens, 5, false)
+	crashTest(t, gens, 5, false, testConfig)
+}
+
+// TestCrashCut is TestCrash with a shorter workload whose writes cut the
+// leaves of the data file: pieces of leaves are left as leaves of their
+// own, and committed leaves beside the data stay where they are, with
+// their entries in index nodes that are written again.
+func TestCrashCut(t *testing.T) {
+	gens := 200
+	if testing.Short() {
+		gens = 30
+	}
+	conf := testConfig
+	conf.Mincutsz = conf.Maxdatablocksz / 4
+	crashTest(t, gens, 5, false, conf)
 }
 
 // TestCrashFitted is TestCrash with a shorter workload that writes and
@@ -566,7 +580,7 @@ func TestCrashFitted(t *testing.T) {
 	if testing.Short() {
 		gens = 20
 	}
-	crashTest(t, gens, 3, true)
+	crashTest(t, gens, 3, true, testConfig)
 }
 
 // TestCrashKeptEnd crashes, at every write, an allocator whose chain goes
@@ -701,16 +715,17 @@ func TestCrashKeptEnd(t *testing.T) {
 }
 
 // crashTest runs a workload of gens generations of the data file on a
-// disk of nseg segments, with the pebbles beside it if pebbled is set,
-// then crashes it at every write and checks the store that recovers.
-func crashTest(t *testing.T, gens, nseg int, pebbled bool) {
+// disk of nseg segments, in a store of the configuration conf, with the
+// pebbles beside it if pebbled is set, then crashes it at every write and
+// checks the store that recovers.
+func crashTest(t *testing.T, gens, nseg int, pebbled bool, conf Config) {
 	// The disk is small enough for the workload to write over it more
 	// than once, into the space that the collector finds.
 	const maxsize = 12 * 1024
 	disksz := nseg * 64 * 1024
 
 	rnd := rand.New(rand.NewSource(*crashSeed))
-	st, d := newTestStore(t, disksz, testConfig)
+	st, d := newTestStore(t, disksz, conf)
 	initial := append([]byte(nil), d.data...)
 	nformat := len(d.writes)
 

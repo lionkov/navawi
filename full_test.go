@@ -357,7 +357,7 @@ func TestGrowth(t *testing.T) {
 					if err := ebp.seek(end); err != nil {
 						t.Fatal(err)
 					}
-					if got := growth(sbp, ebp, start, end, count); got != (newsize > size) {
+					if got, _ := growth(sbp, ebp, start, end, count); got != (newsize > size) {
 						t.Errorf("file %d, of %d bytes: %d bytes in place of %d to %d: growth %v; the file would have %d bytes", fi, size, count, start, end, got, newsize)
 					}
 					sbp.Release()

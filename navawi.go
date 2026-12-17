@@ -12,6 +12,15 @@ import (
 type Config struct {
 	Maxblocksz	int		// maximum size of a b-tree node
 	Maxdatablocksz	int		// maximum size of a data block
+	// The smallest write that cuts a leaf of plain data in which it
+	// replaces bytes, and the smallest piece of such a leaf that is
+	// left as a leaf of its own: a file that is changed in pages of
+	// this size or more comes to have leaves of a page, and a change
+	// to a page writes the page and not the leaf it was cut from. A
+	// committed leaf of this size or more is not joined to the data
+	// of such a write either. Zero is no cut: what remains of a leaf
+	// is written again with the new data.
+	Mincutsz	int
 	Segmentsz	uint32		// segment size; used only to format a disk
 	Dcacheblksz	uint32		// size of a disk cache block
 	Dcachesz	uint32		// number of blocks in the disk cache
@@ -43,6 +52,7 @@ type Config struct {
 var DefaultConfig = Config {
 	Maxblocksz:	 8192,
 	Maxdatablocksz:	16384,
+	Mincutsz:	 4096,
 	Segmentsz:	16*1024*1024,
 	Dcacheblksz:	2*8192,
 	Dcachesz:	8*1024,

@@ -208,10 +208,24 @@ Contents:
   and from 1.95 to 1.56 at 4,096. Tried in a scratch copy and not
   built: an overwrite that cuts the leaves at its bounds, which
   brings the default leaf to 1.63.
-- Recorded with this revision of the note: the `sqlite` phase on
+- In 260821b: the `sqlite` phase on
   the mount with the leaf that stays (`20261217-055852`). It gives
   the replay's figures, 2.73 and 1.56, and 6.85 at leaves of
   57,344 bytes, where it was 7.06.
+- Committed with this revision of the note: a write of 4,096
+  bytes or more that replaces bytes of a file cuts the leaves at
+  its bounds, and a file changed in pages comes to have leaves of
+  a page ("The cut, tried again" and "The cut, as built",
+  section 5). `Config.Mincutsz` is the size, and zero is no cut.
+  The rule is the one of three that a second trial chose: the
+  pieces of a cut leaf are apart, and whole leaves that are not
+  yet committed are joined. No change to the format. In replays
+  SQLite comes to 1.64 with a journal, from 2.73, and to 1.40 with
+  a write-ahead log, from 1.63; a file rewritten without syncs
+  keeps its full leaves. Not run on the mount. With it, a fault of
+  the original code that the cut would have met: a path that
+  stepped back into another index node kept the count of entries
+  of the node it left.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -259,8 +273,11 @@ root.
   remainder in a last, shorter block. A leaf that ends where the write
   begins, and to which the write joins nothing, stays as it is
   (section 5, "The leaf before a write, as built, and the trial of the
-  cut"). A file smaller than one leaf is a single block that is also
-  the root.
+  cut"). A write of 4,096 bytes or more (`Mincutsz`) that replaces
+  bytes of plain data does not gather what remains of a leaf that it
+  cuts, if that has 4,096 bytes or more: the piece becomes a leaf of
+  its own (section 5, "The cut, as built"). A file smaller than one
+  leaf is a single block that is also the root.
 
 The one write operation is a splice:
 `Write(root, start, end, count, data, type)` replaces the bytes from
@@ -4859,7 +4876,8 @@ its pieces, and each later one writes the page alone.
   the leaves it adds, and what a reader pays on a device. A file
   rewritten in place in writes of 4 KB, with no sync between them,
   would end in leaves of 4 KB under the rule as tried; a rule to
-  build must say when leaves are joined again. The suite, at
+  build must say when leaves are joined again ("The cut, tried
+  again", below, tries two such rules). The suite, at
   leaves of 512 bytes, hardly reaches the cut: the comparison of
   the database is its only check.
 - `isEndOfFile` compares, at the levels above the leaves, the
@@ -4874,6 +4892,237 @@ its pieces, and each later one writes the page alone.
   it, and a short last leaf is still written again by an append
   that follows a sync: 2 KB records appended with a sync each
   write the last leaf again each time (section 6).
+
+### The cut, tried again
+
+A second trial in a scratch copy, of the store of 58dd6b1. Rule C
+of it is built ("The cut, as built", below).
+
+**Why.** The first trial left two things open: a rule for joining
+leaves again, without which a file rewritten in place ends in
+leaves of 4 KB, and figures from more than one workload.
+
+**The rules.** All three are for leaves of plain data and for a
+write that begins before the end of the file; 4,096 bytes is the
+threshold of each.
+
+- **A, the rule of the first trial.** A write of 4,096 bytes or
+  more leaves what remains of a leaf that it cuts as a leaf of its
+  own, if that has 4,096 bytes or more. It joins no neighbour of
+  that size, and a leaf of that size that ends where it begins
+  stays.
+- **B, committed leaves only.** Rule A for a leaf that is
+  committed. A leaf that is not is treated as the store treats it
+  now.
+- **C, pieces apart, whole leaves joined.** What remains of a cut
+  leaf is a leaf of its own, as in A, whether the leaf is
+  committed or not. A whole leaf that is not yet committed, and is
+  short of the largest size, is joined to the data that follows
+  it, as now. A committed leaf of 4,096 bytes or more is neither
+  joined nor copied.
+
+**The sequences.** Each was replayed through ninep's client
+against a navafs on a file of 4 GB, as in the first trial, with
+the store chosen when the server started. The client compared
+each file with its own copy at the end.
+
+- `delete`: the `sqlite` phase, as before: 294.3 MB in 144,102
+  writes, 16,008 syncs.
+- `wal`: the same program with a write-ahead log, traced on a
+  plain directory: 198.7 MB in 85,541 writes, 4,118 syncs, 37
+  truncations. The program was given `locking_mode=exclusive`, so
+  that SQLite keeps the index of the log in its own memory; a
+  mount with `cache=none` has no shared mapping for it.
+- `rewrite`: made, not traced. A file of 64 MB is written and
+  synced, then written again from its start in writes of 4 KB,
+  twice, with one sync after each pass.
+- `rewrite-sync`: the same with a sync after each write of 4 KB,
+  16,384 to a pass, twice; then a third pass with no sync between
+  the writes.
+
+**The figures.** Write amplification at leaves of 16,384 bytes,
+and the leaves that the database, or the file of 64 MB, lies in
+at the end of the sequence or the pass:
+
+| Sequence | 58dd6b1 | A | B | C |
+|---|---|---|---|---|
+| `delete` | 2.73; 1,618 | 1.63; 4,269 | 1.64; 3,455 | 1.64; 3,562 |
+| `wal` | 1.63; 1,618 | 1.37; 4,264 | 1.52; 3,235 | 1.40; 3,376 |
+| `rewrite`, each pass | 1.00; 4,096 | 1.01; 16,384 | 1.00; 4,096 | 1.00; 4,096 |
+| `rewrite-sync`, first pass | 6.15; 4,096 | 4.71; 16,384 | 4.71; 16,384 | 4.71; 16,384 |
+| `rewrite-sync`, second pass | 6.15; 4,096 | 3.24; 16,384 | 3.24; 16,384 | 3.24; 16,384 |
+| `rewrite-sync`, third pass, no syncs | 1.00; 4,096 | 1.01; 16,384 | 1.00; 4,096 | 1.00; 4,096 |
+
+- `delete` under the store of 58dd6b1 and under A gives the first
+  trial's figures, 803.7 and 478.8 MB.
+- **Rule A does the harm that was foreseen.** A file rewritten in
+  place in writes of 4 KB ends in leaves of 4 KB, four times as
+  many, though no write was made durable by itself, and nothing
+  joins them again.
+- **Rule B loses on the write-ahead log.** As the code reads: a
+  checkpoint writes
+  many pages to the database and syncs once. Under B the pieces
+  that the first page leaves of a leaf are not committed, and the
+  next page that falls in that leaf joins them again: the leaf is
+  written whole at every checkpoint that changes two of its pages.
+- **Rule C is within 0.03 of A on both SQLite sequences and keeps
+  the rewritten file in full leaves.** Pages that are written
+  together and lie together become one leaf, which costs nothing
+  then; a later write to one of them cuts it again.
+- A file that was cut into leaves of 4 KB by writes that were each
+  made durable comes back to full leaves under B and C when it is
+  rewritten without syncs: the third pass of `rewrite-sync`.
+  Nothing else joins leaves again. A database keeps the leaves
+  that its page writes gave it.
+- Under C the database lies in 2.2 times the leaves and 1.5 times
+  the extents of the store of 58dd6b1 after `delete` (3,562 and
+  2,319 for 1,618 and 1,545), and in 2.1 and 1.5 times after `wal`
+  (3,376 and 1,927 for 1,618 and 1,278).
+- At leaves of 57,344 bytes C brings `delete` from 6.85 to 2.08
+  and `wal` from 2.91 to 1.72, with the database in 2,900 and
+  2,553 leaves for 463. At 4,096 bytes no leaf is large enough to
+  cut; the store of 58dd6b1 gives 1.56 and 1.30 there.
+
+**What is left when the leaves are cut.** In the second pass of
+`rewrite-sync` the store writes 13.3 KB for each write of 4 KB:
+4.1 KB of data, 8.75 KB of index and 0.4 KB of entries. The index
+node that names the leaf has 8,192 bytes, and it is written whole
+with the root at every sync. For a file of this size the index is
+then two thirds of the cost of a small durable write. In `delete`
+under C it is 79.4 MB of 481.5, a sixth.
+
+**Limits.**
+
+- Replays, one of each. `delete` is compared with the mount for
+  the store of 58dd6b1; `wal` has no run on the mount, and the two
+  `rewrite` sequences come from no program.
+- Checks: each replay read its files back as written, and each
+  server ended without a fault. The suite passes in the scratch
+  copy under each rule, but at leaves of 512 bytes it does not
+  reach the cut. A test in the scratch copy does: 4,000 writes,
+  insertions, removals and holes on a file of 600 KB at the
+  default leaf, compared with a model after each and after the
+  disk is opened again. It passes under each rule.
+- The trial tells a committed leaf by its block's ID, which it
+  reads without the lock under which a commit changes it. A rule
+  that is built must learn it in a way that is safe and adds no
+  lock to a write. As built, the store reads the leaf's ID in the
+  node above it.
+- Not measured: the other phases of the whole run under any rule,
+  which want the mount; what the added leaves cost the mark and
+  the lists, which the figures of the long run at 4,096 bytes
+  bound from above; a threshold other than 4,096 bytes; a database
+  with pages of another size.
+
+### The cut, as built
+
+Committed with this revision of the note: rule C of the trial above,
+in `Write` (`btree.go`), with `Config.Mincutsz` (`navawi.go`) and
+its tests (`cut_test.go`, and a case in `crash_test.go`). The disk
+format is unchanged: a disk written with the cut and one written
+without it differ only in the sizes of their leaves.
+
+**The rule.** It is for plain data, and for a write that replaces
+bytes that the file has. A write at the end of the file replaces
+none, and joins the last leaf as before.
+
+- A write of `Mincutsz` bytes or more leaves what remains of a
+  leaf that it cuts as a leaf of its own, if that has `Mincutsz`
+  bytes or more, whether the leaf is committed or not. A smaller
+  piece is joined to the data, and a smaller write is joined to
+  the pieces: the leaf is written again whole, as before.
+- A whole leaf of `Mincutsz` bytes or more beside the data, before
+  it or after it, is left alone if it is committed. The leaf that
+  ends where the write begins then stays, with its entry in the
+  node above, as a full leaf does.
+- A whole leaf that is not committed is joined as before. Writes
+  that follow one another with no commit between them fill their
+  leaves, and nothing is written for it that would not be written
+  anyway.
+
+`Mincutsz` is 4,096 in the default configuration, the only size
+tried. Zero is no cut. A size above the largest leaf cuts nothing.
+navafs has no option for it.
+
+**How a write tells a committed leaf.** By the ID that the node
+above has for the leaf, which is even when the leaf is on the
+disk; a commit writes the disk IDs into the nodes it commits. The
+write reads it under the node's lock, as a path does when it
+descends, and only when it replaces bytes and a whole leaf of
+`Mincutsz` bytes or more, short of the largest size, lies beside
+its data. A leaf that was committed while its node was not is taken
+for one that is not committed, and is joined: more is written
+then, and nothing is wrong.
+
+**A fault of the original code, fixed with it.** `prev`, which
+steps a path back by a leaf, did not set the count of entries when
+it went into another index node. `next` uses the count. A write
+that looks at the leaf before its data and then leaves it alone
+goes back and forward. Before the cut it did so only when that
+leaf was of another type; with the cut it does so whenever the
+leaf is one that the cut leaves alone. If the node behind had
+fewer entries than the node the path left, `next` then read past
+the node's entries. `TestPathBackAndForward` fails without the
+fix, and so does the crash test below.
+
+**Tests.**
+
+- `TestCut`: twenty cases at leaves of 512 bytes cut at 128,
+  each with the bytes of leaves that it must write and the leaves
+  that the file must have afterwards: a page in a leaf, and the
+  same page again; a smaller write; pieces smaller than a page; a
+  committed leaf, and a smaller one, before the data, before the
+  leaf it cuts and after the data; leaves that are not committed;
+  pages written together with and without a commit between them;
+  an append; a leaf of entries; no cut when `Mincutsz` is zero;
+  and an index node that stays whole above a leaf that is cut.
+  The file is read back from the store and from the disk opened
+  again.
+- `TestCutRewrite`: a file written again from its start in pages
+  keeps full leaves with no commit between the writes, comes to
+  leaves of a page when each write is committed, writes the pages
+  and no more on the next such pass, and has full leaves again
+  after a pass with no commits.
+- `TestCutRandom`: 3,000 overwrites, appends, insertions,
+  removals and holes, compared with a model after each and after
+  the disk is opened again; it wants 300 overwrites that left the
+  file in more leaves.
+- `TestCrashCut`: the crash test with the cut, 200 generations and
+  988 crashes.
+- Twenty-two ways of breaking the rule and the fix, each in a
+  copy of the tree: each fails a test.
+- The whole suite passes, and passes under the race detector.
+
+**Replays of the store as built.** The four sequences of the
+trial, against the binaries of this revision: the figures of rule
+C, to the megabyte. At leaves of 16,384 bytes `delete` wrote
+481.5 MB (1.64) and `wal` 278.3 (1.40); `rewrite` 1.00 in each
+pass, with the file in 4,096 leaves; `rewrite-sync` 4.71, 3.24 and
+1.00. At 57,344 bytes `delete` is at 2.08 and `wal` at 1.72. At
+4,096 bytes they are at 1.56 and 1.30, as without the cut. Each
+file was read back as written.
+
+**Limits.**
+
+- Not run on the mount. The whole of `workloads/run.sh` is wanted
+  there: the `sqlite` phase should give the replay's figures, and
+  the other phases show whether any of them changes. A program
+  that overwrites part of a file in writes of 4 KB or more now
+  leaves that file in more leaves and more extents.
+- Nothing joins the leaves of a file again but a write that
+  replaces them with no commit between its parts. A database
+  keeps the leaves that its page writes gave it: 2.2 times as
+  many, in the trial.
+- The first write to a page costs more than it did by the headers
+  of the pieces, 16 bytes each; the gain comes with the second.
+- With the leaves cut, the index node of 8,192 bytes is the larger
+  part of what a small durable write costs in a large file ("The
+  cut, tried again"). Nothing is changed there.
+- `next` and `prev` leave some of the offsets that a path keeps
+  above its leaves wrong: at the level where it turns, `next` adds
+  where it should assign. As the code reads, `Write` uses none of
+  the wrong ones after a step; `isEndOfFile` does, and is itself
+  at fault (above). They are left as they are.
 
 ## 6. The cleaner
 
@@ -5673,9 +5922,16 @@ default leaf, as built").
   left of the question: whether an overwrite should cut the leaves
   at its bounds, so that a file overwritten in pages comes to have
   leaves of a page. In the same replay that brings the default
-  leaf to 1.63, with the database in 2.6 times as many leaves. It
-  is tried in a scratch copy and not built; the decision is the
-  author's.
+  leaf to 1.63, with the database in 2.6 times as many leaves. A
+  second trial (section 5, "The cut, tried again") finds a rule
+  that does as much and leaves a file rewritten without syncs in
+  full leaves: 1.64 for SQLite with a journal and 1.40 with a
+  write-ahead log, with the database in 2.2 times as many leaves.
+  When the leaves are cut, the index node of 8,192 bytes is the
+  larger part of what a small durable write costs in a large file.
+  The author chose that rule on 2026-12-17, and it is built
+  (section 5, "The cut, as built"). Open: the whole run on the
+  mount with it, and the cost of the index node.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -5932,6 +6188,7 @@ author on 2026-12-09.
 | `background_test.go` | The tests of the pass in the background: when it begins, who waits for it, how it stops and fails |
 | `counters.go`, `counters_test.go` | The store's counters, for measurements, and their tests |
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
+| `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |

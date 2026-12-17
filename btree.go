@@ -316,6 +316,7 @@ func (bp *BTPath) prev(level int) (bool, error) {
 
 			bc.Unref(e.Block)
 			e.Block = b
+			e.entnum = len(b.Data) / BTEntrySize
 			if l > 1 {
 				e.pos = uint64(len(b.Data) / BTEntrySize - 1)
 				b.RLock()
@@ -742,7 +743,7 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		return 0, errors.New("write cuts an entry")
 	}
 
-	grows := growth(sbp, ebp, start, end, count)
+	grows, replaces := growth(sbp, ebp, start, end, count)
 
 //	debug("** sbp %v\n", sbp)
 //	debug("** ebp %v\n", ebp)
@@ -796,6 +797,23 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		}
 	}
 
+	// A write of Mincutsz bytes or more of plain data, in place of bytes
+	// that the file has, cuts the leaves at its bounds: what remains of a
+	// leaf, if it has Mincutsz bytes or more, is left as a leaf of its
+	// own, where otherwise it is joined to the data and written with it
+	// at every such write. The pieces are apart whether the leaf is
+	// committed or not, so that pages written one by one in a leaf
+	// before a commit do not make the leaf whole again. A whole leaf of
+	// Mincutsz bytes or more beside the data is left alone if it is
+	// committed. One that is not is joined as before: writes that follow
+	// one another with no commit between them fill their leaves, and
+	// nothing is written for it that would not be written anyway. A
+	// write at the end of the file replaces nothing, and joins the last
+	// leaf as before.
+	mincut := s.conf.Mincutsz
+	cuts := mincut>0 && ctype==BTData && replaces
+	apart := cuts && datalen>=mincut	// pieces of mincut bytes or more are left apart
+
 	// one at the level above a leaf that stays: the node there keeps the
 	// leaf's entry
 	kept := uint64(0)
@@ -823,12 +841,14 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 
 		// find puts an offset at which a leaf ends in that leaf. If the
 		// write joins nothing to the leaf, because the leaf is full, or
-		// a hole or data of another type follows it, the leaf stays as
+		// a hole or data of another type follows it, or the write cuts
+		// and the leaf is one that it leaves alone, the leaf stays as
 		// it is, and its entry stays in the node above: a copy of it
 		// would be written for nothing. A leaf that is the root has no
 		// node above it, and is copied.
 		lstay := l==0 && se.Block!=nil && se.pos>0 && se.pos>=uint64(len(se.Data)) && sbp.levels>1 &&
-			(lholesz!=0 || ctype!=se.Type() || len(se.Data)>=maxblksz)
+			(lholesz!=0 || ctype!=se.Type() || len(se.Data)>=maxblksz ||
+			cuts && len(se.Data)>=mincut && sbp.leafCommitted())
 
 		lb := (*Block)(nil)
 		lbuf := []byte(nil)
@@ -848,8 +868,10 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		}
 //		debug("lbuf %v\n", lbuf)
 
-		// if no hole on the left, combine the left fragment with the data
-		if lholesz==0 && se.Block!=nil && ctype==se.Type() {
+		// if no hole on the left, combine the left fragment with the data,
+		// unless it is a piece that the write cuts off: a whole leaf is not
+		if lholesz==0 && se.Block!=nil && ctype==se.Type() &&
+			!(apart && l==0 && len(lbuf)>=mincut && len(lbuf)<len(se.Data)) {
 			ds[1] = lbuf
 			bs[1] = lb
 			lbuf = nil
@@ -881,7 +903,8 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 //		} else {
 //			debug("level %d rholesz %d ee.Block %p\n", l, rholesz, ee.Block)
 //		}
-		if rholesz == 0 && ee.Block!=nil && ctype==ee.Type() {
+		if rholesz == 0 && ee.Block!=nil && ctype==ee.Type() &&
+			!(apart && l==0 && len(rbuf)>=mincut) {
 			ds[3] = rbuf
 			bs[3] = rb
 			rbuf = nil
@@ -901,8 +924,10 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 //			debug("prevSize: %d\n", ssz)
 			if ssz>0 && ssz<maxblksz {
 				sbp.prev(l)
-				if l==0 && sbp.entries[l].Block!=nil && sbp.entries[l].Type()!=ctype {
-					// different content type, can't merge
+				if l==0 && sbp.entries[l].Block!=nil && (sbp.entries[l].Type()!=ctype ||
+					cuts && ssz>=mincut && sbp.leafCommitted()) {
+					// different content type, or a leaf that a write
+					// which cuts leaves alone: can't merge
 //					debug("can't merge with prev\n")
 					sbp.next(l)
 				} else {
@@ -924,8 +949,10 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 //			debug("nextSize: %d\n", esz)
 			if esz>0 && esz<maxblksz {
 				ebp.next(l)
-				if l==0 && ebp.entries[l].Type()!=ctype {
-					// different content type, can't merge
+				if l==0 && (ebp.entries[l].Type()!=ctype ||
+					cuts && esz>=mincut && ebp.leafCommitted()) {
+					// different content type, or a leaf that a write
+					// which cuts leaves alone: can't merge
 //					debug("can't merge with next\n")
 					ebp.prev(l)
 				} else {
@@ -1300,11 +1327,12 @@ func (e *BPathEntry) onEntry() bool {
 }
 
 // growth reports whether a write that puts count bytes in place of the
-// bytes from start to end makes its file longer. sbp is the path to start
+// bytes from start to end makes its file longer, and whether it replaces
+// bytes that the file has. sbp is the path to start
 // and ebp the path to end, as find and seek leave them. The part of the
 // range past the end of the file holds no bytes to replace, and a start
 // past the end adds a hole.
-func growth(sbp, ebp *BTPath, start, end uint64, count int) bool {
+func growth(sbp, ebp *BTPath, start, end uint64, count int) (grows, replaces bool) {
 	// A path to an offset past the end of the file stops at the last
 	// leaf. find leaves the leaf's end there, and seek a position past
 	// the leaf's data.
@@ -1327,7 +1355,19 @@ func growth(sbp, ebp *BTPath, start, end uint64, count int) bool {
 		rend = rstart
 	}
 
-	return start-rstart + uint64(count) > rend-rstart
+	return start-rstart + uint64(count) > rend-rstart, rend > rstart
+}
+
+// leafCommitted reports whether the leaf that the path is at had its place
+// on the disk when the node above it was written or last committed: the
+// ID that the node has for it is then even. A leaf that was committed
+// since, while the node was not, is reported as not committed.
+func (bp *BTPath) leafCommitted() bool {
+	e := &bp.entries[1]
+	e.RLock()
+	id, _ := gint64(e.Data[e.pos*BTEntrySize:])
+	e.RUnlock()
+	return id%2==0
 }
 
 // keepIDs records that the block nb holds a copy of bytes of b: it keeps
