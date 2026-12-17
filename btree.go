@@ -796,6 +796,9 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		}
 	}
 
+	// one at the level above a leaf that stays: the node there keeps the
+	// leaf's entry
+	kept := uint64(0)
 	for l = 0; l < BTMaxLevels; l++ {
 //		debug("Level %d -----------\n", l)
 //		debug("sbp %v\n", sbp)
@@ -818,16 +821,30 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 			datasz = len(data)
 		}
 
+		// find puts an offset at which a leaf ends in that leaf. If the
+		// write joins nothing to the leaf, because the leaf is full, or
+		// a hole or data of another type follows it, the leaf stays as
+		// it is, and its entry stays in the node above: a copy of it
+		// would be written for nothing. A leaf that is the root has no
+		// node above it, and is copied.
+		lstay := l==0 && se.Block!=nil && se.pos>0 && se.pos>=uint64(len(se.Data)) && sbp.levels>1 &&
+			(lholesz!=0 || ctype!=se.Type() || len(se.Data)>=maxblksz)
+
 		lb := (*Block)(nil)
 		lbuf := []byte(nil)
-		if se.Block != nil && se.pos > 0 {
+		if se.Block != nil && se.pos + kept > 0 && !lstay {
 //			debug("partially overwritten at the beginning: level %d len(e.Data) %d e.start %v e.end %v pos %v\n", l, len(se.Data), se.start, se.end, se.pos)
 			lb = se.Block
 			if l==0 {
 				lbuf = se.Data[0:se.pos]
-			} else if se.pos > 0 {
-				lbuf = se.Data[0:se.pos*BTEntrySize]
+			} else {
+				lbuf = se.Data[0:(se.pos+kept)*BTEntrySize]
 			}
+		}
+
+		kept = 0
+		if lstay {
+			kept = 1
 		}
 //		debug("lbuf %v\n", lbuf)
 
@@ -874,7 +891,8 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 
 		// A fragment of another type, if one is left, lies between the
 		// data and the neighbour: the neighbour does not adjoin the data.
-		if lholesz==0 && lbuf==nil {
+		// Nor does it if the leaf before the data stays.
+		if lholesz==0 && lbuf==nil && !lstay {
 			ssz, err := sbp.prevSize(l)
 			if err!=nil {
 				return 0, err
@@ -959,7 +977,9 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 //			debug("rblk %p %v\n", rblk, rblk.Data)
 		}
 
-		sof := sbp.isStartOfFile(l)
+		// a leaf that stays lies before the new blocks: they do not
+		// begin the file
+		sof := sbp.isStartOfFile(l) && !lstay
 		eof := ebp.isEndOfFile(l)
 //		debug("bnum %d sof %v eof %v\n", bnum, sof, eof)
 		if bnum==1 && sof && eof && len(blks) == 1 {

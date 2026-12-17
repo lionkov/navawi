@@ -184,16 +184,14 @@ Contents:
   nothing more at 4,096. On the mount, in one run on 2 GB
   (`20261215-175546`), it holds 10 to 12 MB and 18 to 19 MB more:
   0.5 and 0.9 % of the disk.
-- Recorded with this revision of the note, a finding: fifteen
-  rounds of `thin` at the default leaf (`20261216-090202`; "Fifteen
+- In bcee80f, a finding: fifteen rounds of `thin` at the default leaf (`20261216-090202`; "Fifteen
   rounds of the thin phase", section 5). The full disk does not
   settle: after the fifth round it loses 3 MB a round, and it holds
   89.3 % of its size in files after the fifteenth. The phase
   removed files and left their directories, which accumulated, so
   the run measured that as well as single deaths.
-- Committed with this revision of the note: a round of `thin`
-  removes the directories that it leaves empty
-  (`workloads/run.sh`). In a trial on 1 GB the full disk then
+- In bcee80f: a round of `thin` removes the directories that it
+  leaves empty (`workloads/run.sh`). In a trial on 1 GB the full disk then
   settles after three rounds at 85 to 86 % of its size in files; as
   the phase was, it goes on losing. On the mount
   (`20261216-125316`) it settles at 90 %: 1,848 to 1,852 MB of
@@ -201,6 +199,15 @@ Contents:
 - In 82163ca, a fault of the original code: `FormatDisk` made a
   segment that ran past the end of a disk whose size is not a whole
   number of segments. It now makes whole segments only.
+- Committed with this revision of the note, a fault of the original
+  code: a write that began where a leaf ended wrote that leaf
+  again, unchanged ("The leaf before a write, as built, and the
+  trial of the cut", section 5). The leaf now stays. No change to
+  the format. In a replay of the `sqlite` phase the write
+  amplification falls from 3.20 to 2.73 at leaves of 16,384 bytes
+  and from 1.95 to 1.56 at 4,096. Tried in a scratch copy and not
+  built: an overwrite that cuts the leaves at its bounds, which
+  brings the default leaf to 1.63.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -231,7 +238,7 @@ root.
 - **Block.** A 16-byte header (magic, 16-bit length, 16-bit type,
   CRC-32C, 4 reserved bytes) followed by the data, padded to a multiple
   of 8 bytes. Every block is variable-length; only the maximum is fixed.
-- **Leaf.** Holds file data, at most `Maxdatablocksz` bytes (57,344 by
+- **Leaf.** Holds file data, at most `Maxdatablocksz` bytes (16,384 by
   default). Its type comes from the caller: plain data, or one of the
   64 types of entries.
 - **Index node.** A sequence of 16-byte entries, each a child ID and the
@@ -245,8 +252,11 @@ root.
   level (the parts of the first and last touched blocks that survive,
   the new data, and a neighbour on either side if it is below the
   maximum) and packs them into blocks of the maximum size, with the
-  remainder in a last, shorter block. A file smaller than one leaf is a
-  single block that is also the root.
+  remainder in a last, shorter block. A leaf that ends where the write
+  begins, and to which the write joins nothing, stays as it is
+  (section 5, "The leaf before a write, as built, and the trial of the
+  cut"). A file smaller than one leaf is a single block that is also
+  the root.
 
 The one write operation is a splice:
 `Write(root, start, end, count, data, type)` replaces the bytes from
@@ -4487,8 +4497,7 @@ phase, as built", and `20261214-191521`.
 
 ### Fifteen rounds of the thin phase
 
-Committed with this revision of the note: the change to `run.sh`.
-The change to `FormatDisk`, for a fault found on the way, is in
+In bcee80f: the change to `run.sh`. The change to `FormatDisk`, for a fault found on the way, is in
 82163ca. The disk format is unchanged.
 
 **Why.** Five rounds of `thin` do not show where a disk of single
@@ -4674,6 +4683,166 @@ segments.
   default leaf alone.
 - Whether the disk settles at 57,344 bytes, where five rounds did
   not show it, is not measured.
+
+### The leaf before a write, as built, and the trial of the cut
+
+Committed with this revision of the note: the change to `Write`
+(`btree.go`) and its tests (`leafend_test.go`). The disk format is
+unchanged. The cut is tried in a scratch copy and is not built.
+
+**Why.** A small change made durable is the largest cost that the
+runs record: SQLite with a sync at each commit has a write
+amplification of 3.21 at the default leaf (section 8, "Leaf
+rewriting"). The `sqlite` phase of the whole run
+(`20261211-200958`), taken apart: for each sync SQLite wrote
+18.4 KB and the store wrote 59.1 KB, of which 54.4 KB were leaves
+of plain data, 4.1 KB index nodes and 0.5 KB leaves of entries.
+Nearly all of the cost is leaves written again whole.
+
+**The fault.** `find` puts an offset at which a leaf ends in that
+leaf, at its end, so that an append finds the last leaf and joins
+it. `Write` took the whole of the leaf for the part of the first
+block that the write leaves, and wrote it again: joined to the new
+data and cut off from it unchanged, if the leaf was full; as a
+block of its own, if a hole or data of another type followed it.
+The code is of 2011. So:
+
+- An overwrite that began where a full leaf ended wrote that leaf
+  again. In a file of 16,384-byte leaves, 4 KB written at a leaf
+  boundary cost 32,800 bytes of leaves where 16,400 would do. At
+  leaves of 4,096 bytes every page written in its place cost two
+  leaves.
+- An append to a file whose last leaf was full and committed wrote
+  that leaf again.
+- A write past the end of a file, and a hole put after its last
+  leaf, wrote the last leaf again, whatever its size.
+
+**What is changed.** The leaf that ends where the write begins
+stays as it is if the write joins nothing to it: if it is full, or
+if a hole or data of another type follows it. Its entry stays in
+the node above, which copies it with the entries before it, as it
+copies the entries of the leaves that the write does not touch; an
+uncommitted ID in it is kept resolvable by the same means. The new
+blocks follow the leaf, and the neighbour before it is not joined.
+Two cases are as they were. A short leaf with data of its own type
+after it is joined to the data. A leaf that is the root of its
+file has no node above it and is copied: a file of one full leaf,
+once, when it grows.
+
+**Tests.**
+
+- `TestLeafBeforeWriteStays` counts the bytes of plain data blocks
+  that five such writes make the store write, and reads the file
+  back, the old version too, and again from the disk. Without the
+  change it fails: 1,056 bytes for 528 in the two overwrites, 648
+  for 120 in the append, 192 for 72 past the end, 120 for none
+  before the entries.
+- `TestWritesAtLeafEnds` makes 2,000 writes, holes, removals and
+  truncations that begin where a leaf or a hole ends, and compares
+  the file with a model after each, committed or not, and at the
+  end from the disk. It passes with and without the change.
+- Eight mutations of the change, each run against the whole suite:
+  seven fail a test. The eighth removes the rule that new blocks
+  after a leaf that stays are not the start of the file. No write
+  reaches that rule today (Limits).
+
+**The trial.** `strace` recorded the calls of `workloads/sqlite.py`
+on a plain directory: 4,003 creations, 144,102 writes, 16,008
+syncs and 4,002 removals, 294,335,568 bytes written, which are the
+counts and the bytes of the phase on the mount. With `cache=none`
+the kernel sends each write as the program makes it, so the same
+sequence, sent through ninep's client to a navafs on a file of
+4 GB, is what the mount sent. The bytes written were pseudo-random;
+the client kept a copy of each file and compared the database with
+it at the end. The store was a scratch copy of bcee80f with the
+change, and with the cut described below, each chosen when the
+server started.
+
+Against the unchanged store the replay wrote 942.9 MB where the
+mount wrote 945.6, and left the database in the same 1,618 leaves
+and 1,391 extents. Per sync, in KB, with the write amplification
+and how the database of 26.5 MB lies:
+
+| Leaf, store | Written | WA | Plain data | Index | Leaves | Extents | Of them back |
+|---|---|---|---|---|---|---|---|
+| 16,384, the mount | 59.1 | 3.21 | 54.4 | 4.1 | 1,618 | 1,391 | 631 |
+| 16,384, as it was | 58.9 | 3.20 | 54.4 | 4.1 | 1,618 | 1,391 | 631 |
+| 16,384, the leaf stays | 50.2 | 2.73 | 45.7 | 4.1 | 1,618 | 1,545 | 697 |
+| 16,384, the leaf stays, and the cut | 29.9 | 1.63 | 24.5 | 5.0 | 4,269 | 2,445 | 1,151 |
+| 4,096, the mount | 36.0 | 1.96 | 26.6 | 8.9 | 6,470 | 3,375 | 1,278 |
+| 4,096, as it was | 35.8 | 1.95 | 26.6 | 8.9 | 6,470 | 3,374 | 1,278 |
+| 4,096, the leaf stays | 28.7 | 1.56 | 19.5 | 8.9 | 6,470 | 4,021 | 1,468 |
+
+- **The fault cost 15 % of what the store wrote at the default
+  leaf and 20 % at 4,096 bytes.** With the leaf that stays the
+  database has the leaves it had. It lies in more extents: the
+  leaf that stays lies where it lay, and the leaf written after it
+  lies elsewhere, where before the two were written together.
+- At 4,096 bytes the plain data written, 19.5 KB a sync, is then
+  close to the 18.4 KB that SQLite wrote; the index is 31 % of
+  what is written.
+- In all five replays the database read back was what was
+  written, and the server ended without a fault. The suite passes
+  in the scratch copy under each variant.
+- The store of this revision, replayed at both leaf sizes, writes what
+  the scratch copy with the leaf that stays wrote, 803.7 and
+  459.7 MB, and leaves the database in the same leaves and
+  extents.
+
+**The cut, tried and not built.** The rule that was tried, for
+leaves of plain data: a write that replaces bytes of the file, and
+has 4,096 bytes or more, leaves what remains of a leaf that it
+cuts as a leaf of its own, if that too has 4,096 bytes or more;
+it joins no neighbour of 4,096 bytes or more; and a leaf of that
+size that ends where it begins stays, full or not. Appends are as
+they were. A database written in pages then comes to have leaves
+of a page where it is overwritten: the first overwrite of a page
+costs what it cost, since the rest of the leaf is written again in
+its pieces, and each later one writes the page alone.
+
+- The default leaf comes to 1.63, from 2.73. Of the 24.5 KB of
+  plain data a sync, 18.4 are SQLite's. By the sizes in the trace,
+  4.1 are the first leaf of the journal, written again whole for
+  the twelve bytes that SQLite rewrites in its header after the
+  journal's first sync. The 2 that are left are not taken apart:
+  first cuts, and the pages that the database gains at its end,
+  each of which is joined to the last leaf and cut from it later.
+- The database lies in 4,269 leaves instead of 1,618, of 6.2 KB in
+  the mean, and in 2,445 extents instead of 1,545. The index takes
+  5.0 KB a sync instead of 4.1.
+- Leaves of 4,096 bytes for every file, with the leaf that stays,
+  come to 1.56, with the database in 6,470 leaves and the index at
+  8.9 KB a sync. The cut gives nearly that to a file overwritten
+  in pages and leaves the other files their leaves of 16,384
+  bytes.
+
+**Limits.**
+
+- One workload, replayed once for each row. The replay of the
+  unchanged store is compared with the mount; the others have no
+  run on the mount to be compared with, and the change has not run
+  there.
+- The replays took 47 to 49 s whatever the store: the time is the
+  requests', and says nothing of the store's speed.
+- Of the cut, not measured: what the mark and the lists pay for
+  the leaves it adds, and what a reader pays on a device. A file
+  rewritten in place in writes of 4 KB, with no sync between them,
+  would end in leaves of 4 KB under the rule as tried; a rule to
+  build must say when leaves are joined again. The suite, at
+  leaves of 512 bytes, hardly reaches the cut: the comparison of
+  the database is its only check.
+- `isEndOfFile` compares, at the levels above the leaves, the
+  index of an entry with an offset in bytes, and the index is the
+  smaller in any file but one of a few bytes. As the code reads,
+  it therefore does not report the end at the leaves of a file
+  that has index nodes: the rule that new blocks after a leaf that
+  stays do not begin the file is not needed, which the eighth
+  mutation confirms, and a file that shrinks keeps its index
+  levels. It is left as it is.
+- A leaf that is the root is still copied when its file grows past
+  it, and a short last leaf is still written again by an append
+  that follows a sync: 2 KB records appended with a sync each
+  write the last leaf again each time (section 6).
 
 ## 6. The cleaner
 
@@ -5464,9 +5633,17 @@ default leaf, as built").
   run"): a pass of the collector takes 1.25 s at 4,096 bytes and
   0.40 s at 57,344, and its lists 11.8 MB and 3.9 MB; a reader pays
   nothing that shows. The author has chosen 16,384 bytes for the
-  default (section 5, "The default leaf, as built"). What is left
-  of the question: at that size a small change made durable still
-  costs 3.21 times its bytes.
+  default (section 5, "The default leaf, as built"). Part of the
+  3.21 was a fault, now removed: a write that began where a leaf
+  ended wrote that leaf again (section 5, "The leaf before a write,
+  as built, and the trial of the cut"). In a replay the default
+  leaf is then at 2.73 and leaves of 4,096 bytes at 1.56. What is
+  left of the question: whether an overwrite should cut the leaves
+  at its bounds, so that a file overwritten in pages comes to have
+  leaves of a page. In the same replay that brings the default
+  leaf to 1.63, with the database in 2.6 times as many leaves. It
+  is tried in a scratch copy and not built; the decision is the
+  author's.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -5722,6 +5899,7 @@ author on 2026-12-09.
 | `full_test.go` | The tests of a full disk: what is refused, what goes on, when the store looks for room, and what `Space` reports |
 | `background_test.go` | The tests of the pass in the background: when it begins, who waits for it, how it stops and fails |
 | `counters.go`, `counters_test.go` | The store's counters, for measurements, and their tests |
+| `leafend_test.go` | The tests of writes that begin where a leaf ends |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |
