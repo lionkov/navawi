@@ -343,8 +343,8 @@ def main():
                 opts = "; mounted with " + f.read().strip()
         except OSError:
             pass
-        print("leaf %d bytes; disk %.0f MB; reserve %.0f MB; the collector starts below %.0f MB%s" % (
-            conf["Maxdatablocksz"], space["Total"] / MB, conf["Reserve"] / MB, conf["Lowwater"] / MB, opts))
+        print("leaf %d bytes; index node %d bytes; disk %.0f MB; reserve %.0f MB; the collector starts below %.0f MB%s" % (
+            conf["Maxdatablocksz"], conf["Maxblocksz"], space["Total"] / MB, conf["Reserve"] / MB, conf["Lowwater"] / MB, opts))
         lines = []
         for d in ds + [total(ds)]:
             r = row(d)

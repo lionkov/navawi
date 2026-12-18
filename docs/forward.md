@@ -226,13 +226,29 @@ Contents:
   the original code that the cut would have met: a path that
   stepped back into another index node kept the count of entries
   of the node it left.
-- Committed with this revision of the note: the whole run on the
+- In bd5d8bc: the whole run on the
   mount with the cut (`20261217-155636`; "The cut, as built",
   section 5). The `sqlite` phase gives the replay's figures: 1.65
   at leaves of 16,384 bytes, 2.09 at 57,344 and 1.57 at 4,096.
   `writers`, which has the same database among its four writers,
   is at 1.41, 1.67 and 1.33. No other file has other leaves than
   it had, and no other phase another write amplification.
+- Committed with this revision of the note: a measurement of what
+  SQLite still costs above its own bytes, and a trial of smaller
+  index nodes ("What SQLite still costs, and the size of the index
+  node", section 5). No change to the code. At the default leaf
+  the index nodes are two fifths of what the store writes above
+  SQLite's bytes, the journal's header a third, and leaves cut for
+  the first time a fifth. In replays, index nodes of 1,024 bytes
+  in place of 8,192 bring SQLite with a journal from 1.64 to 1.46
+  and a durable write of a page in a file of 64 MB from 3.24 to
+  1.64; reads and writes of pages in memory take no longer.
+  Proposed: a smaller index node, its size chosen on the mount.
+  For that, navafs has the option `-node` (`Maxblocksz`, 256 to
+  8,192 bytes), with tests that a disk written with one size of
+  node is served with another (`node_test.go`, and a case in
+  navafs's tests). The default is unchanged, and so is the format.
+  `report.py` prints the node size at the head of each table.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -269,7 +285,9 @@ root.
 - **Index node.** A sequence of 16-byte entries, each a child ID and the
   size of the data beneath that child. At most `Maxblocksz` bytes (8,192
   by default), which is 512 entries. A child ID of 0 is a hole of the
-  given size.
+  given size. The limit is for the nodes that a store writes: it
+  reads nodes of any size, and a disk can be opened with another
+  limit than it was written with.
 - **No keys.** A node stores sizes, not offsets. A lookup sums sizes to
   find the child that covers a byte offset. A splice in the middle of a
   file therefore renumbers nothing.
@@ -469,7 +487,7 @@ records it, and a fragment that does not holds the one before.
 | Tool | Purpose |
 |---|---|
 | `cmd/navafmt` | Format a disk |
-| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters, the clients' writes, reads and syncs, and the 9P requests begun and answered with their bytes, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk; `/navafs/goroutines` gives the stack of every goroutine of the server |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-node`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters, the clients' writes, reads and syncs, and the 9P requests begun and answered with their bytes, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk; `/navafs/goroutines` gives the stack of every goroutine of the server |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
 | `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
@@ -5205,6 +5223,183 @@ with the leaf that stays (`20261217-055852`):
   the wrong ones after a step; `isEndOfFile` does, and is itself
   at fault (above). They are left as they are.
 
+### What SQLite still costs, and the size of the index node
+
+A measurement and a trial, in the scratch copy; nothing in the tree
+changes. With the cut, SQLite with a journal is at 1.65 at the
+default leaf. This part finds what the 0.65 is made of, and tries
+the one remedy that the figures point to.
+
+**Method.** The replays of "The cut, tried again", `delete` and
+`wal`, against navafs of bd5d8bc with one addition: the store logs
+the kind and the length of each block that a commit writes. The
+client reads the server's counters after every sync. Each interval
+between two syncs then has the writes that the program made in it
+and the blocks that the store wrote for them. The replays write
+what they wrote before, 481.5 and 278.3 MB at the default leaf,
+and each file was read back as written.
+
+**SQLite with a journal.** A transaction is four syncs: the journal
+is written and synced; the directory is synced; 12 bytes are
+written at the start of the journal, the count of its records, and
+the journal is synced again; the pages of the database are written
+and synced. SQLite writes 294.3 MB in all, 135.0 of them to
+journals and 159.2 to the database. What the store writes above
+that, in MB:
+
+| Leaf | In all | The journal's first leaf, for the 12 bytes | Leaves of the database, above its pages | Index nodes | Leaves of entries |
+|---|---|---|---|---|---|
+| 4,096 | 165.4 | 16.5 | 0.7 | 141.9 | 5.4 |
+| 16,384 | 187.2 | 66.3 | 35.5 | 79.4 | 5.4 |
+| 57,344 | 316.6 | 133.0 | 124.9 | 52.9 | 5.4 |
+
+- **The 12 bytes.** They fall in a leaf that the sync before them
+  committed, and the leaf is written again whole: 16.6 KB a
+  transaction at the default leaf, 33.2 at 57,344 bytes, 4.1 at
+  4,096. The cut does not help and cannot: a journal is new in
+  each transaction and its header is written again once, and the
+  pieces of a leaf that is cut are new blocks the first time. An
+  entry names a whole block; only an entry that named part of one
+  would spare the rest of the leaf.
+- **Leaves of the database above its pages.** The same cause. A
+  page written into a leaf that has not been cut has the leaf's
+  other pieces written with it, and a page appended joins the last
+  leaf. At the default leaf the database intervals wrote 5,585
+  leaves larger than a page, 70.5 MB. Each leaf pays it until it is
+  in pages: a leaf of four pages, no more than one and a half
+  times its size. The second half of the run, which updates rows
+  and inserts none, still pays 9.6 KB a transaction: its pages are
+  chosen at random, and leaves that are not yet in pages go on
+  being cut.
+- **Index nodes.** At the default leaf all but 0.8 MB of them are
+  written for the pages of the database. In the updating half a
+  transaction writes 4.9 pages, 19.9 KB, and the store writes
+  26.1 KB of nodes for them, in 6.1 nodes of which 2.8 are full.
+  The file is small, 26 MB, and has few nodes; several pages of a
+  transaction share one. A larger file has a node for each page:
+  in the file of 64 MB of "The cut, tried again" a durable write
+  of a page costs 8.75 KB of nodes.
+- The journals themselves are written as they are: 135.2 MB of
+  leaves for 135.0.
+
+**SQLite with a write-ahead log,** at the default leaf: 79.6 MB
+above the 198.7 that SQLite writes. The log's leaves are 35.0 MB
+above its bytes and its nodes 22.9; the leaves of the database,
+written at the checkpoints, are 18.8 above and its nodes 0.8;
+entries are 1.8. SQLite writes the log again from its start after
+each checkpoint, in frames of 4,120 bytes that do not fall on the
+bounds of leaves. The frames of a sync begin and end inside
+leaves, and what else those leaves hold is written with them:
+8.7 KB a sync at the default leaf, 17.0 at 57,344 bytes, 4.2 at
+4,096.
+
+**What follows from it.** The leaves that are written beyond the
+bytes of a write have one cause, a write that ends inside a
+committed leaf, and no remedy within the format: the choices are a
+smaller leaf, which the author has weighed, or entries that name
+parts of blocks, which is another format and another collector.
+The index nodes are the largest part at the default leaf, six
+sevenths of it at 4,096 bytes, and the part that grows with the
+file.
+Their size is a number in the configuration, `Maxblocksz`, which
+bounds the index nodes and nothing else.
+
+**The trial.** The scratch navafs with an option for `Maxblocksz`,
+at the default leaf, on new disks. `rewrite-sync` is the file of
+64 MB written again in pages with a sync after each; its second
+pass is given, in KB of nodes for a page.
+
+| Index node | Entries | `delete`, MB | WA | Nodes, MB | `wal`, MB | WA | Nodes, MB | `rewrite-sync`, nodes per page | WA |
+|---|---|---|---|---|---|---|---|---|---|
+| 8,192 | 512 | 481.5 | 1.64 | 79.4 | 278.3 | 1.40 | 23.7 | 8.75 | 3.24 |
+| 4,096 | 256 | 459.0 | 1.56 | 56.9 | 274.3 | 1.38 | 19.8 | 5.17 | 2.37 |
+| 2,048 | 128 | 441.8 | 1.50 | 39.7 | 264.6 | 1.33 | 10.1 | 4.14 | 2.12 |
+| 1,024 | 64 | 429.5 | 1.46 | 27.4 | 260.6 | 1.31 | 6.0 | 2.18 | 1.64 |
+| 512 | 32 | 421.8 | 1.43 | 19.7 | 258.7 | 1.30 | 4.1 | 1.34 | 1.44 |
+| 256 | 16 | 416.3 | 1.41 | 14.2 | 258.2 | 1.30 | 3.7 | 0.91 | 1.33 |
+
+The leaves and the entries are the same at every size; only the
+nodes change. Each file was read back as written.
+
+**What a smaller node costs in time.** A test in the scratch copy,
+on a disk in memory, in one goroutine, with the default
+configuration but for the node: a file in leaves of a page, as a
+database comes to have; 400,000 reads of a page chosen at random,
+100,000 writes of one with a commit after each thousand, and
+20,000 writes each made durable. The file of 32 MB has 8,192
+leaves, which the block cache holds; that of 256 MB has 65,536,
+four times what it holds. Mean of two runs, which agree within
+10 %:
+
+| Index node | 32 MB: levels | Read, ns | Write, µs | Durable, µs | Nodes, KB | 256 MB: levels | Read, ns | Write, µs | Durable, µs | Nodes, KB |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 8,192 | 2 | 993 | 13.0 | 23.1 | 8.87 | 2 | 6,231 | 17.9 | 30.8 | 10.64 |
+| 4,096 | 2 | 829 | 10.9 | 23.3 | 4.81 | 2 | 5,914 | 18.6 | 30.9 | 8.50 |
+| 2,048 | 2 | 796 | 10.3 | 22.9 | 3.28 | 3 | 5,514 | 18.3 | 26.1 | 4.53 |
+| 1,024 | 3 | 828 | 10.6 | 22.1 | 2.25 | 3 | 5,524 | 18.3 | 25.9 | 2.60 |
+| 512 | 3 | 806 | 10.8 | 20.2 | 1.33 | 4 | 5,866 | 18.4 | 25.6 | 1.83 |
+| 256 | 4 | 943 | 12.4 | 22.5 | 0.99 | 4 | 6,269 | 19.9 | 28.8 | 1.28 |
+
+With nodes of 4,096 to 512 bytes a read or a write of a page
+takes what it takes with nodes of 8,192, to within what two runs
+differ by, though the tree is a level or two deeper: a smaller
+node is cheaper to search and to copy. At 256 bytes the depth
+begins to cost.
+
+**Proposed.** A smaller index node. The figures put it
+between 2,048 and 512 bytes; at 1,024 the tree of a file of 256
+MB in pages has three levels of nodes, and a durable page costs
+2.2 to 2.6 KB of nodes where it costs 8.9 to 10.6. The size is to
+be chosen on the mount.
+
+**The option, as built.** navafs takes `-node`, the largest index
+node in bytes: `Maxblocksz`, a multiple of 16 from 256 to 8,192,
+the sizes that have been tried. The default stays 8,192 and the
+format stays version 4: the size of a node is in each node's
+header, not in the configuration of the disk.
+`NAVAFS_FLAGS="-node 1024" workloads/run.sh` runs the phases with
+it, and `report.py` prints the node size at the head of each
+table. The store is unchanged. It does not check the number
+itself: with one that is not a multiple of 16 a commit fails, on
+an entry split between two nodes, and with a node of two entries
+a file of more than 128 leaves is too big.
+
+- `TestNodeLimitChanged` (`node_test.go`): a file written with
+  nodes of 1,024 bytes and opened with a limit of 256, and the
+  other way about. The larger nodes are read as they are; 1,500
+  overwrites, insertions, removals and holes are compared with a
+  model after each; the collector passes; the file written whole
+  again has nodes of the new limit and no larger; and the disk
+  goes back to the first limit.
+- `TestNodeSizes` (navafs): a file of 300 leaves and a directory
+  of 300 names at nodes of 256, 1,024 and 8,192 bytes, with pages
+  written in place and made durable; a durable page costs no more
+  in nodes than the limit allows; and the disk is then served with
+  the next of the three sizes, changed and read back.
+- Each test fails with the store changed for it: with the limit
+  taken for 8,192 whatever the configuration says, and with the
+  mark reading no more of a block than the limit.
+- The replays of `delete` and `wal` against the binaries of the
+  tree with `-node 1024` give the trial's figures.
+
+**Limits.**
+
+- Replays and a test in memory; nothing here ran on the mount.
+- Not measured: reads from a device with nothing cached, where a
+  deeper tree is more blocks to fetch; and the mark, which reads
+  every node, and has more of them to read in a large file, of
+  about the same bytes. A file of up to 64 leaves, 1 MB at the
+  default leaf, has one node at 1,024 bytes as at 8,192, so the
+  trees of sources that the other phases write would not change.
+- The mark reads as much ahead for each block as an index node
+  may hold. With a smaller node it reads less ahead, and a leaf of
+  entries longer than a node, a directory of some size, takes it
+  two reads where it took one; so does a node that an older limit
+  left larger. `MarkReads` in the statistics counts them. Whether
+  the mark should read ahead by another measure waits on the run.
+- Only the default leaf was tried with other nodes.
+- The log of blocks is in the scratch copy, not in the tree.
+
 ## 6. The cleaner
 
 ### The question
@@ -6013,8 +6208,18 @@ default leaf, as built").
   The author chose that rule on 2026-12-17, and it is built
   (section 5, "The cut, as built"). On the mount the whole run
   then has SQLite at 1.65 at the default leaf, 2.09 at 57,344
-  bytes and 1.57 at 4,096, and no other phase changed. Open: the
-  cost of the index node.
+  bytes and 1.57 at 4,096, and no other phase changed. What is
+  left above SQLite's own bytes is measured (section 5, "What
+  SQLite still costs, and the size of the index node"): at the
+  default leaf two fifths of it are index nodes, a third the
+  journal's first leaf, written again for 12 bytes, and a fifth
+  leaves cut for the first time. The last two have no remedy
+  within the format. Proposed for the first: an index node
+  smaller than 8,192 bytes; in replays one of 1,024 brings SQLite
+  from 1.64 to 1.46 and a durable page in a file of 64 MB from
+  3.24 to 1.64. navafs has `-node` for it. Open: the size, on the
+  mount, and what a deeper tree costs the mark and a reading from
+  a device.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -6272,6 +6477,7 @@ author on 2026-12-09.
 | `counters.go`, `counters_test.go` | The store's counters, for measurements, and their tests |
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
 | `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds |
+| `node_test.go` | A disk written with one limit on its index nodes and opened with another |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |

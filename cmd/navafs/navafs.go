@@ -24,6 +24,7 @@ var disk *string = flag.String("disk", "godisk", "navawi disk")
 
 // The settings of the store that measurements vary.
 var leaf = flag.Int("leaf", navawi.DefaultConfig.Maxdatablocksz, "largest data block, in bytes")
+var node = flag.Int("node", navawi.DefaultConfig.Maxblocksz, "largest index node, in bytes")
 var reserve = flag.Uint64("reserve", navawi.DefaultConfig.Reserve, "free space kept from longer files, in bytes")
 var lowwater = flag.Uint64("lowwater", navawi.DefaultConfig.Lowwater, "room below which the collector runs in the background, in bytes; 0 for never")
 var markmem = flag.Uint64("markmem", navawi.DefaultConfig.Markmem, "limit on the memory of the collector's mark, in bytes; 0 for none")
@@ -52,15 +53,29 @@ const (
 	minLeaf = 4096
 )
 
+// The largest and the smallest index node that the flag allows: the
+// sizes that have been tried. A node is made of whole entries. The limit
+// is for the nodes that the server writes; it reads nodes of any size,
+// so a disk can be served with another limit than it was written with.
+const (
+	maxNode = 8192
+	minNode = 256
+)
+
 func main() {
 	flag.Parse()
 	if *leaf < minLeaf || *leaf > maxLeaf {
 		log.Printf("-leaf %d: want %d to %d", *leaf, minLeaf, maxLeaf)
 		os.Exit(2)
 	}
+	if *node < minNode || *node > maxNode || *node%navawi.BTEntrySize != 0 {
+		log.Printf("-node %d: want a multiple of %d from %d to %d", *node, navawi.BTEntrySize, minNode, maxNode)
+		os.Exit(2)
+	}
 
 	c := navawi.DefaultConfig
 	c.Maxdatablocksz = *leaf
+	c.Maxblocksz = *node
 	c.Reserve = *reserve
 	c.Lowwater = *lowwater
 	c.Markmem = *markmem

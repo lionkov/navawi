@@ -108,7 +108,7 @@ Settings, in the environment:
 | `CYCLES` | `5` | Rounds of the `holes` and `thin` phases: removals, each with its filling |
 | `CACHE` | `none` | The client's cache mode: `none` or `readahead` |
 | `MSIZE` | the kernel's default | The client's message size |
-| `NAVAFS_FLAGS` | none | More flags for navafs: `-reserve`, `-lowwater`, `-markmem`, in bytes |
+| `NAVAFS_FLAGS` | none | More flags for navafs: `-node`, the largest index node, and `-reserve`, `-lowwater`, `-markmem`, all in bytes |
 | `TRACE` | unset | Have navafs log every 9P message, in `navafs.log`; for a short run only |
 | `NOMOUNT` | unset | Run in a plain directory, to check the script |
 

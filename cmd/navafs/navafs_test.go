@@ -1858,6 +1858,106 @@ func TestExtents(t *testing.T) {
 	}
 }
 
+// The file system works with index nodes of the sizes that the -node flag
+// allows, the store writes no node longer than the flag says, and a disk
+// written with one size is served with another.
+func TestNodeSizes(t *testing.T) {
+	const leaves = 300
+	sizes := []int{minNode, 1024, maxNode}
+	for i, node := range sizes {
+		t.Run(fmt.Sprint(node), func(t *testing.T) {
+			conf := testConfig
+			conf.Maxdatablocksz = minLeaf
+			conf.Maxblocksz = node
+			tf := newTestFsConf(t, "9P2000.L", conf)
+			c := tf.mount()
+			rnd := rand.New(rand.NewSource(int64(node)))
+			want := map[string][]byte{}
+			mkdir(t, c, "/d")
+			big := make([]byte, leaves*minLeaf)
+			rnd.Read(big)
+			writeFile(t, c, "/d/big", big)
+			want["/d/big"] = big
+
+			// A directory of many entries.
+			for i := 0; i < 300; i++ {
+				name := fmt.Sprintf("/d/a name long enough to need a continuation, number %d", i)
+				writeFile(t, c, name, []byte{byte(i)})
+				want[name] = []byte{byte(i)}
+			}
+			syncStore(t)
+
+			// change writes pages of the large file in place, each made
+			// durable by itself.
+			change := func() {
+				t.Helper()
+				f, err := c.FOpen("/d/big", ninep.OWRITE)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer f.Close()
+				for i := 0; i < 20; i++ {
+					page := make([]byte, minLeaf)
+					rnd.Read(page)
+					off := rnd.Intn(leaves) * minLeaf
+					if _, err := f.Writen(page, uint64(off)); err != nil {
+						t.Fatal(err)
+					}
+					copy(want["/d/big"][off:], page)
+					syncStore(t)
+				}
+			}
+			check := func(when string) {
+				t.Helper()
+				for name, data := range want {
+					if got := readFile(t, c, name); !bytes.Equal(got, data) {
+						t.Fatalf("%s: %s: %d bytes that differ from the %d written", when, name, len(got), len(data))
+					}
+				}
+			}
+			change()
+			check("before a restart")
+
+			st, err := stats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Config.Maxblocksz != node {
+				t.Errorf("the store has index nodes of %d bytes", st.Config.Maxblocksz)
+			}
+
+			// The nodes above the leaves of the large file hold no more
+			// entries than a node may: were they any longer, the blocks
+			// would be fewer than the counters show.
+			if most := node / navawi.BTEntrySize; st.Store.Blocks < uint64(leaves+leaves/most) {
+				t.Errorf("the store wrote %d blocks", st.Store.Blocks)
+			}
+
+			// A page made durable costs its node above it, which is no
+			// longer than the flag says, and the nodes above that.
+			before := st.Store.NodeBytes
+			change()
+			if st, err = stats(); err != nil {
+				t.Fatal(err)
+			}
+			if perPage := (st.Store.NodeBytes - before) / 20; perPage > 2*uint64(node)+1024 {
+				t.Errorf("a durable page cost %d bytes of index nodes", perPage)
+			}
+
+			// served with the next of the sizes
+			tf.stop()
+			tf.conf.Maxblocksz = sizes[(i+1)%len(sizes)]
+			tf.start()
+			c = tf.mount()
+			check("after a restart with nodes of another size")
+			change()
+			check("after changes with nodes of another size")
+			c = tf.restart()
+			check("after a second restart")
+		})
+	}
+}
+
 // The file system works with leaves of the sizes that the -leaf flag
 // allows, and the store writes no data block longer than a leaf.
 func TestLeafSizes(t *testing.T) {
