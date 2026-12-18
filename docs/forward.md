@@ -212,7 +212,7 @@ Contents:
   the mount with the leaf that stays (`20261217-055852`). It gives
   the replay's figures, 2.73 and 1.56, and 6.85 at leaves of
   57,344 bytes, where it was 7.06.
-- Committed with this revision of the note: a write of 4,096
+- In 96da33b: a write of 4,096
   bytes or more that replaces bytes of a file cuts the leaves at
   its bounds, and a file changed in pages comes to have leaves of
   a page ("The cut, tried again" and "The cut, as built",
@@ -222,10 +222,17 @@ Contents:
   yet committed are joined. No change to the format. In replays
   SQLite comes to 1.64 with a journal, from 2.73, and to 1.40 with
   a write-ahead log, from 1.63; a file rewritten without syncs
-  keeps its full leaves. Not run on the mount. With it, a fault of
+  keeps its full leaves. With it, a fault of
   the original code that the cut would have met: a path that
   stepped back into another index node kept the count of entries
   of the node it left.
+- Committed with this revision of the note: the whole run on the
+  mount with the cut (`20261217-155636`; "The cut, as built",
+  section 5). The `sqlite` phase gives the replay's figures: 1.65
+  at leaves of 16,384 bytes, 2.09 at 57,344 and 1.57 at 4,096.
+  `writers`, which has the same database among its four writers,
+  is at 1.41, 1.67 and 1.33. No other file has other leaves than
+  it had, and no other phase another write amplification.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -5016,7 +5023,7 @@ under C it is 79.4 MB of 481.5, a sixth.
 
 ### The cut, as built
 
-Committed with this revision of the note: rule C of the trial above,
+In 96da33b: rule C of the trial above,
 in `Write` (`btree.go`), with `Config.Mincutsz` (`navawi.go`) and
 its tests (`cut_test.go`, and a case in `crash_test.go`). The disk
 format is unchanged: a disk written with the cut and one written
@@ -5094,7 +5101,7 @@ fix, and so does the crash test below.
 - The whole suite passes, and passes under the race detector.
 
 **Replays of the store as built.** The four sequences of the
-trial, against the binaries of this revision: the figures of rule
+trial, against the binaries of 96da33b: the figures of rule
 C, to the megabyte. At leaves of 16,384 bytes `delete` wrote
 481.5 MB (1.64) and `wal` 278.3 (1.40); `rewrite` 1.00 in each
 pass, with the file in 4,096 leaves; `rewrite-sync` 4.71, 3.24 and
@@ -5102,13 +5109,87 @@ pass, with the file in 4,096 leaves; `rewrite-sync` 4.71, 3.24 and
 4,096 bytes they are at 1.56 and 1.30, as without the cut. Each
 file was read back as written.
 
+**On the mount.** The whole of `workloads/run.sh` with the store of
+96da33b: the ten phases at each of the three leaf sizes, on a disk
+of 2 GB, in 59, 47 and 44 minutes (`20261217-155636`). No phase
+failed, no store stuck, and the server's logs hold only the line
+of a new disk. The `sqlite` phase, per sync, in KB, beside the run
+with the leaf that stays (`20261217-055852`):
+
+| Leaf | Written | WA | Plain data | Index | Leaves | Extents | Of them back |
+|---|---|---|---|---|---|---|---|
+| 4,096, the leaf stays | 28.7 | 1.56 | 19.5 | 8.9 | 6,470 | 4,021 | 1,468 |
+| 4,096, the cut | 28.9 | 1.57 | 19.5 | 8.9 | 6,470 | 4,023 | 1,468 |
+| 16,384, the leaf stays | 50.2 | 2.73 | 45.7 | 4.1 | 1,618 | 1,545 | 697 |
+| 16,384, the cut | 30.2 | 1.65 | 24.8 | 5.0 | 3,562 | 2,315 | 1,088 |
+| 57,344, the leaf stays | 125.9 | 6.85 | 124.2 | 1.4 | 463 | 457 | 225 |
+| 57,344, the cut | 38.3 | 2.09 | 34.5 | 3.3 | 2,900 | 1,813 | 888 |
+
+- The mount gives what the replay gave. The phase wrote 462.4,
+  484.2 and 613.8 MB at the three sizes, each 2.7 to 2.9 MB above
+  the replay. The plain data is the replay's to 0.1 MB, and the
+  database is in the replay's leaves, 3,562 and 2,900. Of the
+  difference, 2.3 MB are leaves of entries and 0.4 index. The
+  phase comes here after five others, on a disk that holds their
+  files; the replay had a new disk, and so had the run with the
+  leaf that stays. That accounts also for the 1.57 at 4,096
+  bytes, where the cut changes nothing.
+- SQLite checked the database (`pragma integrity_check`) each of
+  the three times that the script ran it at each size: before
+  `read`, in `sqlite` and in `writers`.
+- `writers` has the same database among its four writers. Its
+  write amplification is 1.33, 1.41 and 1.67 at the three sizes.
+  The last run before this that had the phase on 2 GB
+  (`20261211-172125`) gave 1.47, 1.94 and 3.34; its store had
+  neither the cut nor the leaf that stays, and an older
+  allocator, so the difference is not the cut's alone.
+- No other file changed. Every tree that both that run and this
+  one measured has the leaves it had then: the unpacked tree, the
+  build, the copy that `churn` leaves, the three other writers'
+  files and the first copy of `full`; at 16,384 bytes, 22,648
+  leaves for the tree and 12,191 for the build. Those phases are
+  at 1.00 or 1.01, as they were. The cut acted on the two
+  databases and on nothing else. (`git` is not compared: it had
+  another repository then.)
+- `full`, `holes` and `thin` began here on a disk that held the
+  files of the earlier phases, some 430 MB, where the runs of
+  those phases by themselves began on a new disk. At 16,384 bytes
+  the full disk held 1,462 MB of copies after the five rounds of
+  `holes` and 1,469 after those of `thin`, not 1,881 and 1,860,
+  and each round removed and wrote less. In shares the rounds
+  repeat those runs. At 16,384 bytes the rounds of `holes`
+  wrote 41, 144, 116, 104 and 102 % of what had been removed,
+  where `20261214-050717` had 41, 134, 115, 112 and 100; those of
+  `thin` wrote 91, 97, 98, 100 and 99 %, where `20261215-175546`
+  had 91, 96, 99, 99 and 99. `thin` ran its five rounds at each
+  size.
+- The read phase reads nothing that the cut touches, and reads as
+  before: the tree at 14.0, 16.5 and 19.3 MB/s and the copy
+  written beside others at 12.5, 11.1 and 15.5, where
+  `20261212-093359` had 13.8, 13.7, 15.5 and 12.3, 13.2, 14.0,
+  with what was read from the disk within 10 MB of what it was.
+- A run of the same binaries before this one
+  (`20261217-124256`) ended in the first removal of `thin` at
+  16,384 bytes, 94 seconds into it. The phase's log is empty, no
+  removal was refused, and the server's log has no error. The
+  files read as a run stopped from outside. Up to there it repeats this
+  run: the `sqlite` phase wrote 462.4 and 484.2 MB and left the
+  same leaves and extents, and `writers` is at 1.33 and 1.41.
+- The phases of a full disk vary from run to run with the same
+  binaries. At 16,384 bytes `holes` made 188 passes of the
+  collector and waited 51 s for room in the earlier run, and made
+  76 passes and waited 26 s in this one; both wrote 3.0 GB at
+  1.01. A difference of that size between two runs of those
+  phases shows nothing by itself.
+
 **Limits.**
 
-- Not run on the mount. The whole of `workloads/run.sh` is wanted
-  there: the `sqlite` phase should give the replay's figures, and
-  the other phases show whether any of them changes. A program
-  that overwrites part of a file in writes of 4 KB or more now
-  leaves that file in more leaves and more extents.
+- A program that overwrites part of a file in writes of 4 KB or
+  more now leaves that file in more leaves and more extents. The
+  ten phases have no such program but SQLite.
+- `wal` has not run on the mount: the phase's journal is the
+  default, and a write-ahead log needs a mount that allows shared
+  mmap.
 - Nothing joins the leaves of a file again but a write that
   replaces them with no commit between its parts. A database
   keeps the leaves that its page writes gave it: 2.2 times as
@@ -5930,8 +6011,10 @@ default leaf, as built").
   When the leaves are cut, the index node of 8,192 bytes is the
   larger part of what a small durable write costs in a large file.
   The author chose that rule on 2026-12-17, and it is built
-  (section 5, "The cut, as built"). Open: the whole run on the
-  mount with it, and the cost of the index node.
+  (section 5, "The cut, as built"). On the mount the whole run
+  then has SQLite at 1.65 at the default leaf, 2.09 at 57,344
+  bytes and 1.57 at 4,096, and no other phase changed. Open: the
+  cost of the index node.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
