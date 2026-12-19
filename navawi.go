@@ -50,7 +50,7 @@ type Config struct {
 }
 
 var DefaultConfig = Config {
-	Maxblocksz:	 8192,
+	Maxblocksz:	 1024,
 	Maxdatablocksz:	16384,
 	Mincutsz:	 4096,
 	Segmentsz:	16*1024*1024,

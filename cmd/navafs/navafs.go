@@ -46,8 +46,8 @@ var counters struct {
 }
 
 // The largest and the smallest data block that the flag allows. A block's
-// length is 16 bits wide; no leaf smaller than half an index node has
-// been tried.
+// length is 16 bits wide; no leaf smaller than 4096 bytes has been
+// tried.
 const (
 	maxLeaf = 65535
 	minLeaf = 4096

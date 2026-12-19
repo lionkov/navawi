@@ -249,7 +249,7 @@ Contents:
   node is served with another (`node_test.go`, and a case in
   navafs's tests). The default is unchanged, and so is the format.
   `report.py` prints the node size at the head of each table.
-- Committed with this revision of the note: the whole run on the
+- In 680af4d: the whole run on the
   mount with index nodes of 1,024 bytes (`20261218-020648`; the
   same part of section 5). No change to the code. The `sqlite`
   phase is at 1.47 at the default leaf, where it was at 1.65; at
@@ -262,7 +262,13 @@ Contents:
   mount, a file of 230 MB that nothing has cached takes 5 to 9 %
   longer. At leaves of 4,096 bytes, where the node was the
   largest block, the first round of `holes` took twice as long.
-  The default is still 8,192: the size is the author's to choose.
+- Committed with this revision of the note: the default index
+  node is 1,024 bytes, the author's choice of 2026-12-18
+  (`DefaultConfig.Maxblocksz`; "The default node, as built", in
+  the same part). navafs and the other commands take it;
+  `-node 8192` gives navafs the nodes it had. The format is
+  unchanged, and a disk written with nodes of 8,192 bytes is
+  served as it is.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -297,8 +303,8 @@ root.
   default). Its type comes from the caller: plain data, or one of the
   64 types of entries.
 - **Index node.** A sequence of 16-byte entries, each a child ID and the
-  size of the data beneath that child. At most `Maxblocksz` bytes (8,192
-  by default), which is 512 entries. A child ID of 0 is a hole of the
+  size of the data beneath that child. At most `Maxblocksz` bytes (1,024
+  by default), which is 64 entries. A child ID of 0 is a hole of the
   given size. The limit is for the nodes that a store writes: it
   reads nodes of any size, and a disk can be opened with another
   limit than it was written with.
@@ -5371,8 +5377,8 @@ be chosen on the mount.
 
 **The option, as built.** navafs takes `-node`, the largest index
 node in bytes: `Maxblocksz`, a multiple of 16 from 256 to 8,192,
-the sizes that have been tried. The default stays 8,192 and the
-format stays version 4: the size of a node is in each node's
+the sizes that have been tried. The default was left at 8,192, and
+the format stays version 4: the size of a node is in each node's
 header, not in the configuration of the disk.
 `NAVAFS_FLAGS="-node 1024" workloads/run.sh` runs the phases with
 it, and `report.py` prints the node size at the head of each
@@ -5487,10 +5493,25 @@ the run with nodes of 8,192 bytes (`20261217-155636`):
   one run does not show whether the smaller node adds to them.
   At 57,344 bytes the same phases made fewer passes than before.
 
+**The default node, as built.** The author chose 1,024 bytes on
+2026-12-18. `DefaultConfig.Maxblocksz` is 1,024, which is 64
+entries. navafs takes it when `-node` is not given, and so do
+`navafsx`, `navadump` and `navatest`, which open a store with the
+default configuration; `-node 8192` gives navafs the nodes it had.
+The format stays version 4. A disk written with nodes of 8,192
+bytes is served as it is, and its nodes become smaller as they
+are written again (`TestNodeLimitChanged`). With the default, the
+mark reads 1,040 bytes ahead for a block, and at leaves of 4,096
+bytes the smallest large free block holds a leaf, not a node of
+8,192 bytes: what the run above measured. The replays of `delete`
+and `wal` against navafs of the tree with no `-node` give the
+trial's figures for 1,024 bytes, 429.5 and 260.6 MB, and each file
+was read back as written.
+
 **Limits.**
 
-- One run on the mount, and at one size of node other than the
-  default; 2,048 and 512 bytes have replays only.
+- One run on the mount with nodes of 1,024 bytes; 2,048 and 512
+  bytes have replays only.
 - The cost to a reading in order is measured with a client in
   user space, on the device of this machine, a solid-state disk.
   On a hard disk it is not measured.
@@ -6328,8 +6349,8 @@ default leaf, as built").
   1.97 at 57,344 bytes and 1.21 at 4,096; no other phase changed,
   a pass of the collector takes what it took, and a file of 230 MB
   that nothing has cached is read in order 5 to 9 % more slowly.
-  Open: the size, which is the author's to choose; the default is
-  still 8,192. Not measured: a reading in order on a hard disk.
+  The author chose 1,024 bytes for the default on 2026-12-18, and
+  it is built. Not measured: a reading in order on a hard disk.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -6364,10 +6385,12 @@ default leaf, as built").
   7, "Blocks fitted to gaps", step 4), which the author has decided
   not to build now; for evacuation (section 7); or for a smaller
   free block. At leaves of 4,096 bytes the smallest free
-  block is 8,288 bytes, because navafs lets an index node be 8,192;
+  block was 8,288 bytes while an index node could be 8,192;
   in one trial with index nodes of 4,096 bytes a quarter more of the
   space removed was written again ("The room in free blocks, as
-  built").
+  built"). With the default node of 1,024 bytes it holds a leaf
+  (section 5, "What SQLite still costs, and the size of the index
+  node").
 - **The cost of a refused write.** On a full disk of 8 GB each
   write that was refused took 21 to 28 ms, against 4 to 7 ms on
   2 GB (section 5, "The long run"). The cause was the commit, which
