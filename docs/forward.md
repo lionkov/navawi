@@ -269,7 +269,7 @@ Contents:
   `-node 8192` gives navafs the nodes it had. The format is
   unchanged, and a disk written with nodes of 8,192 bytes is
   served as it is.
-- Committed with this revision of the note: two faults of the
+- In 10574f5: two faults of the
   original code corrected ("The path's offsets and the end of a
   file, as built", section 5; `path_test.go`). `next` and `prev`
   left the offsets that a path keeps above its leaves wrong; they
@@ -281,6 +281,23 @@ Contents:
   write 0.05 to 0.1 % less: nodes of one entry above files of one
   leaf. And a decision, the author's of 2026-12-18: evacuation is
   not built now (section 10, step 6).
+- Committed with this revision of the note: a rule for the append
+  that follows a sync, tried in a scratch copy and then built
+  ("The append after a sync, a trial" and "The append after a
+  sync, as built", section 5; `cut_test.go`, and a case in
+  `crash_test.go`). An append joined the last leaf though the leaf
+  was committed, and the leaf was written again. A write that
+  begins at the end of its file now leaves alone a committed leaf
+  of 4,096 bytes or more (`Mincutsz`), and its bytes go into a
+  leaf after it. The format is unchanged. Records of 0.1 to 4.1
+  KB appended to eight files with a sync at every eighth are at
+  1.68 at the default leaf, where they were at 3.83, and SQLite
+  with a write-ahead log that is never checkpointed is at 1.04,
+  where 1.22. SQLite's log as it is by default is written over,
+  not appended, and gains 0.01. The appended files are in more
+  leaves, and are read no more slowly. Not run on the mount.
+  Also, the roadmap table of section 3 and the checkpoint in
+  section 8 now say what section 10 says.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -290,9 +307,9 @@ To check a copy of the tree:
 
 ```
 go build ./... && go vet ./...
-go test .             # about 8 s; TestCrash runs 500 generations
-go test -short .      # under 1 s
-go test -race .       # about 2 minutes
+go test .             # about 20 s; TestCrash runs 500 generations
+go test -short .      # about 6 s
+go test -race .       # 4 to 5 minutes
 ```
 
 The module needs `github.com/lionkov/ninep`, so a fresh machine needs
@@ -333,7 +350,10 @@ root.
   cut"). A write of 4,096 bytes or more (`Mincutsz`) that replaces
   bytes of plain data does not gather what remains of a leaf that it
   cuts, if that has 4,096 bytes or more: the piece becomes a leaf of
-  its own (section 5, "The cut, as built"). A file smaller than one
+  its own (section 5, "The cut, as built"). A write that begins at
+  the end of the file does not gather a committed leaf of 4,096
+  bytes or more: its bytes go into a leaf after that one (section 5,
+  "The append after a sync, as built"). A file smaller than one
   leaf is a single block that is also the root.
 
 The one write operation is a splice:
@@ -529,11 +549,11 @@ records it, and a fragment that does not holds the one before.
 | Step | Subject | State |
 |---|---|---|
 | 1 | Crash safety, with a crash-replay test harness | Done (6933fe1) |
-| 2 | Checkpoint record with named roots | Not started; prerequisite of step 3 |
-| 3 | Cleaner (space reclamation) | In design; sections 6–9 |
+| 2 | Checkpoint record with named roots | Built (a4a614d; section 5, "The chain, the root table and the hold rule, as built"), but for the commit record and the commit number (section 10, steps 2 and 4) |
+| 3 | Cleaner (space reclamation) | The mark, the free lists, the sweep and hole reuse are built, and blocks are fitted to gaps (section 5). Evacuation is not built now (decided 2026-12-18); several logs are decided in outline and not built (section 7) |
 | 4 | `Store` handle in place of package globals | Done (6933fe1) |
 | 5 | Splice between files, snapshots, diff, send and receive | Not started |
-| 6 | Front ends: S3 gateway, NBD, 9P or FUSE | Not started |
+| 6 | Front ends: S3 gateway, NBD, 9P or FUSE | 9P is built: navafs (afc06d9; section 5). The others are not started |
 
 ## 4. Constraints and decisions
 
@@ -5082,7 +5102,8 @@ without it differ only in the sizes of their leaves.
 
 **The rule.** It is for plain data, and for a write that replaces
 bytes that the file has. A write at the end of the file replaces
-none, and joins the last leaf as before.
+none, and joins the last leaf as before. (No longer, if the leaf
+is committed: "The append after a sync, as built".)
 
 - A write of `Mincutsz` bytes or more leaves what remains of a
   leaf that it cuts as a leaf of its own, if that has `Mincutsz`
@@ -5639,6 +5660,229 @@ needed now: without it two tests fail.
 - `Write` makes holes only at the level of the leaves, and `find`
   could not follow one in a node above: a hole however large is
   one entry beside the leaves.
+
+### The append after a sync, a trial
+
+A measurement and a trial, in scratch copies of 10574f5; nothing
+in the tree changes. An append joins the last leaf of its file,
+if the leaf is not full, and the leaf is written again with what
+is appended. That is right while the leaf is not committed:
+writes that follow one another fill their leaves. Once a sync has
+committed the leaf, the append writes the committed bytes again.
+The cut does not come into it, since an append replaces nothing
+("The cut, as built").
+
+**The rule tried.** An append, a write that begins at the end of
+its file, leaves alone a committed last leaf of plain data that
+has `Mincutsz` bytes or more, and begins a new leaf. A later
+append joins the new leaf while that is uncommitted, and does not
+reach back for the committed one. A smaller last leaf is joined
+as before. In `Write` it is one more case of the leaf that stays
+and of the leaf before the data that is not joined: three lines.
+
+**The traces,** replayed through ninep's client against navafs on
+a new disk, with the default node:
+
+- `wal` and `delete`, as before.
+- `walgrow`: the program of `wal` with `wal_autocheckpoint=0`, so
+  that the log only grows: 153.3 MB appended in frames, a header
+  of 24 bytes and a page, with 4,010 syncs; the database, 26.5
+  MB, is written at the close.
+- `records8`: the append workload of the experiment
+  (`gcmap_test.go`): records of 100 to 4,099 bytes appended to
+  eight files chosen at random, 64 MB, with a sync at every eighth
+  record. `records1`: the same with a sync at every record.
+- `lines`: one file, lines of 80 to 299 bytes, 8 MB, each made
+  durable.
+- `applog`: one file, the records of `records8`, 256 MB, a sync
+  at every eighth.
+- `rewrite-sync`, as before.
+
+**At the default leaf.**
+
+| Trace | The program's MB | As the tree is, MB | WA | With the rule, MB | WA | Leaves of the files, as is | With the rule |
+|---|---|---|---|---|---|---|---|
+| `wal` | 198.7 | 260.4 | 1.31 | 258.8 | 1.30 | 3,376 | 3,364 |
+| `walgrow` | 179.8 | 219.2 | 1.22 | 186.5 | 1.04 | 1,618 | 1,618 |
+| `records8` | 67.1 | 256.9 | 3.83 | 112.5 | 1.68 | 4,100 | 10,353 |
+| `records1` | 67.1 | 378.9 | 5.65 | 168.0 | 2.50 | 4,100 | 12,069 |
+| `lines` | 8.4 | 418.6 | 49.9 | 152.8 | 18.2 | 513 | 1,994 |
+| `applog` | 268.4 | 427.2 | 1.59 | 307.0 | 1.14 | 16,385 | 19,288 |
+| `delete` | 294.3 | 429.1 | 1.46 | 424.4 | 1.44 | 3,562 | 3,845 |
+| `rewrite-sync` | 201.3 | 388.4 | 1.93 | 388.4 | 1.93 | 16,384 | 16,384 |
+
+The leaves of `wal`, `walgrow` and `delete` are those of the
+database: the log is removed at the close. Each file was read
+back as written.
+
+- **A file that is only appended** gains most of what it paid.
+  What is left at `records1` is, for a record of 2.1 KB, 3.6 KB of
+  leaves, the record and a last leaf of less than 4,096 bytes
+  written again, 0.75 KB of nodes and 0.83 of the directory. A
+  line of 190 bytes made durable still costs 3.4 KB: no rule
+  spares it a block for each sync.
+- **SQLite's log by default gains 0.01.** Of the 153 MB that
+  SQLite writes to the log in `wal`, 4.2 are appended and 149 are
+  written over what an earlier pass left: after a checkpoint
+  SQLite begins the log again at its start. What its leaves cost
+  above the frames has the cause that "What SQLite still costs"
+  gives, and no remedy within the format. With the log left to
+  grow, the rule brings SQLite to 1.04.
+- **The database gains a little** in `delete`: a page appended to
+  it after a sync leaves the last leaf alone. It is then in 8 %
+  more leaves.
+- A file written again in pages is untouched.
+
+**The other leaf sizes.**
+
+| Trace | 4,096: as is | With the rule | 57,344: as is | With the rule |
+|---|---|---|---|---|
+| `wal` | 1.13 | 1.13 | 1.66 | 1.63 |
+| `walgrow` | 1.09 | 1.09 | 1.67 | 1.04 |
+| `records8` | 1.96 | 1.96 | 10.17 | 1.73 |
+| `records1` | 2.80 | 2.80 | 15.30 | 2.59 |
+| `delete` | 1.20 | 1.20 | 1.96 | 1.81 |
+
+At 4,096 bytes nothing changes, to the byte: the only leaf of
+`Mincutsz` bytes is a full one, which stays already. At 57,344
+bytes, with the rule, the appended files cost what they cost at
+the default leaf; as the tree is, they cost 2.7 times as much
+there. With the rule an appended file costs less at either larger
+leaf than at 4,096.
+
+**What the smaller leaves cost a reader.** `applog` written with
+and without the rule; then, six times each, the server started
+anew, the pages of the disk dropped, and the file read in order
+by ninep's client.
+
+| Leaf | | Written, MB | Leaves | Read, s | Reads of the disk |
+|---|---|---|---|---|---|
+| 16,384 | As is | 427.2 | 16,385 | 1.46 | 26,051 |
+| 16,384 | With the rule | 307.0 | 19,288 | 1.41 | 18,995 |
+| 57,344 | As is | 752.0 | 4,682 | 1.72 | 21,320 |
+| 57,344 | With the rule | 293.6 | 16,004 | 1.39 | 18,172 |
+
+The file with the rule is read no more slowly, and at 57,344
+bytes faster: it lies closer together, with no dead copies of its
+last leaf between its leaves.
+
+**Files that are not appended with syncs.** A file of 230 MB
+written in order in writes of 64 KB, with no sync, is the same to
+the byte with the rule: 14,720 leaves in 14,958 blocks. The suite
+passes on the copy with the rule but for the one case of `TestCut`
+that states the present behaviour, an append to a committed last
+leaf.
+
+**Proposed** then: to build the rule, with its tests and a case in
+`TestCut`, and to run the phases on the mount with it. The author
+chose to build it on 2026-12-19; the part that follows is the rule
+as built. The mount has not run with it.
+
+**Limits.**
+
+- SQLite is the only real program here that appends and syncs,
+  and only with its checkpoints turned off. The records and the
+  lines are made up, the records in the sizes of the experiment.
+  No other program that keeps a log was installed, and none was
+  fetched.
+- Not run on the mount. A copy through the kernel's client writes
+  in pieces that need not be whole leaves; a commit that falls
+  inside the copy would then leave one short leaf, where now the
+  next write fills it. The 30 seconds between commits and the 64
+  MB of uncommitted blocks bound how many.
+- What more and smaller leaves cost the collector, and what they
+  do on a full disk, is not measured. The mark reads no leaf of
+  plain data; it reads the nodes, which have an entry for each
+  leaf.
+
+### The append after a sync, as built
+
+Committed with this revision of the note: the rule of the trial
+above, in `Write` (`btree.go`), with its tests (`cut_test.go`, and
+a case in `crash_test.go`). `Config.Mincutsz` is its size, as it
+is the cut's, and zero is no rule. The disk format is unchanged,
+version 4: a disk written with the rule and one written without it
+differ only in the sizes of their leaves.
+
+**The rule.** It is for plain data, and for a write that begins at
+the end of its file, whatever its size.
+
+- A last leaf of `Mincutsz` bytes or more that is committed stays,
+  with its entry in the node above, and the bytes go into a new
+  leaf after it.
+- A last leaf that is not committed, or is smaller, is joined to
+  the bytes and written with them, as before. The leaf before it
+  is then not joined if it is committed and has `Mincutsz` bytes
+  or more. Without that the second append after a commit takes
+  back the leaf that the first left alone.
+- A leaf that is the root has no node above it, and is copied as
+  before: the first leaf of a file is written again at each
+  append until it is full.
+- A leaf of entries is joined as before.
+
+A file that is appended to with a commit after each append thus
+has leaves that grew until a commit found them with `Mincutsz`
+bytes or more, and is written from the end of the last such leaf.
+With no commit between the appends its leaves fill, as before.
+
+**What it adds to a write.** One look at the path, at each level a
+comparison of two integers, to see whether the write begins at the
+end of the file. The write tells a committed leaf as the cut does,
+by the ID that the node above has for it, read under the node's
+lock; it reads the ID only when it begins at the end of the file
+and the leaf beside its data has `Mincutsz` bytes or more and is
+not full. No read of the disk and no lookup is added.
+
+**Tests.**
+
+- `TestCut`: the case of an append to a committed last leaf now
+  wants the leaf left where it is, and seven cases are new: no
+  rule when `Mincutsz` is zero; a committed last leaf smaller than
+  a page; a last leaf that is not committed; two appends with no
+  commit between them; two appends each committed, of which the
+  second joins the short leaf of the first and not the leaf
+  before it; a leaf that is the root; a leaf of entries.
+- `TestCutAppend`: sixty records of 50 bytes after four full
+  leaves of 512, cut at 128. With a commit after each record the
+  records are in leaves of 150 bytes, and 7,200 bytes of leaves
+  are written for them; without the rule, 18,992. With no commit
+  between them they are in full leaves, each written once.
+- `TestCutRandom`, as it was: a third of its writes begin where a
+  leaf ends, the end of the file among them.
+- `TestCrashAppend`: the crash test with the cut and with half of
+  its changes made at the end of the file, 200 generations and 976
+  crashes. Counted once, with a line added for the count and
+  removed: 13 of its appends left a committed leaf alone, and 18
+  to 25 with three other seeds. With `-short` it has 60
+  generations and one such append.
+- Five ways of breaking the rule, each in a copy of the tree: the
+  last leaf joined though committed; the leaf before it joined
+  though committed; a leaf left alone though not committed; a
+  leaf of entries left alone; the rule in force when `Mincutsz`
+  is zero. Each fails `TestCut`, and the first two `TestCutAppend`
+  as well.
+- The whole suite passes, and passes under the race detector.
+
+**Replays of the store as built.** The traces of the trial, at the
+three leaf sizes, against the tree's code with the log of blocks
+added: nineteen replays, each file read back as written. Fourteen
+write what the trial wrote, to the byte. The two of `applog`, of
+which the trial kept the figures only, write those: 307.0 and
+293.6 MB, in 19,288 and 16,004 leaves. The three of `delete`
+write 424.4, 354.5 and 533.1 MB where the trial has 424.4, 354.5
+and 533.6: within 0.1 %. `delete` is not the same from run to run:
+the tree's code, run again at 57,344 bytes, wrote 533.6 MB. The
+logs of blocks of the three runs at that size are the same for
+their first 5,087 fragments of 12,000. As I read it, the periodic
+commit, which comes 30 seconds after the server starts, falls
+inside a replay of 50 seconds at a place that the clock chooses;
+the other replays are shorter, or sync at every write.
+
+**Not done.** The mount has not run with the rule. The limits of
+the trial stand: no real program that appends but SQLite; a copy
+through the kernel's client, cut by a commit, may leave a short
+leaf; what more and smaller leaves do on a full disk is not
+measured.
 
 ## 6. The cleaner
 
@@ -6467,6 +6711,15 @@ default leaf, as built").
   that nothing has cached is read in order 5 to 9 % more slowly.
   The author chose 1,024 bytes for the default on 2026-12-18, and
   it is built. Not measured: a reading in order on a hard disk.
+  One more case was measured and had a remedy (section 5, "The
+  append after a sync, a trial"): an append joined a committed last
+  leaf and wrote it again. In a trial, with a rule that leaves
+  such a leaf of 4,096 bytes or more alone, records appended with
+  a sync at every eighth are at 1.68 where 3.83 at the default
+  leaf, and at 1.73 where 10.17 at 57,344 bytes. The rule is
+  built ("The append after a sync, as built"). Not run on the
+  mount; not measured: an appending program other than SQLite,
+  and what more and smaller leaves do on a full disk.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
@@ -6544,9 +6797,12 @@ default leaf, as built").
   the mark the figure is as late as it was; and whoever asks on a
   low disk under change pays a commit and a pass each time, which
   no workload has measured.
-- **The checkpoint** of step 2 is undesigned. It must hold the format
-  version, the named roots, each log's tip, the commit number and the
-  free-extent map.
+- **The checkpoint** of step 2 is built (section 5, "The chain, the
+  root table and the hold rule, as built"). Of what it was to hold,
+  the format version is in the segment header, the named roots are
+  in the root table, and the free space is a list in each segment.
+  Not built: a tip for each log, which waits for several logs, and
+  the commit number (section 10, step 2).
 - **Step 5's splice between files** would let files share subtrees. It
   would weaken the rule that a file stays in one log, and any rule that
   assumes one parent per block.
@@ -6734,7 +6990,7 @@ open is in section 8.
 | `background_test.go` | The tests of the pass in the background: when it begins, who waits for it, how it stops and fails |
 | `counters.go`, `counters_test.go` | The store's counters, for measurements, and their tests |
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
-| `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds |
+| `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds, and what a write at the end of the file leaves of a committed last leaf |
 | `node_test.go` | A disk written with one limit on its index nodes and opened with another |
 | `path_test.go` | The offsets that a path holds after a step, and the levels of a file that a write leaves shorter |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |

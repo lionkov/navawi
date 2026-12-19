@@ -161,6 +161,14 @@ func (f *crashFile) randomUpdate(rnd *rand.Rand, maxsize int) error {
 	return f.update(start, end, count, data)
 }
 
+// randomAppend adds up to 300 bytes at the end of the file.
+func (f *crashFile) randomAppend(rnd *rand.Rand) error {
+	data := make([]byte, 1+rnd.Intn(300))
+	rnd.Read(data)
+	end := uint64(len(f.content))
+	return f.update(end, end+uint64(len(data)), len(data), data)
+}
+
 // Small files beside the data file, each under its own name, are written
 // and removed as the workload goes. Those written together lie together
 // on the disk, and the removal of one among the others leaves a small
@@ -554,7 +562,7 @@ func TestCrash(t *testing.T) {
 	if testing.Short() {
 		gens = 50
 	}
-	crashTest(t, gens, 5, false, testConfig)
+	crashTest(t, gens, 5, false, false, testConfig)
 }
 
 // TestCrashCut is TestCrash with a shorter workload whose writes cut the
@@ -568,7 +576,21 @@ func TestCrashCut(t *testing.T) {
 	}
 	conf := testConfig
 	conf.Mincutsz = conf.Maxdatablocksz / 4
-	crashTest(t, gens, 5, false, conf)
+	crashTest(t, gens, 5, false, false, conf)
+}
+
+// TestCrashAppend is TestCrashCut with a workload in which half of the
+// changes to the data file add bytes at its end: a committed last leaf
+// stays where it is, with its entry in an index node that is written
+// again, and the bytes go into a leaf after it.
+func TestCrashAppend(t *testing.T) {
+	gens := 200
+	if testing.Short() {
+		gens = 60
+	}
+	conf := testConfig
+	conf.Mincutsz = conf.Maxdatablocksz / 4
+	crashTest(t, gens, 5, false, true, conf)
 }
 
 // TestCrashFitted is TestCrash with a shorter workload that writes and
@@ -580,7 +602,7 @@ func TestCrashFitted(t *testing.T) {
 	if testing.Short() {
 		gens = 20
 	}
-	crashTest(t, gens, 3, true, testConfig)
+	crashTest(t, gens, 3, true, false, testConfig)
 }
 
 // TestCrashKeptEnd crashes, at every write, an allocator whose chain goes
@@ -716,9 +738,10 @@ func TestCrashKeptEnd(t *testing.T) {
 
 // crashTest runs a workload of gens generations of the data file on a
 // disk of nseg segments, in a store of the configuration conf, with the
-// pebbles beside it if pebbled is set, then crashes it at every write and
-// checks the store that recovers.
-func crashTest(t *testing.T, gens, nseg int, pebbled bool, conf Config) {
+// pebbles beside it if pebbled is set, and with half of the changes to
+// the file made at its end if appends is set, then crashes it at every
+// write and checks the store that recovers.
+func crashTest(t *testing.T, gens, nseg int, pebbled, appends bool, conf Config) {
 	// The disk is small enough for the workload to write over it more
 	// than once, into the space that the collector finds.
 	const maxsize = 12 * 1024
@@ -790,7 +813,12 @@ func crashTest(t *testing.T, gens, nseg int, pebbled bool, conf Config) {
 	}
 
 	for i := 0; i < gens; i++ {
-		if err = f.randomUpdate(rnd, maxsize); err != nil {
+		if appends && len(f.content) <= maxsize && rnd.Intn(2) == 0 {
+			err = f.randomAppend(rnd)
+		} else {
+			err = f.randomUpdate(rnd, maxsize)
+		}
+		if err != nil {
 			t.Fatalf("generation %d: %v", f.gen, err)
 		}
 

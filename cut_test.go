@@ -55,10 +55,11 @@ func nodeEntries(t *testing.T, st *Store, root uint64) []int {
 // A write of Mincutsz bytes or more that replaces bytes of plain data
 // leaves the pieces of the leaf it cuts as leaves of their own, and the
 // next write to the same bytes writes them alone. It leaves alone a
-// committed leaf of that size beside it. A smaller write, a smaller
-// piece, a smaller leaf beside the data, a leaf that is not committed,
-// an append and a leaf of entries are as they were. Leaves are cut, and
-// index nodes are not.
+// committed leaf of that size beside it, and so does a write that begins
+// at the end of the file. A smaller write, a smaller piece, a smaller
+// leaf beside the data, a leaf that is not committed, a leaf that is the
+// root and a leaf of entries are as they were. Leaves are cut, and index
+// nodes are not.
 func TestCut(t *testing.T) {
 	const leaf, page = 512, 128
 	if c := cutConfig(); c.Maxdatablocksz != leaf || c.Mincutsz != page {
@@ -148,7 +149,28 @@ func TestCut(t *testing.T) {
 			[]int{leaf, 192 + page, 192, leaf, leaf}, space(192+page, 192), nil},
 		{"an append to a committed last leaf", 4*leaf + 200, BTData, false,
 			nil, []write{w(4*leaf+200, 150)},
+			[]int{leaf, leaf, leaf, leaf, 200, 150}, space(150), nil},
+		{"an append to a committed last leaf, with no cut", 4*leaf + 200, BTData, true,
+			nil, []write{w(4*leaf+200, 150)},
 			[]int{leaf, leaf, leaf, leaf, 350}, space(350), nil},
+		{"an append to a committed last leaf smaller than a page", 4*leaf + 100, BTData, false,
+			nil, []write{w(4*leaf+100, 150)},
+			[]int{leaf, leaf, leaf, leaf, 250}, space(250), nil},
+		{"an append to a last leaf that is not committed", 4 * leaf, BTData, false,
+			nil, []write{w(4*leaf, 200), w(4*leaf+200, 150)},
+			[]int{leaf, leaf, leaf, leaf, 350}, space(350), nil},
+		{"two appends to a committed last leaf, with no commit between them", 4*leaf + 200, BTData, false,
+			nil, []write{w(4*leaf+200, 100), w(4*leaf+300, 100)},
+			[]int{leaf, leaf, leaf, leaf, 200, 200}, space(200), nil},
+		{"two appends to a committed last leaf, each committed", 4*leaf + 200, BTData, false,
+			nil, []write{ws(4*leaf+200, 100), w(4*leaf+300, 100)},
+			[]int{leaf, leaf, leaf, leaf, 200, 200}, space(100, 200), nil},
+		{"an append to a committed leaf that is the root", 200, BTData, false,
+			nil, []write{w(200, 150)},
+			[]int{350}, space(350), nil},
+		{"an append of entries to a committed last leaf", 4*leaf + 192, BTEntry1, false,
+			nil, []write{w(4*leaf+192, 144)},
+			[]int{leaf, leaf, leaf, leaf, 336}, space(336), nil},
 		{"a page of entries", 4 * leaf, BTEntry1, false,
 			nil, []write{w(leaf+192, page)},
 			[]int{leaf, leaf, leaf, leaf}, space(leaf), nil},
@@ -226,8 +248,10 @@ func TestCut(t *testing.T) {
 		if got := leafSizes(t, st, root); !equalInts(got, c.leaves) {
 			t.Errorf("%s: the file has leaves of %v bytes, want %v", c.what, got, c.leaves)
 		}
-		if got := nodeEntries(t, st, root); c.nodes != nil && !equalInts(got, c.nodes) {
-			t.Errorf("%s: the index nodes above the leaves have %v entries, want %v", c.what, got, c.nodes)
+		if c.nodes != nil {
+			if got := nodeEntries(t, st, root); !equalInts(got, c.nodes) {
+				t.Errorf("%s: the index nodes above the leaves have %v entries, want %v", c.what, got, c.nodes)
+			}
 		}
 
 		// The file is what it should be, in this store and in the one
@@ -334,6 +358,108 @@ func TestCutRewrite(t *testing.T) {
 		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, model) {
 			t.Errorf("%s: the file is not what was written (%v)", c.what, err)
 		}
+	}
+}
+
+// A file that is appended to in records smaller than a page, with a
+// commit after each, is written again from the end of its last leaf of a
+// page or more: a leaf grows by a record at each commit until it has a
+// page, and then stays. With no commit between the records the file has
+// full leaves, each written once.
+func TestCutAppend(t *testing.T) {
+	const leaf, page, record, nrecords = 512, 128, 50, 60
+	const first = 4 * leaf // what the file has before the records
+	space := func(size int) uint64 { return uint64(blockSpace(uint16(size))) }
+
+	// each commit writes the leaf that the records since the last full
+	// one are in, and after the third record the leaf has a page
+	const grown = 3 * record
+	each := nrecords / 3 * (space(record) + space(2*record) + space(grown))
+	// all the records in full leaves, and what is left over
+	const rest = nrecords * record % leaf
+	once := nrecords*record/leaf*space(leaf) + space(rest)
+
+	for _, c := range []struct {
+		what string
+		each bool   // a commit after each record
+		leaf int    // the size of the leaves that the records are in
+		last int    // the size of the last of them
+		want uint64 // bytes of plain data blocks written for the records
+	}{
+		{"a commit after each record", true, grown, grown, each},
+		{"no commit between the records", false, leaf, rest, once},
+	} {
+		conf := cutConfig()
+		st, d := newTestStore(t, 1024*1024, conf)
+		rnd := rand.New(rand.NewSource(1))
+		model := make([]byte, first+nrecords*record)
+		rnd.Read(model)
+		root, err := st.Write(0, 0, 0, first, model[:first], BTData)
+		if err == nil {
+			err = st.Sync(root)
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+
+		before := st.Counters()
+		for off := first; off < len(model); off += record {
+			nroot, err := st.Write(root, uint64(off), uint64(off+record), record, model[off:off+record], BTData)
+			if err == nil {
+				err = st.Forget(root)
+			}
+			if err == nil && c.each {
+				err = st.Sync(nroot)
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", c.what, err)
+			}
+			root = nroot
+		}
+		if err = st.Sync(root); err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		if got := st.Counters().DataBytes - before.DataBytes; got != c.want {
+			t.Errorf("%s: %d bytes of plain data blocks written, want %d", c.what, got, c.want)
+		}
+
+		sizes := leafSizes(t, st, root)
+		for i, n := range sizes {
+			want := c.leaf
+			if i < first/leaf {
+				want = leaf
+			} else if i == len(sizes)-1 {
+				want = c.last
+			}
+			if n != want {
+				t.Errorf("%s: leaf %d of the file has %d bytes, want %d", c.what, i, n, want)
+				break
+			}
+		}
+
+		// The file is what it should be, in this store and in the one
+		// that opens the disk next.
+		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, model) {
+			t.Errorf("%s: the file is not what was written (%v)", c.what, err)
+		}
+		if err = st.SetRoot("file", root); err == nil {
+			err = st.Close()
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		st, err = OpenDisk(d, conf)
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		root, err = st.Root("file")
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		if got, err := readFile(st, root); err != nil || !bytes.Equal(got, model) {
+			t.Errorf("%s: the file read from the disk is not what was written (%v)", c.what, err)
+		}
+		st.Close()
 	}
 }
 

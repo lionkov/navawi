@@ -18,8 +18,10 @@ type Config struct {
 	// this size or more comes to have leaves of a page, and a change
 	// to a page writes the page and not the leaf it was cut from. A
 	// committed leaf of this size or more is not joined to the data
-	// of such a write either. Zero is no cut: what remains of a leaf
-	// is written again with the new data.
+	// of such a write either, nor to the data of a write that begins
+	// at the end of the file. Zero is no cut: what remains of a leaf
+	// is written again with the new data, and so is the last leaf
+	// when the file is appended to.
 	Mincutsz	int
 	Segmentsz	uint32		// segment size; used only to format a disk
 	Dcacheblksz	uint32		// size of a disk cache block

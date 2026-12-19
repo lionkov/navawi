@@ -818,12 +818,19 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 	// Mincutsz bytes or more beside the data is left alone if it is
 	// committed. One that is not is joined as before: writes that follow
 	// one another with no commit between them fill their leaves, and
-	// nothing is written for it that would not be written anyway. A
-	// write at the end of the file replaces nothing, and joins the last
-	// leaf as before.
+	// nothing is written for it that would not be written anyway.
+	//
+	// A write that begins at the end of the file replaces nothing and
+	// cuts nothing, and it too leaves alone a committed leaf of Mincutsz
+	// bytes or more: the last leaf, or the one before it if the last is
+	// one that the write joins. A file that is appended to with a commit
+	// after each append is then written a leaf of Mincutsz bytes at a
+	// time, and not its whole last leaf at each append.
 	mincut := s.conf.Mincutsz
 	cuts := mincut>0 && ctype==BTData && replaces
 	apart := cuts && datalen>=mincut	// pieces of mincut bytes or more are left apart
+	// a committed leaf of mincut bytes or more beside the data is left alone
+	alone := cuts || mincut>0 && ctype==BTData && sbp.isEndOfFile()
 
 	// one at the level above a leaf that stays: the node there keeps the
 	// leaf's entry
@@ -852,14 +859,14 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 
 		// find puts an offset at which a leaf ends in that leaf. If the
 		// write joins nothing to the leaf, because the leaf is full, or
-		// a hole or data of another type follows it, or the write cuts
-		// and the leaf is one that it leaves alone, the leaf stays as
-		// it is, and its entry stays in the node above: a copy of it
-		// would be written for nothing. A leaf that is the root has no
-		// node above it, and is copied.
+		// a hole or data of another type follows it, or the leaf is one
+		// that the write leaves alone, the leaf stays as it is, and its
+		// entry stays in the node above: a copy of it would be written
+		// for nothing. A leaf that is the root has no node above it, and
+		// is copied.
 		lstay := l==0 && se.Block!=nil && se.pos>0 && se.pos>=uint64(len(se.Data)) && sbp.levels>1 &&
 			(lholesz!=0 || ctype!=se.Type() || len(se.Data)>=maxblksz ||
-			cuts && len(se.Data)>=mincut && sbp.leafCommitted())
+			alone && len(se.Data)>=mincut && sbp.leafCommitted())
 
 		lb := (*Block)(nil)
 		lbuf := []byte(nil)
@@ -936,9 +943,9 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 			if ssz>0 && ssz<maxblksz {
 				sbp.prev(l)
 				if l==0 && sbp.entries[l].Block!=nil && (sbp.entries[l].Type()!=ctype ||
-					cuts && ssz>=mincut && sbp.leafCommitted()) {
-					// different content type, or a leaf that a write
-					// which cuts leaves alone: can't merge
+					alone && ssz>=mincut && sbp.leafCommitted()) {
+					// different content type, or a leaf that the
+					// write leaves alone: can't merge
 //					debug("can't merge with prev\n")
 					sbp.next(l)
 				} else {
@@ -961,9 +968,9 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 			if esz>0 && esz<maxblksz {
 				ebp.next(l)
 				if l==0 && (ebp.entries[l].Type()!=ctype ||
-					cuts && esz>=mincut && ebp.leafCommitted()) {
-					// different content type, or a leaf that a write
-					// which cuts leaves alone: can't merge
+					alone && esz>=mincut && ebp.leafCommitted()) {
+					// different content type, or a leaf that the
+					// write leaves alone: can't merge
 //					debug("can't merge with next\n")
 					ebp.prev(l)
 				} else {
