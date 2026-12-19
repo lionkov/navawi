@@ -262,13 +262,25 @@ Contents:
   mount, a file of 230 MB that nothing has cached takes 5 to 9 %
   longer. At leaves of 4,096 bytes, where the node was the
   largest block, the first round of `holes` took twice as long.
-- Committed with this revision of the note: the default index
+- In e8cdb62: the default index
   node is 1,024 bytes, the author's choice of 2026-12-18
   (`DefaultConfig.Maxblocksz`; "The default node, as built", in
   the same part). navafs and the other commands take it;
   `-node 8192` gives navafs the nodes it had. The format is
   unchanged, and a disk written with nodes of 8,192 bytes is
   served as it is.
+- Committed with this revision of the note: two faults of the
+  original code corrected ("The path's offsets and the end of a
+  file, as built", section 5; `path_test.go`). `next` and `prev`
+  left the offsets that a path keeps above its leaves wrong; they
+  are right now. `isEndOfFile` compared an entry's index with an
+  offset in bytes, so that a file kept its index levels however
+  much shorter it became, and a write inside a file of one leaf
+  put a node above the leaf; a file now has the levels that its
+  blocks need. The format is unchanged. The replays of SQLite
+  write 0.05 to 0.1 % less: nodes of one entry above files of one
+  leaf. And a decision, the author's of 2026-12-18: evacuation is
+  not built now (section 10, step 6).
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -4932,7 +4944,8 @@ its pieces, and each later one writes the page alone.
   that has index nodes: the rule that new blocks after a leaf that
   stays do not begin the file is not needed, which the eighth
   mutation confirms, and a file that shrinks keeps its index
-  levels. It is left as it is.
+  levels. It was left as it was here, and is corrected since ("The
+  path's offsets and the end of a file, as built").
 - A leaf that is the root is still copied when its file grows past
   it, and a short last leaf is still written again by an append
   that follows a sync: 2 KB records appended with a sync each
@@ -5241,7 +5254,9 @@ with the leaf that stays (`20261217-055852`):
   above its leaves wrong: at the level where it turns, `next` adds
   where it should assign. As the code reads, `Write` uses none of
   the wrong ones after a step; `isEndOfFile` does, and is itself
-  at fault (above). They are left as they are.
+  at fault (above). They were left as they were here, and are
+  corrected since ("The path's offsets and the end of a file, as
+  built").
 
 ### What SQLite still costs, and the size of the index node
 
@@ -5526,6 +5541,104 @@ was read back as written.
   default.
 - The log of blocks and the client that reads a file in order are
   in the scratch copy, not in the tree.
+
+### The path's offsets and the end of a file, as built
+
+Two faults of the original code, which the parts above record and
+leave, are corrected. Both are in `btree.go`, in the path that
+`find` makes from the root to an offset and that `Write` and
+`Read` step along. The format is unchanged.
+
+**The offsets after a step.** A path holds, at each level, the
+offsets at which its entry begins and ends. At the level where a
+step forward turned, `next` added the old end to the start, where
+the start is the old end, and below that level it gave the first
+entry of a node the size of the whole node. A step back moved the
+end by the size of the entry it came to, where the end is the old
+start. After one step the offsets above the leaves were wrong, and
+more so with each step: in a file of leaves of 512 bytes, 512 to
+1,536 for the second leaf and 2,048 to 4,096 for the third.
+Nothing read them but `isEndOfFile`: `Read` and the walks use the
+size of a leaf, its end less its start, and that was right. Now
+the entry at the turn begins where the one before it ended, or
+ends where the one after it began, and an entry below the turn
+takes its offsets from the entry above it, not from what the path
+held at its own level before the step, which may be out of date.
+
+**The end of a file.** `isEndOfFile` compared, above the leaves,
+the index of an entry with an offset in bytes, and so reported the
+end only at the top level of a file. `Write` asks it, level by
+level, whether the blocks it has made end the file; with those
+that begin it, a single block is then the root.
+
+- A file kept its levels however much shorter it became. A file
+  of 48 leaves and three levels, cut to 100 bytes, was a leaf
+  under two nodes of one entry each.
+- A write inside a file of one leaf, anywhere but at its end, put
+  a node of one entry above the leaf. At the leaves the test
+  asked also that the end of the write be the end of its leaf,
+  though what the leaf has after the end is among the new blocks.
+- `Read` asks it before it reads, and was not wrong: at the end
+  of a file with index nodes it went on, and found no next leaf.
+
+Now `isLast` reports whether the block that the path is at on a
+level is the last of the file on that level, its entry the last
+of every node above; `Write` asks that. `isEndOfFile` reports
+that the path is at the end of its leaf or hole and that the leaf
+is the last; `Read` asks that. A file has the levels that its
+blocks need: cut to 100 bytes it is one leaf, cut to five leaves
+it is a node of five entries, and written inside its one leaf it
+stays one leaf. A full leaf that a write does not copy keeps a
+node of one entry above it, because the mark of a root is in the
+block and the leaf is not written again. A file that an earlier
+store left with needless levels is read as it is; as the code
+reads, a write to it makes the levels that its blocks need.
+
+The rule that new blocks after a leaf that stays do not begin the
+file, which was not needed while the end was not reported, is
+needed now: without it two tests fail.
+
+**Tests** (`path_test.go`).
+
+- `TestPathSteps`: a file of three levels with leaves of
+  different sizes and 60 holes. A path that steps from leaf to
+  leaf, forward to the end and back to the start, holds at every
+  level what a path found from the root holds; so does one that
+  steps from node to node, from that level up.
+- `TestFileShrinks`: nine writes that leave a file shorter or
+  change a file of one leaf, each with the levels and the nodes
+  that are wanted, the contents compared with a model, a read at
+  the end, and the file grown again to three levels.
+- `TestRootAfterRandomWrites`: 3,000 writes of every kind, among
+  them cuts that leave a few leaves or none, each compared with
+  a model; a root that is a node of one entry is the node above a
+  leaf or a hole.
+- Each fails with its correction undone, in copies of the tree:
+  with `next` as it was and with `prev` as it was, `TestPathSteps`;
+  with the old comparison, the other two; with the end of the
+  leaf asked for in `Write` as before, `TestFileShrinks`.
+- The suite and the run with the race detector pass.
+- The replays, at the default leaf and node, against navafs of
+  the tree. `delete` writes 429.1 MB where it wrote 429.5, in
+  12,154 fewer blocks, and `wal` 260.4 where 260.6, in 4,078
+  fewer. The plain data is the same to the byte in both. What is
+  gone are index nodes, 0.39 and 0.13 MB, at 32 bytes a block:
+  nodes of one entry. As that reads, they stood above files of
+  one leaf that are written inside, as a directory is when one of
+  its entries changes. `rewrite-sync`, whose file never shrinks, writes
+  the same bytes in the same number of blocks. Each file was read
+  back as written.
+
+**Limits.**
+
+- Not run on the mount.
+- `seek` leaves the end of the leaf at zero in a path to a file
+  of one leaf: it asks whether the file has levels where it means
+  more than one. `growth` is written to what `seek` leaves, and
+  nothing else reads that end now. It is left as it is.
+- `Write` makes holes only at the level of the leaves, and `find`
+  could not follow one in a node above: a hole however large is
+  one entry beside the leaves.
 
 ## 6. The cleaner
 
@@ -6145,7 +6258,10 @@ invalid fragment.
 A later possibility: `Sync(root)` could write only the blocks that root
 needs. Nothing requires it now.
 
-### Evacuation (the table is decided; the rest is proposed)
+### Evacuation (not built now; the table is decided, the rest proposed)
+
+Decided by the author on 2026-12-18: evacuation is not built now
+(section 10, step 6). What follows is the design as it stood.
 
 - Evacuate a region only where that is cheap (at most about 10% live),
   or where a hard disk under random overwrites needs long runs.
@@ -6383,7 +6499,8 @@ default leaf, as built").
   built") puts them together again, in a trial and on the mount,
   and writes as much. What is left waits for admission by size (section
   7, "Blocks fitted to gaps", step 4), which the author has decided
-  not to build now; for evacuation (section 7); or for a smaller
+  not to build now; for evacuation (section 7), which the author
+  decided on 2026-12-18 not to build now; or for a smaller
   free block. At leaves of 4,096 bytes the smallest free
   block was 8,288 bytes while an index node could be 8,192;
   in one trial with index nodes of 4,096 bytes a quarter more of the
@@ -6589,7 +6706,15 @@ author on 2026-12-09.
    the phase was it goes on losing. On the mount the changed phase
    settles too: 1,848 to 1,852 MB in files from the seventh round
    to the fifteenth, 90 % of the disk, with 6 % in small free
-   blocks and 2 % in gaps too small to list.**
+   blocks and 2 % in gaps too small to list. Decided by the
+   author on 2026-12-18: evacuation is not built now. It would
+   work for those 8 % of a full disk, and the segments it would
+   empty are half live (section 5, "The sizes of the gaps").
+   Several logs stay as section 7 has them: decided in outline,
+   and not built.**
+
+With that, every step of this section is done or decided. What is
+open is in section 8.
 
 ## 11. Files and sources
 
@@ -6611,6 +6736,7 @@ author on 2026-12-09.
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
 | `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds |
 | `node_test.go` | A disk written with one limit on its index nodes and opened with another |
+| `path_test.go` | The offsets that a path holds after a step, and the levels of a file that a write leaves shorter |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |

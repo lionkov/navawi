@@ -172,8 +172,8 @@ func (bp *BTPath) next(level int) (bool, error) {
 	sz, _ := gint64(p)
 	e.RUnlock()
 //	debug("BTPath.next blk %v sz %v\n", blk, sz)
-	e.start += e.end
-	e.end += e.start + sz
+	e.start = e.end
+	e.end = e.start + sz
 	for ; l > level; l-- {
 		e := &bp.entries[l - 1]
 		if blk==0 {
@@ -189,8 +189,6 @@ func (bp *BTPath) next(level int) (bool, error) {
 			}
 
 			bc.Unref(e.Block)
-			e.start = e.end
-			e.end = e.start + sz
 			e.pos = 0
 			e.entnum = len(b.Data) / BTEntrySize
 			if l>1 {
@@ -200,6 +198,11 @@ func (bp *BTPath) next(level int) (bool, error) {
 				b.RUnlock()
 			}
 
+			// The first entry of the block begins where the entry
+			// above it does. The entry at this level before the
+			// step may be out of date, and is not asked.
+			e.start = bp.entries[l].start
+			e.end = e.start + sz
 			e.Block = b
 		}
 
@@ -295,8 +298,8 @@ func (bp *BTPath) prev(level int) (bool, error) {
 	blk, p := gint64(e.Data[e.pos*BTEntrySize:])
 	sz, _ := gint64(p)
 	e.RUnlock()
+	e.end = e.start
 	e.start -= sz
-	e.end -= sz
 //	debug("prev: l %d bp.levels %d pos %d blk %d sz %d\n", l, bp.levels, e.pos, blk, sz)
 
 	for ; l > level; l-- {
@@ -318,16 +321,18 @@ func (bp *BTPath) prev(level int) (bool, error) {
 			e.Block = b
 			e.entnum = len(b.Data) / BTEntrySize
 			if l > 1 {
+				// The last entry of the block ends where the
+				// entry above it does.
 				e.pos = uint64(len(b.Data) / BTEntrySize - 1)
 				b.RLock()
 				blk, p = gint64(b.Data[e.pos*BTEntrySize:])
 				sz, _ = gint64(p)
 				b.RUnlock()
-				e.start -= sz
-				e.end -= sz
+				e.end = bp.entries[l].end
+				e.start = e.end - sz
 			} else {
 				e.pos = 0
-				e.start -= uint64(b.Length)
+				e.start = bp.entries[l].start
 				e.end = e.start + uint64(b.Length)
 			}
 		}
@@ -416,22 +421,28 @@ func (bp *BTPath) isStartOfFile(level int) bool {
 	return true
 }
 
-func (bp *BTPath) isEndOfFile(level int) bool {
-	if level==0 {
-//		debug("isEndOfFile level %d pos %d start %d end %d\n", level, bp.entries[level].pos, bp.entries[level].start, bp.entries[level].end)
-		if bp.entries[0].pos < bp.entries[0].end - bp.entries[0].start {
-			return false
-		}
-	}
-
+// isLast reports whether the block that the path is at on the level is the
+// last of the file on that level: its entry is the last of the node above
+// it, and so at every level above.
+func (bp *BTPath) isLast(level int) bool {
 	for level++; level < bp.levels; level++ {
-//		debug("isEndOfFile level %d pos %d start %d end %d\n", level, bp.entries[level].pos, bp.entries[level].start, bp.entries[level].end)
-		if bp.entries[level].pos < bp.entries[level].end {
+//		debug("isLast level %d pos %d entnum %d\n", level, bp.entries[level].pos, bp.entries[level].entnum)
+		if int(bp.entries[level].pos)+1 < bp.entries[level].entnum {
 			return false
 		}
 	}
 
 	return true
+}
+
+// isEndOfFile reports whether the path is at the end of the file: at the
+// end of its last leaf or hole.
+func (bp *BTPath) isEndOfFile() bool {
+	if bp.entries[0].pos < bp.entries[0].end - bp.entries[0].start {
+		return false
+	}
+
+	return bp.isLast(0)
 }
 
 func (bp *BTPath) clone() *BTPath {
@@ -1005,9 +1016,11 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 		}
 
 		// a leaf that stays lies before the new blocks: they do not
-		// begin the file
+		// begin the file. They end it if no block follows the one that
+		// the end is in: what that block has after the end is among
+		// them, whether the end is in a leaf, a hole or a node.
 		sof := sbp.isStartOfFile(l) && !lstay
-		eof := ebp.isEndOfFile(l)
+		eof := ebp.isLast(l)
 //		debug("bnum %d sof %v eof %v\n", bnum, sof, eof)
 		if bnum==1 && sof && eof && len(blks) == 1 {
 			rootblk = blks[0]
@@ -1094,7 +1107,7 @@ func (s *Store) write(root, start, end uint64, count int, data []byte, ctype uin
 func (s *Store) Read(root, offset uint64, data []byte, any bool) (int, error, uint16) {
 //	debug("Read root %v offset %v count %v\n", root, offset, len(data))
 	bp, err := s.find(root, offset)
-	if err!=nil || bp.isEndOfFile(0) {
+	if err!=nil || bp.isEndOfFile() {
 		return 0, err, BTHole
 	}
 
