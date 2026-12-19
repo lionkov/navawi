@@ -233,7 +233,7 @@ Contents:
   `writers`, which has the same database among its four writers,
   is at 1.41, 1.67 and 1.33. No other file has other leaves than
   it had, and no other phase another write amplification.
-- Committed with this revision of the note: a measurement of what
+- In ce6392a: a measurement of what
   SQLite still costs above its own bytes, and a trial of smaller
   index nodes ("What SQLite still costs, and the size of the index
   node", section 5). No change to the code. At the default leaf
@@ -249,6 +249,20 @@ Contents:
   node is served with another (`node_test.go`, and a case in
   navafs's tests). The default is unchanged, and so is the format.
   `report.py` prints the node size at the head of each table.
+- Committed with this revision of the note: the whole run on the
+  mount with index nodes of 1,024 bytes (`20261218-020648`; the
+  same part of section 5). No change to the code. The `sqlite`
+  phase is at 1.47 at the default leaf, where it was at 1.65; at
+  1.97 at 57,344 bytes, where 2.09; and at 1.21 at 4,096, where
+  1.57. `writers` is at 1.35, 1.63 and 1.21. Every file has the
+  leaves it had, and no other phase another write amplification.
+  A pass of the collector takes what it took; its mark makes 4 to
+  14 % more reads at the two smaller leaves, of the same bytes.
+  The read phase reads the disk as many times. Read again off the
+  mount, a file of 230 MB that nothing has cached takes 5 to 9 %
+  longer. At leaves of 4,096 bytes, where the node was the
+  largest block, the first round of `holes` took twice as long.
+  The default is still 8,192: the size is the author's to choose.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -5302,7 +5316,10 @@ The index nodes are the largest part at the default leaf, six
 sevenths of it at 4,096 bytes, and the part that grows with the
 file.
 Their size is a number in the configuration, `Maxblocksz`, which
-bounds the index nodes and nothing else.
+bounds the index nodes. It has one other effect: where the leaf is
+smaller than the node, at 4,096 bytes, the node is the largest
+block that the store writes, and a free block is large when it
+holds one ("On the mount", below).
 
 **The trial.** The scratch navafs with an option for `Maxblocksz`,
 at the default leaf, on new disks. `rewrite-sync` is the file of
@@ -5382,23 +5399,112 @@ a file of more than 128 leaves is too big.
 - The replays of `delete` and `wal` against the binaries of the
   tree with `-node 1024` give the trial's figures.
 
+**On the mount.** The whole of `workloads/run.sh` with
+`NAVAFS_FLAGS="-node 1024"` and the binaries of ce6392a: the ten
+phases at the three leaf sizes, on a disk of 2 GB, in 62, 47 and
+42 minutes (`20261218-020648`). No phase failed, no store stuck,
+and the server's logs hold only the line of a new disk. Beside
+the run with nodes of 8,192 bytes (`20261217-155636`):
+
+| Leaf | Index node | `sqlite`, MB | WA | Of it nodes, MB | `writers`, WA | Of it nodes, MB |
+|---|---|---|---|---|---|---|
+| 4,096 | 8,192 | 462.4 | 1.57 | 142.3 | 1.33 | 156.9 |
+| 4,096 | 1,024 | 357.6 | 1.21 | 37.5 | 1.21 | 44.9 |
+| 16,384 | 8,192 | 484.2 | 1.65 | 79.8 | 1.41 | 89.1 |
+| 16,384 | 1,024 | 432.2 | 1.47 | 27.8 | 1.35 | 31.8 |
+| 57,344 | 8,192 | 613.8 | 2.09 | 53.3 | 1.67 | 58.4 |
+| 57,344 | 1,024 | 579.8 | 1.97 | 19.3 | 1.63 | 22.4 |
+
+- The mount gives what the replay gave. At the default leaf the
+  phase wrote 432.2 MB, 2.7 above the replay's 429.5, and 27.8 MB
+  of nodes, 0.4 above: the differences that the run with nodes of
+  8,192 bytes had. The plain data and the leaves of entries are
+  what they were to 0.1 MB at each size, and the database is in
+  the same leaves, 6,470, 3,562 and 2,900. A sync writes 22.3,
+  27.0 and 36.2 KB where it wrote 28.9, 30.2 and 38.3.
+- Nothing else changed in what is written. The unpacked tree, the
+  build, the copy that `churn` leaves and the first copy of `full`
+  have the leaves they had, and the other phases are at 1.00 to
+  1.02 as they were. A file of more than 64 leaves has more nodes
+  than it had, and few files are that long: the unpacked tree is
+  in 565 more blocks, of 69,111, at leaves of 4,096 bytes and in
+  128 more, of 25,806, at 16,384; the one file of 230 MB is in
+  820 and 205 more.
+- **The mark.** Over the phases of a full disk a pass of the
+  collector takes 0.34, 0.15 and 0.10 s at the three sizes, where
+  it took 0.33, 0.16 and 0.11. The mark makes more reads a pass:
+  8 to 14 % more at 4,096 bytes, phase by phase, 4 to 13 % more at
+  16,384, and between 4 % fewer and 5 % more at 57,344. It reads
+  the same bytes: within 3 % in thirteen of the fifteen phases,
+  8 % more in `holes` at 16,384 and 5 % fewer in `full` at
+  57,344. The reading ahead is left as it is. The disk here is a
+  file that the machine holds in memory; what the added reads
+  cost on a device is not measured.
+- **The read phase,** from a server just started and a disk that
+  nothing has cached. The server reads the disk as many times:
+  65,867, 61,474 and 54,434 times at the three sizes, where
+  66,685, 61,253 and 54,399. The tree reads at 17.1, 15.2 and 14.8
+  MB/s, where 14.0, 16.5 and 19.3, and the copy written beside
+  others at 12.2, 12.8 and 14.1, where 12.5, 11.1 and 15.5: they
+  differ as two runs of this phase do. The file of 230 MB took
+  1.24 s at leaves of 4,096 bytes, where four runs with nodes of
+  8,192 took 0.71 to 0.88; at the two larger leaves it took 0.87
+  and 0.90 s, as before.
+- **That file, read again off the mount.** navafs of the tree on a
+  disk of 2 GB that holds the one file, 241,162,240 bytes; before
+  each reading the server starts anew and the kernel drops the
+  pages of the disk; ninep's client reads the file in order. At
+  leaves of 4,096 bytes, twelve readings a node size: 1.13 s with
+  nodes of 8,192 bytes and 1.24 with nodes of 1,024, 9 % more;
+  the standard deviation of the readings of one size is 5 to 6 %
+  of their mean. At 16,384 bytes, six readings each: 1.16 and
+  1.22 s, 5 % more, which is within what the readings differ by.
+  The server reads the disk 14,957 and 14,961 times at 4,096
+  bytes and 14,884 times at 16,384 with either node. A smaller
+  node costs a reading of a large file in order some time, then,
+  and not the 43 % of the one reading on the mount. Where the
+  time goes is not examined.
+- **Leaves of 4,096 bytes are a different store with the smaller
+  node.** With nodes of 8,192 bytes the node is the largest block
+  there, and a free block is large only if it holds one; with
+  nodes of 1,024 a free block that holds a leaf is large. The full
+  disk then has less than 0.1 MB in small free blocks, where it
+  had 7 to 19 MB after each round of `holes`, and holds 1,511 MB
+  of copies after the five rounds, where 1,501. The first round
+  of `holes` took 475 s and waited 146 s for room; with nodes of
+  8,192 it took 213 and 218 s in two runs and waited 81 s in the
+  later. The second to the fourth round took 16 to 26 % longer
+  and the fifth a quarter less; `thin` took what it took. At
+  the two larger leaves the leaf is the largest block with either
+  node, and this does not arise.
+- At 16,384 bytes `holes` made 322 passes of the collector, 199
+  of them in its third round, and waited 73 s; the two runs with
+  nodes of 8,192 made 76 and 188 passes and waited 26 and 51 s.
+  It wrote the same 3.0 GB at 1.01, and the full disk holds
+  1,448 MB after the five rounds, where 1,462. These are the
+  passes of a full disk that gain nothing ("The passes of a full
+  disk that takes small changes"), which vary from run to run;
+  one run does not show whether the smaller node adds to them.
+  At 57,344 bytes the same phases made fewer passes than before.
+
 **Limits.**
 
-- Replays and a test in memory; nothing here ran on the mount.
-- Not measured: reads from a device with nothing cached, where a
-  deeper tree is more blocks to fetch; and the mark, which reads
-  every node, and has more of them to read in a large file, of
-  about the same bytes. A file of up to 64 leaves, 1 MB at the
-  default leaf, has one node at 1,024 bytes as at 8,192, so the
-  trees of sources that the other phases write would not change.
+- One run on the mount, and at one size of node other than the
+  default; 2,048 and 512 bytes have replays only.
+- The cost to a reading in order is measured with a client in
+  user space, on the device of this machine, a solid-state disk.
+  On a hard disk it is not measured.
 - The mark reads as much ahead for each block as an index node
   may hold. With a smaller node it reads less ahead, and a leaf of
   entries longer than a node, a directory of some size, takes it
   two reads where it took one; so does a node that an older limit
-  left larger. `MarkReads` in the statistics counts them. Whether
-  the mark should read ahead by another measure waits on the run.
-- Only the default leaf was tried with other nodes.
-- The log of blocks is in the scratch copy, not in the tree.
+  left larger. `MarkReads` in the statistics counts them. On the
+  mount the added reads cost a pass no time that shows; on a
+  device they are not measured.
+- With `wal` the replay alone speaks: the phase's journal is the
+  default.
+- The log of blocks and the client that reads a file in order are
+  in the scratch copy, not in the tree.
 
 ## 6. The cleaner
 
@@ -6217,9 +6323,13 @@ default leaf, as built").
   within the format. Proposed for the first: an index node
   smaller than 8,192 bytes; in replays one of 1,024 brings SQLite
   from 1.64 to 1.46 and a durable page in a file of 64 MB from
-  3.24 to 1.64. navafs has `-node` for it. Open: the size, on the
-  mount, and what a deeper tree costs the mark and a reading from
-  a device.
+  3.24 to 1.64. navafs has `-node` for it. On the mount, with
+  nodes of 1,024 bytes, SQLite is at 1.47 at the default leaf,
+  1.97 at 57,344 bytes and 1.21 at 4,096; no other phase changed,
+  a pass of the collector takes what it took, and a file of 230 MB
+  that nothing has cached is read in order 5 to 9 % more slowly.
+  Open: the size, which is the author's to choose; the default is
+  still 8,192. Not measured: a reading in order on a hard disk.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a

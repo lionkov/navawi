@@ -33,8 +33,10 @@ at leaves of 16,384 bytes, in 94 and 88 minutes, the second time
 with the removal of emptied directories ("Fifteen rounds of the
 thin phase"); an earlier run of it hung in
 the fifth round at leaves of 4,096 bytes ("A run that hangs",
-below). The ten phases have run together once, on a disk of 2 GB,
-in 44 to 59 minutes a leaf size ("The cut, as built").
+below). The ten phases have run together twice, on a disk of 2 GB:
+in 44 to 59 minutes a leaf size ("The cut, as built"), and in 42 to
+62 minutes with index nodes of 1,024 bytes ("What SQLite still
+costs, and the size of the index node").
 `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,
