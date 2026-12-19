@@ -281,7 +281,7 @@ Contents:
   write 0.05 to 0.1 % less: nodes of one entry above files of one
   leaf. And a decision, the author's of 2026-12-18: evacuation is
   not built now (section 10, step 6).
-- Committed with this revision of the note: a rule for the append
+- In e0ba9f9: a rule for the append
   that follows a sync, tried in a scratch copy and then built
   ("The append after a sync, a trial" and "The append after a
   sync, as built", section 5; `cut_test.go`, and a case in
@@ -5797,7 +5797,7 @@ as built. The mount has not run with it.
 
 ### The append after a sync, as built
 
-Committed with this revision of the note: the rule of the trial
+In e0ba9f9: the rule of the trial
 above, in `Write` (`btree.go`), with its tests (`cut_test.go`, and
 a case in `crash_test.go`). `Config.Mincutsz` is its size, as it
 is the cut's, and zero is no rule. The disk format is unchanged,
@@ -5873,10 +5873,13 @@ write 424.4, 354.5 and 533.1 MB where the trial has 424.4, 354.5
 and 533.6: within 0.1 %. `delete` is not the same from run to run:
 the tree's code, run again at 57,344 bytes, wrote 533.6 MB. The
 logs of blocks of the three runs at that size are the same for
-their first 5,087 fragments of 12,000. As I read it, the periodic
-commit, which comes 30 seconds after the server starts, falls
-inside a replay of 50 seconds at a place that the clock chooses;
-the other replays are shorter, or sync at every write.
+their first 5,087 fragments of 12,000. The cause is the periodic
+commit, which comes 30 seconds after the server starts and falls
+inside a replay of 50 seconds at a place that the clock chooses.
+With the commits an hour apart, in copies of the trial's code and
+of the tree's, `delete` at 57,344 bytes writes 533,620,064 bytes
+in 12,059 fragments with either, and with the tree's code a
+second time: the logs of blocks are the same file.
 
 **Not done.** The mount has not run with the rule. The limits of
 the trial stand: no real program that appends but SQLite; a copy
