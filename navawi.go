@@ -10,6 +10,10 @@ import (
 )
 
 type Config struct {
+	// The largest index node and the largest leaf, in bytes. The length
+	// of a block is a 16-bit number, so neither is more than 65,535. A
+	// node holds whole entries, and two or more: Maxblocksz is a
+	// multiple of BTEntrySize. OpenDisk refuses any other size.
 	Maxblocksz	int		// maximum size of a b-tree node
 	Maxdatablocksz	int		// maximum size of a data block
 	// The smallest write that cuts a leaf of plain data in which it
@@ -44,7 +48,7 @@ type Config struct {
 	// finds no room. It is also the room below which Reclaim looks for
 	// space.
 	Lowwater	uint64
-	Committime	time.Duration	// time between periodic commits
+	Committime	time.Duration	// time between periodic commits; more than zero
 
 	// For the tests, whose blocks are small: the smallest free block
 	// that the store uses or lists, if not minFree.
@@ -128,6 +132,24 @@ func (conf *Config) minFree() uint32 {
 	return minFree
 }
 
+// check reports what in the configuration the store cannot work with.
+func (conf *Config) check() error {
+	// With nodes of one entry the tree of a file never narrows to a root.
+	if conf.Maxblocksz < 2*BTEntrySize || conf.Maxblocksz > 65535 || conf.Maxblocksz%BTEntrySize != 0 {
+		return fmt.Errorf("Maxblocksz %d: want a multiple of %d from %d to 65535", conf.Maxblocksz, BTEntrySize, 2*BTEntrySize)
+	}
+
+	if conf.Maxdatablocksz < 1 || conf.Maxdatablocksz > 65535 {
+		return fmt.Errorf("Maxdatablocksz %d: want 1 to 65535", conf.Maxdatablocksz)
+	}
+
+	if conf.Committime <= 0 {
+		return fmt.Errorf("Committime %v: want more than zero", conf.Committime)
+	}
+
+	return nil
+}
+
 // Open opens the store in the named file or device.
 func Open(diskname string, conf Config) (*Store, error) {
 	d, err := os.OpenFile(diskname, os.O_RDWR, 0666)
@@ -146,9 +168,15 @@ func Open(diskname string, conf Config) (*Store, error) {
 
 // OpenDisk opens the store on d. If the store was not closed, OpenDisk
 // recovers it: the store has every file that Sync reported durable, and no
-// partly written data. If OpenDisk fails, the caller still owns d.
+// partly written data. If OpenDisk fails, the caller still owns d. It
+// fails, before it reads the disk, if the store cannot work with conf.
 func OpenDisk(d Disk, conf Config) (*Store, error) {
 	var err error
+
+	err = conf.check()
+	if err != nil {
+		return nil, err
+	}
 
 	s := new(Store)
 	s.conf = conf

@@ -495,7 +495,7 @@ func (bp *BTPath) seek(offset uint64) error {
 		e.Block = b
 		if l==0 {
 //			debug("BTPath.seek l 0 start %d pos %d\n", e.start, e.pos)
-			if bp.levels>0 {
+			if bp.levels>1 {
 				e.start = bp.entries[l+1].start
 				e.end = bp.entries[l+1].end
 			} else {

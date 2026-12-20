@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // A root must stay resolvable under the ID Write returned until it is
@@ -346,5 +347,135 @@ func TestWritersForget(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatalf("store %d: %v", iter, err)
 		}
+	}
+}
+
+// boundsConfig is testConfig with segments that hold the largest block a
+// store can have.
+func boundsConfig() Config {
+	conf := testConfig
+	conf.Segmentsz = 1024 * 1024
+	conf.Maxuncommitted = 256 * 1024
+	conf.floor = 0
+	return conf
+}
+
+// OpenDisk refuses a configuration that the store cannot work with, and
+// the disk is still its caller's. It used to take any: with index nodes
+// of a size that is no multiple of an entry's, a file was written that
+// could not be read; with a node or a leaf of no size, or of more than
+// the 65,535 bytes that a block can have, Write panicked; with no time
+// between commits, the goroutine that commits did.
+func TestConfigRefused(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		set  func(conf *Config)
+	}{
+		{"a node of no size", func(conf *Config) { conf.Maxblocksz = 0 }},
+		{"a node of one entry", func(conf *Config) { conf.Maxblocksz = BTEntrySize }},
+		{"a node that splits an entry", func(conf *Config) { conf.Maxblocksz = 100 }},
+		{"a node longer than a block", func(conf *Config) { conf.Maxblocksz = 65536 }},
+		{"a leaf of no size", func(conf *Config) { conf.Maxdatablocksz = 0 }},
+		{"a leaf longer than a block", func(conf *Config) { conf.Maxdatablocksz = 65536 }},
+		{"no time between commits", func(conf *Config) { conf.Committime = 0 }},
+		{"a time between commits below zero", func(conf *Config) { conf.Committime = -time.Second }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			good := boundsConfig()
+			st, d := newTestStore(t, 8*1024*1024, good)
+			data := bytes.Repeat([]byte{7}, 3000)
+			root, err := st.Write(0, 0, 0, len(data), data, BTData)
+			if err == nil {
+				err = st.SetRoot("file", root)
+			}
+			if err == nil {
+				err = st.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			bad := good
+			c.set(&bad)
+			if st, err := OpenDisk(d, bad); err == nil {
+				st.Close()
+				t.Fatal("OpenDisk took the configuration")
+			}
+
+			st, err = OpenDisk(d, good)
+			if err != nil {
+				t.Fatalf("the disk after the refusal: %v", err)
+			}
+			defer st.Close()
+			if root, err = st.Root("file"); err != nil {
+				t.Fatal(err)
+			}
+			if b, err := readFile(st, root); err != nil || !bytes.Equal(b, data) {
+				t.Errorf("wrong content after the refusal, error %v", err)
+			}
+		})
+	}
+}
+
+// The store works with the smallest and the largest index node and leaf
+// that OpenDisk takes: a file is written, committed, read from the disk
+// opened again, and is what it was after a pass of the collector.
+func TestConfigLimits(t *testing.T) {
+	leaf := testConfig.Maxdatablocksz
+	for _, c := range []struct {
+		name   string
+		set    func(conf *Config)
+		size   int // of the file
+		levels int
+	}{
+		// 100 leaves under nodes of two entries
+		{"a node of two entries", func(conf *Config) { conf.Maxblocksz = 2 * BTEntrySize }, 100 * leaf, 8},
+		// 5,000 leaves under nodes of 4,095 entries
+		{"the largest node", func(conf *Config) { conf.Maxblocksz = 65520 }, 5000 * leaf, 3},
+		{"a leaf of one byte", func(conf *Config) { conf.Maxdatablocksz = 1 }, 100, 3},
+		{"the largest leaf", func(conf *Config) { conf.Maxdatablocksz = 65535 }, 5 * 65535, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conf := boundsConfig()
+			c.set(&conf)
+			st, d := newTestStore(t, 16*1024*1024, conf)
+			model := make([]byte, c.size)
+			for i := range model {
+				model[i] = byte(i * 7 >> 3)
+			}
+			root, err := st.Write(0, 0, 0, len(model), model, BTData)
+			if err == nil {
+				err = st.Sync(root)
+			}
+			if err == nil {
+				err = st.SetRoot("file", root)
+			}
+			if err == nil {
+				err = st.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if st, err = OpenDisk(d, conf); err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			if root, err = st.Root("file"); err != nil {
+				t.Fatal(err)
+			}
+			if got := fileLevels(t, st, root); got != c.levels {
+				t.Errorf("the file has %d levels, want %d", got, c.levels)
+			}
+			if b, err := readFile(st, root); err != nil || !bytes.Equal(b, model) {
+				t.Fatalf("the file is not what was written, error %v", err)
+			}
+			if _, err := st.Collect(); err != nil {
+				t.Fatalf("a pass of the collector: %v", err)
+			}
+			if b, err := readFile(st, root); err != nil || !bytes.Equal(b, model) {
+				t.Errorf("the file is not what was written after a pass of the collector, error %v", err)
+			}
+		})
 	}
 }

@@ -304,6 +304,16 @@ Contents:
   4.5 % more leaves; no phase failed.
   Also, the roadmap table of section 3 and the checkpoint in
   section 8 now say what section 10 says.
+- Committed with this revision: three small faults corrected
+  ("Three small faults, as built", section 5; `path_test.go`,
+  `navawi_test.go`). `seek` left the end of the leaf at zero in a
+  path to a file of one leaf; nothing read it, and no file was
+  written wrong. `OpenDisk` took any configuration: an index node
+  of a size that is no multiple of an entry's wrote a file that
+  could not be read, a node or a leaf of no size or of more than
+  65,535 bytes made `Write` panic, and a `Committime` of zero
+  made the store panic when it was opened. `OpenDisk` now refuses
+  these. The format is unchanged.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -5427,7 +5437,8 @@ it, and `report.py` prints the node size at the head of each
 table. The store is unchanged. It does not check the number
 itself: with one that is not a multiple of 16 a commit fails, on
 an entry split between two nodes, and with a node of two entries
-a file of more than 128 leaves is too big.
+a file of more than 128 leaves is too big. (It checks now:
+"Three small faults, as built".)
 
 - `TestNodeLimitChanged` (`node_test.go`): a file written with
   nodes of 1,024 bytes and opened with a limit of 256, and the
@@ -5664,6 +5675,7 @@ needed now: without it two tests fail.
   of one leaf: it asks whether the file has levels where it means
   more than one. `growth` is written to what `seek` leaves, and
   nothing else reads that end now. It is left as it is.
+  (Corrected since: "Three small faults, as built".)
 - `Write` makes holes only at the level of the leaves, and `find`
   could not follow one in a node above: a hole however large is
   one entry beside the leaves.
@@ -5970,6 +5982,80 @@ of ce6392a with `-node 1024` (`20261218-020648`):
 **Limits.** No real program that appends but SQLite. What more
 and smaller leaves do on a full disk is not measured. Of a tree
 written beside a program that syncs there is one reading a size.
+
+### Three small faults, as built
+
+Three faults seen along the way and left, corrected at the
+author's word. The format is unchanged. No read and no write does
+more work: the check of the configuration runs once, when a disk
+is opened.
+
+**`seek` and a file of one leaf.** `Write` finds the path to the
+start of its range and seeks a copy of it to the end. At the
+leaves `seek` asked whether the file has levels, where it meant
+more than one, and so took the offsets of a leaf that is the root
+from a node that is not there: the end of the leaf was left at
+zero, unless the offset was inside the leaf and the path already
+at the leaf. Nothing read that end, so no file was written wrong.
+The path now holds what `find` gives for the same offset.
+
+**The configuration.** `OpenDisk` took any configuration. What
+the store of dc9c391 did with a bad one, in a scratch copy:
+
+- Index nodes of 100 bytes, which is no multiple of an entry's
+  16: a file of 5,000 leaves was written, committed and closed
+  with no error. Opened again, its size was reported as
+  3,603,597,821,899,356 bytes where it has 2,560,000.
+- Index nodes of 16 bytes, one entry: a file of more than one
+  leaf is "too big", since its tree never narrows to a root.
+- An index node or a leaf of no size, or of more than the 65,535
+  bytes that the length of a block can say: `Write` panics.
+- A `Committime` of zero or less: the goroutine that commits
+  panics when the store is opened.
+
+`OpenDisk` now refuses, before it reads the disk, a `Maxblocksz`
+that is not a multiple of 16 from 32 to 65,535, a
+`Maxdatablocksz` that is not from 1 to 65,535, and a `Committime`
+that is not more than zero (`Config.check`, `navawi.go`). A
+`Committime` of zero is refused, not read as no periodic commit:
+the fault was the panic, and nothing has asked for a store that
+commits only when told. navafs keeps its own narrower bounds for
+`-leaf` and `-node`, which are the sizes that have been run. The
+leaf was not among the faults listed; it is checked because it
+fails in the same way and for the same reason.
+
+**Tests.**
+
+- `TestPathSeeks` (`path_test.go`): a path found at one offset
+  and sought to another holds what a path found at the other
+  holds, in a file of one leaf (the start, inside, the end, past
+  the end) and in the file of three levels with holes that
+  `TestPathSteps` uses. With `seek` as it was the file of one
+  leaf fails ("at 0 to 0, want 0 to 100") and the other passes.
+- `TestConfigRefused` (`navawi_test.go`): eight configurations,
+  each refused; the disk then opens with a good one and has its
+  file. With the check not called, six are taken and two panic.
+- `TestConfigLimits`: the store works at the bounds it takes. A
+  file under nodes of two entries (100 leaves, eight levels),
+  under nodes of 65,520 bytes (5,000 leaves, three levels), in
+  leaves of one byte and in leaves of 65,535 is written,
+  committed, read from the disk opened again, and read after a
+  pass of the collector.
+- The suite and the run with the race detector pass.
+
+**Limits.**
+
+- The other numbers of a configuration are not checked: the
+  sizes of the two caches, `Maxuncommitted`, `Mincutsz`. What
+  the store does with a bad one was not tried.
+- A largest block that no segment of the disk can hold is not
+  refused when the disk is opened: the segment's size is the
+  disk's, not the configuration's. With segments of 64 KB and a
+  leaf or a node of 65,535 bytes, a write that makes such a block
+  fails with "storage full".
+- Nodes and leaves at the bounds are tested for correctness
+  only. The node sizes that have been tried are 256 to 8,192
+  bytes.
 
 ## 6. The cleaner
 
@@ -7070,7 +7156,7 @@ open is in section 8.
 
 | Path | Content |
 |---|---|
-| `crash_test.go`, `disk_test.go`, `navawi_test.go` | The tests of steps 1 and 4 |
+| `crash_test.go`, `disk_test.go`, `navawi_test.go` | The tests of steps 1 and 4, and of the configurations that `OpenDisk` refuses |
 | `entries_test.go` | The tests of entry leaves |
 | `format_test.go` | The tests of the block ID, the alignment and the format version |
 | `mark.go`, `mark_test.go` | The mark, with the limit on its memory, and its tests |
@@ -7084,7 +7170,7 @@ open is in section 8.
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
 | `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds, and what a write at the end of the file leaves of a committed last leaf |
 | `node_test.go` | A disk written with one limit on its index nodes and opened with another |
-| `path_test.go` | The offsets that a path holds after a step, and the levels of a file that a write leaves shorter |
+| `path_test.go` | The offsets that a path holds after a step and after a seek, and the levels of a file that a write leaves shorter |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |
 | `gcmap_test.go` | The liveness-map experiment. `go test -tags experiment -run TestExp -v .` It needs about 1 GB of memory per workload. |

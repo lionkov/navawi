@@ -181,6 +181,66 @@ func TestPathSteps(t *testing.T) {
 	bp.Release()
 }
 
+// A path that seeks to an offset holds what a path found from the root to
+// that offset holds: the block and the offsets of its entry, at every
+// level. In a file of one leaf seek left the end of the leaf at zero,
+// unless the offset was inside the leaf and the path already there.
+func TestPathSeeks(t *testing.T) {
+	st, _ := newTestStore(t, 1024*1024, testConfig)
+	defer st.Close()
+
+	seeks := func(t *testing.T, root uint64, offsets []uint64) {
+		t.Helper()
+		for _, from := range offsets {
+			for _, to := range offsets {
+				bp, err := st.find(root, from)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := bp.seek(to); err != nil {
+					t.Fatalf("from %d to %d: %v", from, to, err)
+				}
+				want, err := st.find(root, to)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d := pathDiffers(bp, want, 0); d != "" {
+					t.Fatalf("from %d to %d: %s", from, to, d)
+				}
+				bp.Release()
+				want.Release()
+			}
+		}
+	}
+
+	t.Run("one leaf", func(t *testing.T) {
+		data := make([]byte, 100)
+		root, err := st.Write(0, 0, 0, len(data), data, BTData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if levels := fileLevels(t, st, root); levels != 1 {
+			t.Fatalf("the file has %d levels; the test wants 1", levels)
+		}
+		// the start, inside, the end, and past the end
+		seeks(t, root, []uint64{0, 1, 40, 99, 100, 101, 150})
+	})
+
+	t.Run("three levels", func(t *testing.T) {
+		root, starts := stepFile(t, st)
+		size, err := st.Size(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// where a leaf or a hole begins, its second byte, and past the end
+		offsets := []uint64{size, size + 1, size + 700}
+		for i := 0; i < len(starts); i += 7 {
+			offsets = append(offsets, starts[i], starts[i]+1)
+		}
+		seeks(t, root, offsets)
+	})
+}
+
 // fileLevels returns the number of levels of the file: 1 if it is one
 // leaf.
 func fileLevels(t *testing.T, st *Store, root uint64) int {
