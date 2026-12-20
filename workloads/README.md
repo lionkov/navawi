@@ -140,7 +140,8 @@ cache mode that allows it.
 ## What the report shows
 
 `report.py` prints, for each leaf size, a row for each phase with the
-figures named at the top of the script; how the files lie on the
+figures named at the top of the script; what the file system held
+for the store's disk file in each phase; how the files lie on the
 disk, and how far apart their pieces are; and each reading of the
 `read` phase, with its speed, the blocks that the store's cache did
 not have, and what the store read from the disk for them. It ends
@@ -237,12 +238,28 @@ How they bear on what is open:
   `NAVAFS_FLAGS="-lowwater N"` varies it.
 - **The mark.** The same line gives its time, its reads, the memory
   of its lists, and the lists it dropped.
+- **Discard.** The disk file is sparse, and the file system holds
+  for it what the store has written. With `NAVAFS_FLAGS="-discard"`
+  the collector punches holes where it frees space
+  (`docs/forward.md`, section 5, "Discard, as built"). The script
+  reads what the file system holds for the file (`stat`) every
+  second and at the end of each phase, and the table `disk file`
+  gives the mean, the most and the last of each phase, with the
+  bytes of which the collector told the disk. Two runs, one with
+  the flag and one without, show what it saves; `pass s` and `secs`
+  of the same two runs show what it costs. The head of each table
+  says whether the flag was set. The file system under `OUT` must
+  make holes, as ext4 does; where it does not, the first pass of
+  the collector fails.
 
 The raw statistics are JSON, one file for each phase, as
 `/navafs/stats` on the server's statistics port gives them: the
 settings, the space, the store's counters (`Counters` in
 `counters.go`), the clients' writes, reads and syncs, and the 9P
-requests that the server began and answered, with their bytes.
+requests that the server began and answered, with their bytes. The
+samples of the disk file are in `disk-held`, a line for each: the
+time in seconds, the bytes, and, in the line taken at the end of a
+phase, the phase's name.
 
 ## What to look out for
 

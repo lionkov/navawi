@@ -57,8 +57,18 @@ disk, chosen at random, and a filling; it has the same table of rounds.
 Then whether the store was stuck at the end: whether it refused a
 removal.
 
-Then the last pass of the run; how the files lie on the disk, from the
-measurements that the phases asked for:
+Then the last pass of the run; what the file system held for the disk
+file, a row for each phase, from the samples that run.sh took every
+second and at the phase's end, if it took them:
+
+  mean MB   the mean of the phase's samples
+  most MB   the largest of them
+  end MB    the last, taken at the end of the phase
+  discard MB
+            the bytes of which the collector told the disk in the phase
+
+how the files lie on the disk, from the measurements that the phases
+asked for:
 
   files     files with plain data under the path measured
   MB        the space of their leaves on the disk
@@ -122,7 +132,8 @@ def ratio(a, b):
 
 # The counters of the store whose growth over a phase the table shows.
 KEYS = ["FragmentBytes", "Jumps", "DataBytes", "EntryBytes", "NodeBytes", "Fragments", "Passes",
-        "BackgroundPasses", "PassTime", "Gained", "WriteWaits", "WriteWaitTime", "Refused", "FittedBytes"]
+        "BackgroundPasses", "PassTime", "Gained", "WriteWaits", "WriteWaitTime", "Refused", "FittedBytes",
+        "Discarded"]
 
 
 def deltas(snaps, secs):
@@ -169,6 +180,42 @@ def row(d):
         "refused": d["Refused"],
         "free": "%.0f" % (d["free"] / MB),
     }
+
+
+def held(leafdir):
+    """What the file system held for the disk file: for each phase by its
+    name, the samples in bytes, the last of them taken at the phase's
+    end. Empty for a run that took no samples."""
+    out, samples = {}, []
+    try:
+        with open(os.path.join(leafdir, "disk-held")) as f:
+            for line in f:
+                # the time, the bytes and, at the end of a phase, its name
+                fields = line.split()
+                samples.append(int(fields[1]))
+                if len(fields) > 2:
+                    out[fields[2]] = samples
+                    samples = []
+    except OSError:
+        pass
+    return out
+
+
+def held_lines(ds, by_phase):
+    """The lines of the table of the disk file: one for each phase of ds
+    that has samples, and one for all of them."""
+    lines, every, told = [], [], 0
+    for d in ds:
+        samples = by_phase.get(d["phase"])
+        if not samples:
+            continue
+        every += samples
+        told += d["Discarded"]
+        lines.append((d["phase"], samples, d["Discarded"]))
+    if lines:
+        lines.append(("all", every, told))
+    return [[name, "%.0f" % (sum(samples) / len(samples) / MB), "%.0f" % (max(samples) / MB),
+             "%.0f" % (samples[-1] / MB), "%.0f" % (discarded / MB)] for name, samples, discarded in lines]
 
 
 def layouts(leafdir):
@@ -343,8 +390,9 @@ def main():
                 opts = "; mounted with " + f.read().strip()
         except OSError:
             pass
-        print("leaf %d bytes; index node %d bytes; disk %.0f MB; reserve %.0f MB; the collector starts below %.0f MB%s" % (
-            conf["Maxdatablocksz"], conf["Maxblocksz"], space["Total"] / MB, conf["Reserve"] / MB, conf["Lowwater"] / MB, opts))
+        print("leaf %d bytes; index node %d bytes; disk %.0f MB; reserve %.0f MB; the collector starts below %.0f MB%s%s" % (
+            conf["Maxdatablocksz"], conf["Maxblocksz"], space["Total"] / MB, conf["Reserve"] / MB, conf["Lowwater"] / MB,
+            " and tells the disk of what it frees" if conf.get("Discard") else "", opts))
         lines = []
         for d in ds + [total(ds)]:
             r = row(d)
@@ -375,6 +423,11 @@ def main():
                       p["Time"] / NS, p["MarkTime"] / NS, p["MarkReads"], p["MarkReadBytes"] / MB,
                       p["LiveBlocks"], p["Segments"], p["EmptySegments"], p["MarkMemory"] / MB, p["Dropped"],
                       p["Swept"], p["Blocks"], p["Listed"] / MB, p.get("Small", 0) / MB, p["Stranded"] / MB))
+
+        hs = held_lines(ds, held(leafdir))
+        if hs:
+            print()
+            table(["disk file", "mean MB", "most MB", "end MB", "discard MB"], hs)
 
         ls = layouts(leafdir)
         if ls:

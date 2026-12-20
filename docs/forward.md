@@ -314,7 +314,7 @@ Contents:
   65,535 bytes made `Write` panic, and a `Committime` of zero
   made the store panic when it was opened. `OpenDisk` now refuses
   these. The format is unchanged.
-- Committed with this revision: discard ("Discard, as built",
+- In bf6cce6: discard ("Discard, as built",
   section 5; `discard_test.go`, `filedisk_linux_test.go`, and a
   case in `crash_test.go`). With `Config.Discard` a pass of the
   collector tells the disk of the free blocks on the lists it has
@@ -326,6 +326,13 @@ Contents:
   average where it held 186, and a pass takes 26 ms where it took
   9. A block device is not told yet, and the option has not run
   on the mount.
+- Committed with this revision: the scripts of the mount run
+  record what the file system holds for the disk file ("Discard,
+  as built", under "The record of a mount run"). `run.sh` reads it
+  every second and at the end of each phase; `report.py` prints
+  the mean, the most and the last of each phase, with the bytes
+  discarded. Tried off the mount, with the script's own functions
+  around three replays. The store is unchanged.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -6197,12 +6204,73 @@ of the three.
   every run. As that reads, a longer pass ends with less room,
   and the next begins at another moment; it is not proven.
 
+**The record of a mount run** (`workloads/run.sh`,
+`workloads/report.py`). The mount run could not show what discard
+saves: its statistics are the store's, and the store does not
+know what the file system holds for its disk file.
+
+- `run.sh` reads that (`stat`) every second, from the format of
+  the disk to the end of the leaf size, and once more at the end
+  of each phase, when it saves the statistics. The lines are in
+  `disk-held` beside the statistics: the time, the bytes, and the
+  phase's name in the line of its end. A reading each second and
+  not only at the ends of phases, because the figure rises until
+  a pass and falls with it: in the replay above the mean was 81
+  MB and the end 99.
+- `report.py` prints a table `disk file` for each leaf size: for
+  each phase the mean of its readings, the most, the last, and
+  the bytes of which the collector told the disk
+  (`Counters.Discarded`). The head of the tables says when the
+  store ran with the setting. A run without `disk-held` has no
+  such table, and the reports of the three whole runs on the
+  mount are, byte for byte, what they were.
+- The store is not changed, and nothing runs as root that did
+  not.
+
+Tried off the mount, where the script cannot run its phases. A
+harness took `held`, `sample` and `snap` out of `run.sh` as they
+stand and ran them around three replays in turn, against navafs of
+the tree on a sparse file of 256 MB on ext4: SQLite with a journal
+(`delete`), SQLite with a write-ahead log that grows (`walgrow`),
+and `delete` again in another directory. The report of each run:
+
+| Phase | Without: mean, MB | Most | End | With `-discard`: mean, MB | Most | End | Discarded, MB |
+|---|---|---|---|---|---|---|---|
+| journal, first | 184 | 256 | 256 | 77 | 139 | 95 | 420 |
+| write-ahead log | 256 | 256 | 256 | 141 | 212 | 212 | 183 |
+| journal, second | 256 | 256 | 256 | 130 | 227 | 157 | 578 |
+| all | 228 | 256 | 256 | 111 | 227 | 157 | 1,181 |
+
+- The store wrote 989 MB for 733 MB of the clients' in both, in
+  11 passes that gained 858 MB; the passes took 0.16 s in all
+  without the setting and 0.34 s with it. Every file was read
+  back as written.
+- The figures of the table are those that a separate count over
+  `disk-held` gives, and each line that `snap` wrote is what the
+  harness read from the file system at the same moment.
+- Of the 1,181 MB that the disk was told of, 858 MB were gained
+  by those passes: 27 % was told again, where a quarter in the
+  one replay.
+- The whole script then ran off the mount, with a stand-in for
+  `sudo` that mounts nothing, so that its phases wrote into a
+  plain directory while a replay wrote to its server: it started
+  and stopped the reader of the file, wrote a line at each
+  phase's end, and left no process behind, nor did it when a
+  phase failed. With `NOMOUNT=1` it records nothing, as it saves
+  no statistics.
+
+It is one run of each, and the readings are of ext4. A file
+system that counts a file's blocks later than it takes them would
+give other figures.
+
 **Limits.**
 
 - A block device is not told. That is the case flash first is
   about: on a file the discard reaches the device only as the
   file system passes it on.
-- Not run on the mount.
+- Not run on the mount. The scripts are ready for it:
+  `NAVAFS_FLAGS="-discard" workloads/run.sh`, beside a run
+  without the flag, since no earlier run has the readings.
 - What a discard costs a device is not measured. On a device that
   is slow to discard, telling it again of blocks it was told of
   would matter, and a record of what it has been told would be

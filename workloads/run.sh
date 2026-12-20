@@ -50,8 +50,10 @@ treename=$(basename "$TREE")
 server=
 mounted=
 renewer=
+sampler=
 cleanup() {
 	trap - EXIT
+	if [ -n "$sampler" ]; then kill -TERM "$sampler" 2>/dev/null || true; fi
 	if [ -n "$mounted" ]; then sudo umount "$MNT" || true; fi
 	if [ -n "$server" ]; then kill -TERM "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
 	if [ -n "$renewer" ]; then kill -TERM "$renewer" 2>/dev/null || true; fi
@@ -75,16 +77,36 @@ if [ -z "$NOMOUNT" ]; then
 	renew sudo & renewer=$!
 fi
 
-# snap saves the statistics under the name of the phase that just ended.
-# The phase's writes are made durable first, by an fsync of the mount
-# point, which the server answers by committing the whole file system.
-# A store that is stuck (discard, below) can commit nothing.
+# held prints the time and the bytes that the file system holds for the
+# disk file. The file is sparse: the bytes are those that the store has
+# written and, with -discard, has not told the file system to forget.
+held() {
+	echo "$(date +%s) $(($(stat -c '%b * %B' "$disk")))"
+}
+
+# sample prints a line of held every second, until it is stopped.
+sample() {
+	trap 'kill "$nap" 2>/dev/null; exit' TERM
+	while :; do
+		held
+		sleep 1 & nap=$!
+		wait "$nap"
+	done
+}
+
+# snap saves the statistics under the name of the phase that just ended,
+# and adds to disk-held a line of held with that name after it: the last
+# of the phase's samples. The phase's writes are made durable first, by
+# an fsync of the mount point, which the server answers by committing
+# the whole file system. A store that is stuck (discard, below) can
+# commit nothing.
 n=0
 snap() {
 	[ -e "$dir/stuck" ] || sync "$MNT"
 	n=$((n+1))
 	if [ -z "$NOMOUNT" ]; then
 		curl -sf "http://127.0.0.1:$STATS/navafs/stats" > "$dir/$(printf %02d $n)-$1.json"
+		echo "$(held) $1" >> "$dir/disk-held"
 	fi
 	echo "$1 $(($(date +%s) - t0))" >> "$dir/seconds"
 	t0=$(date +%s)
@@ -463,6 +485,9 @@ for leaf in $LEAVES; do
 
 	echo "== leaf $leaf"
 	if [ -z "$NOMOUNT" ]; then
+		# Both this and snap add lines to disk-held, so each opens
+		# it to append.
+		sample >> "$dir/disk-held" & sampler=$!
 		serve
 	else
 		MNT=$dir/mnt
@@ -518,6 +543,9 @@ for leaf in $LEAVES; do
 
 	if [ -z "$NOMOUNT" ]; then
 		unserve
+		kill -TERM "$sampler"
+		wait "$sampler" || true
+		sampler=
 	else
 		rm -rf "$MNT"
 	fi
