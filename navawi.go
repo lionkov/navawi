@@ -1,6 +1,7 @@
 package navawi
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,6 +50,11 @@ type Config struct {
 	// space.
 	Lowwater	uint64
 	Committime	time.Duration	// time between periodic commits; more than zero
+	// Discard has the collector tell the disk of the space that it puts
+	// on the free lists, once the lists are durable, so that a device
+	// can give up the flash behind it, or a file system the blocks. The
+	// disk must be a Discarder.
+	Discard		bool
 
 	// For the tests, whose blocks are small: the smallest free block
 	// that the store uses or lists, if not minFree.
@@ -82,11 +88,22 @@ type Disk interface {
 	Close() error
 }
 
+// A Discarder is a Disk that can be told which of its bytes hold nothing.
+//
+// Discard tells the disk that the n bytes at off hold nothing that will be
+// read before they are written again. The disk may forget all of them,
+// some of them or none, and a read of them then returns anything. A crash
+// may keep or lose a discard, as it may a write that is not synced.
+type Discarder interface {
+	Discard(off, n int64) error
+}
+
 // Store is an open navawi disk. Its methods can be called from many
 // goroutines.
 type Store struct {
 	conf	Config
 	disk	Disk
+	discarder Discarder	// the disk, if the collector tells it of free space
 	dc	*DiskCache
 	sm	*SegmentManager
 	bc	*BlockCache
@@ -157,7 +174,7 @@ func Open(diskname string, conf Config) (*Store, error) {
 		return nil, err
 	}
 
-	s, err := OpenDisk(d, conf)
+	s, err := OpenDisk(FileDisk(d), conf)
 	if err!=nil {
 		d.Close()
 		return nil, err
@@ -181,6 +198,15 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 	s := new(Store)
 	s.conf = conf
 	s.disk = d
+	if conf.Discard {
+		dd, ok := d.(Discarder)
+		if !ok {
+			return nil, errors.New("Discard is set, and the disk cannot discard")
+		}
+
+		s.discarder = dd
+	}
+
 	s.dc = NewDiskCache(d, conf.Dcacheblksz, conf.Dcachesz)
 	s.sm, err = NewSegmentManager(s.dc, d, conf.minGap(), conf.minFree())
 	if err != nil {

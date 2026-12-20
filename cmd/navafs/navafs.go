@@ -28,6 +28,7 @@ var node = flag.Int("node", navawi.DefaultConfig.Maxblocksz, "largest index node
 var reserve = flag.Uint64("reserve", navawi.DefaultConfig.Reserve, "free space kept from longer files, in bytes")
 var lowwater = flag.Uint64("lowwater", navawi.DefaultConfig.Lowwater, "room below which the collector runs in the background, in bytes; 0 for never")
 var markmem = flag.Uint64("markmem", navawi.DefaultConfig.Markmem, "limit on the memory of the collector's mark, in bytes; 0 for none")
+var discard = flag.Bool("discard", navawi.DefaultConfig.Discard, "tell the disk of the space that the collector frees: a file comes to have holes")
 
 var fs *Fs
 var store *navawi.Store
@@ -79,6 +80,7 @@ func main() {
 	c.Reserve = *reserve
 	c.Lowwater = *lowwater
 	c.Markmem = *markmem
+	c.Discard = *discard
 
 	d, err := os.OpenFile(*disk, os.O_RDWR, 0666)
 	if err != nil {
@@ -86,7 +88,7 @@ func main() {
 		return
 	}
 
-	err = setup(d, c)
+	err = setup(navawi.FileDisk(d), c)
 	if err != nil {
 		log.Println(err)
 		return

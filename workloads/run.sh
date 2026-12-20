@@ -35,7 +35,7 @@ MSIZE=${MSIZE:-}		# the client's message size; the kernel's default if empty
 PORT=${PORT:-5640}
 STATS=${STATS:-6060}
 NOMOUNT=${NOMOUNT:-}
-NAVAFS_FLAGS=${NAVAFS_FLAGS:-}	# more flags for navafs: -node, -reserve, -lowwater, -markmem
+NAVAFS_FLAGS=${NAVAFS_FLAGS:-}	# more flags for navafs: -node, -reserve, -lowwater, -markmem, -discard
 TRACE=${TRACE:-}		# set to have navafs log every 9P message
 
 mkdir -p "$OUT/bin"

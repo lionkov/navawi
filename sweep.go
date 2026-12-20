@@ -28,6 +28,11 @@ type Collection struct {
 	// Stranded is the bytes of the swept segments that no live block
 	// covers and that are in gaps too small to list.
 	Stranded uint64
+
+	// Discarded is the bytes of the free blocks on those lists that
+	// the pass told the disk of, if Config.Discard is set: all but
+	// their headers.
+	Discarded uint64
 }
 
 // A segment's part of a pass: the free blocks to put on its list; the
@@ -264,6 +269,26 @@ func (s *Store) collect(stop <-chan struct{}) (*Collection, error) {
 		// free, which loses nothing.
 		done(false)
 		return nil, err
+	}
+
+	// The lists are durable, and until endSweep the allocator takes none
+	// of them: nothing is written into the free blocks meanwhile, and
+	// nothing reads what a free block holds after its header. The disk
+	// may forget it. An old list that ran onto these blocks had headers
+	// there, which is why the disk is not told before the records are
+	// durable.
+	if s.discarder != nil {
+		for _, e := range all {
+			n := e.end - e.start - FBHeaderSize
+			if err = s.discarder.Discard(int64(e.start+FBHeaderSize), int64(n)); err != nil {
+				// The lists are written, and stand.
+				done(true)
+				s.passes++
+				return nil, fmt.Errorf("discard of %d bytes at offset %d: %w", n, e.start+FBHeaderSize, err)
+			}
+
+			c.Discarded += n
+		}
 	}
 
 	done(true)

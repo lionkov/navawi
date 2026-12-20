@@ -1,6 +1,7 @@
 package navawi
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"math/rand"
@@ -30,6 +31,9 @@ var testConfig = Config{
 type diskWrite struct {
 	off  int64
 	data []byte
+
+	// The write is a discard, and data what it left of the bytes.
+	discard bool
 }
 
 // memDisk is a Disk kept in memory. It records every write, and the number
@@ -44,6 +48,13 @@ type memDisk struct {
 
 	// If set, wrote is called after each write, with what was written.
 	wrote func(p []byte)
+
+	// The ranges that were discarded, in order, and the error that
+	// Discard returns, if it is to fail. If set, discarding is called
+	// before each discard.
+	discards   []extent
+	discardErr error
+	discarding func(off, n int64)
 }
 
 func newMemDisk(size int) *memDisk {
@@ -74,7 +85,7 @@ func (d *memDisk) WriteAt(p []byte, off int64) (int, error) {
 	}
 
 	copy(d.data[off:], p)
-	d.writes = append(d.writes, diskWrite{off, append([]byte(nil), p...)})
+	d.writes = append(d.writes, diskWrite{off: off, data: append([]byte(nil), p...)})
 	wrote := d.wrote
 	d.Unlock()
 	if wrote != nil {
@@ -82,6 +93,34 @@ func (d *memDisk) WriteAt(p []byte, off int64) (int, error) {
 	}
 
 	return len(p), nil
+}
+
+// Discard makes garbage of the range, the worst that a disk may do with
+// it: whoever reads the bytes before writing them reads no block, no
+// header and no fragment. The discard is recorded as a write of the
+// garbage, since a crash may keep it or lose it as it may a write.
+func (d *memDisk) Discard(off, n int64) error {
+	d.Lock()
+	discarding := d.discarding
+	d.Unlock()
+	if discarding != nil {
+		discarding(off, n)
+	}
+
+	d.Lock()
+	defer d.Unlock()
+	if d.discardErr != nil {
+		return d.discardErr
+	}
+	if off < 0 || n <= 0 || off+n > int64(len(d.data)) {
+		return errors.New("discard past the end of the disk")
+	}
+
+	garbage := bytes.Repeat([]byte{0xdd}, int(n))
+	copy(d.data[off:], garbage)
+	d.writes = append(d.writes, diskWrite{off, garbage, true})
+	d.discards = append(d.discards, extent{uint64(off), uint64(off + n)})
+	return nil
 }
 
 func (d *memDisk) Sync() error {

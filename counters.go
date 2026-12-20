@@ -31,13 +31,15 @@ type Counters struct {
 
 	// The passes of the collector that ended, those of them that
 	// began in the background, the time they took, what their marks
-	// read, and the bytes they added to the free lists.
+	// read, the bytes they added to the free lists, and the bytes of
+	// free blocks that they told the disk of (Config.Discard).
 	Passes           uint64
 	BackgroundPasses uint64
 	PassTime         time.Duration
 	MarkReads        uint64
 	MarkReadBytes    uint64
 	Gained           uint64
+	Discarded        uint64
 	LastPass         PassCounters
 
 	// Writes that found no room and looked for it, with a commit and
@@ -137,6 +139,7 @@ func (bc *BlockCache) countPass(c *Collection, background bool) {
 	cnt.MarkReads += m.Read
 	cnt.MarkReadBytes += m.ReadBytes
 	cnt.Gained += c.Gained
+	cnt.Discarded += c.Discarded
 	cnt.LastPass = last
 	bc.Unlock()
 }

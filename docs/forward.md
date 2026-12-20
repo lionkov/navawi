@@ -304,7 +304,7 @@ Contents:
   4.5 % more leaves; no phase failed.
   Also, the roadmap table of section 3 and the checkpoint in
   section 8 now say what section 10 says.
-- Committed with this revision: three small faults corrected
+- In db115ab: three small faults corrected
   ("Three small faults, as built", section 5; `path_test.go`,
   `navawi_test.go`). `seek` left the end of the leaf at zero in a
   path to a file of one leaf; nothing read it, and no file was
@@ -314,6 +314,18 @@ Contents:
   65,535 bytes made `Write` panic, and a `Committime` of zero
   made the store panic when it was opened. `OpenDisk` now refuses
   these. The format is unchanged.
+- Committed with this revision: discard ("Discard, as built",
+  section 5; `discard_test.go`, `filedisk_linux_test.go`, and a
+  case in `crash_test.go`). With `Config.Discard` a pass of the
+  collector tells the disk of the free blocks on the lists it has
+  written, once the lists are durable. A disk that can be told is
+  a `Discarder`; a regular file on Linux is one, and comes to have
+  holes. navafs has `-discard`. It is off by default, and the
+  format is unchanged. In a replay of SQLite with a journal on a
+  disk file of 256 MB, the file system holds 81 MB for the file on
+  average where it held 186, and a pass takes 26 ms where it took
+  9. A block device is not told yet, and the option has not run
+  on the mount.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -323,9 +335,9 @@ To check a copy of the tree:
 
 ```
 go build ./... && go vet ./...
-go test .             # about 20 s; TestCrash runs 500 generations
-go test -short .      # about 6 s
-go test -race .       # 4 to 5 minutes
+go test .             # about 26 s; TestCrash runs 500 generations
+go test -short .      # about 8 s
+go test -race .       # 5 to 6 minutes
 ```
 
 The module needs `github.com/lionkov/ninep`, so a fresh machine needs
@@ -510,7 +522,9 @@ free block: | header 16 | ... |
   count for the segments with the most live blocks, and the pass
   leaves those as they are. A pass begins in the background when a
   commit leaves less room than `Config.Lowwater` (128 MB by default)
-  and there may be space to find.
+  and there may be space to find. With `Config.Discard`, a pass
+  then tells the disk of the free blocks on the lists it wrote
+  (`Discarder`; section 5, "Discard, as built").
 - **A full disk.** A write that finds no room fails with `ErrFull` and
   changes nothing; the store goes on working. A write that makes its
   file longer must leave the reserve (`Config.Reserve`, 16 MB by
@@ -555,7 +569,7 @@ records it, and a fragment that does not holds the one before.
 | Tool | Purpose |
 |---|---|
 | `cmd/navafmt` | Format a disk |
-| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-node`, `-reserve`, `-lowwater` and `-markmem` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters, the clients' writes, reads and syncs, and the 9P requests begun and answered with their bytes, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk; `/navafs/goroutines` gives the stack of every goroutine of the server |
+| `cmd/navafs` | A 9P2000.L and 9P2000.u file server on a navawi disk (`-disk`, `-addr`, default `:5640`). `-leaf`, `-node`, `-reserve`, `-lowwater`, `-markmem` and `-discard` set the store. Statistics over HTTP (`-stats`, default `:6060`): `/navafs/stats` gives the settings, the space, the store's counters, the clients' writes, reads and syncs, and the 9P requests begun and answered with their bytes, as JSON; `/navafs/extents?path=P` gives how the files under `P` lie on the disk; `/navafs/goroutines` gives the stack of every goroutine of the server |
 | `cmd/navafsx` | Random-operation stress test against a model |
 | `cmd/navatest` | A small test of reads and writes |
 | `cmd/navadump` | Print the tree of a named root (`-n`, default `navafs`) |
@@ -6057,6 +6071,155 @@ fails in the same way and for the same reason.
   only. The node sizes that have been tried are 256 to 8,192
   bytes.
 
+### Discard, as built
+
+The store tells the disk which of its bytes are free, which
+section 8 asked for under "What flash first implies". Off by
+default. The format is unchanged, and no read or write does more
+work: the collector's pass does it.
+
+**The interface** (`navawi.go`). `Disk` is as it was. A disk that
+can be told is also a `Discarder`: `Discard(off, n)` says that
+the bytes hold nothing that will be read before they are written
+again. The disk may forget all of them, some or none, and a crash
+may keep a discard or lose it. `Config.Discard` has the collector
+use it; `OpenDisk` refuses the setting for a disk that is no
+`Discarder`.
+
+**The pass** (`sweep.go`). When the records of the free lists are
+durable, the pass tells the disk of each free block on the lists
+it wrote, of all of the block but its header of 16 bytes. Then it
+lets the allocator take the lists.
+
+- Nothing reads what a free block holds after its header, and
+  nothing is written there while the pass keeps the allocator
+  from the segment. A mount follows the chain from the checkpoint
+  that the pass wrote and made durable before its sweep, so no
+  fragment in a free block is needed.
+- The disk is told after the records are durable, not before: a
+  crash between would leave the old lists, whose headers may lie
+  inside the new blocks. That loses no data, only space until the
+  next pass, which is what the order of the sweep's two steps is
+  for as well.
+- A discard that fails fails its pass with the disk's error. The
+  lists are written and stand. The blocks that the disk was not
+  told of are not told of later, unless their lists change.
+- A pass writes the list of a segment whose gaps grew, and tells
+  the disk of every free block on it, those of the last pass
+  among them. Nothing records what the disk has been told.
+- `Collection.Discarded` and `Counters.Discarded` count the bytes.
+
+**A file** (`filedisk_linux.go`). `FileDisk(f)` returns a regular
+file as a `Disk` that discards, on Linux: it punches a hole
+(`fallocate`) where the range covers whole blocks of the file
+system, and leaves the ends, since a hole in part of a block is a
+write of zeros. `Open` uses it. navafs has `-discard`, and opens
+its disk the same way. A block device is returned as it is, and
+`-discard` is then refused: the call that tells a device
+(`BLKDISCARD`) destroys what it names, and there is no device
+here to try it on. On another system no file discards.
+
+**Tests.**
+
+- `TestDiscard` (`discard_test.go`): 30 files on a disk of 512
+  KB, half of them removed, and a pass. The test's disk makes
+  garbage of what it is told of. The discards are exactly the
+  free blocks of the lists less their headers, one each; they
+  follow the sync of the records with no write among them; the
+  allocator may take none of their segments meanwhile; the files
+  that stay are read from the disk opened again; new files go
+  into discarded blocks; and a second pass tells the disk of
+  nothing.
+- `TestNoDiscard`, `TestDiscardRefused`, `TestDiscardFails`: no
+  discard without the setting; the setting refused for a disk
+  with no `Discard`; a failing discard fails the pass, and the
+  lists stand.
+- `TestCrashDiscard` (`crash_test.go`): `TestCrash` with the
+  setting, on the disk that makes garbage. A discard is among the
+  writes that a crash keeps, loses or tears. Seeds 1 to 10 pass,
+  with 800 to 1,300 crash states and 3 to 15 discards each. The
+  counts of one seed differ a little from run to run, as those of
+  `TestCrash` do without the setting (2,308 and 2,476 states in
+  two runs). With `-short` the workload is half as long and may
+  make no discard; the test then proves nothing, and passes.
+- `TestFileDiscard` (`filedisk_linux_test.go`): a store on a real
+  file of 16 MB, through `Open`. Six of eight files of 1 MB are
+  removed; after the pass the file system holds less for the
+  file by what the pass discarded, to within two blocks a free
+  block. The two files that stay and four new ones are read from
+  the file opened again. It ran on ext4.
+- Each of ten safeguards was undone in a scratch copy, and a test
+  failed for each: the header discarded with its block; the
+  discards after the allocator is let in; the discards before the
+  records; discards without the setting; the setting taken for a
+  disk that cannot; the error dropped; the lists not kept after
+  an error; the hole rounded outward; no hole made; the bytes not
+  counted. Two of the first ten did not build and proved nothing;
+  they were rewritten.
+- The suite passes, in 26 s where it took 20, and so does the run
+  with the race detector, in 5.5 minutes where 4.5. The store
+  also builds for a system that is not Linux (`GOOS=darwin go
+  vet`), where it was not run.
+
+**A replay.** SQLite with a journal (`delete`), at the default
+leaf, against navafs of the tree on a sparse file on ext4, with
+and without `-discard`. The disk is small so that the collector
+passes: on 4 GB, as in the earlier replays, it makes no pass.
+
+| Disk | `-discard` | Written, MB | Passes | Pass time, ms | Discarded, MB | File system holds: mean, MB | Most | At the end |
+|---|---|---|---|---|---|---|---|---|
+| 512 MB | no | 424.4 | 1 | 13 | 0 | 224 | 420 | 424 |
+| 512 MB | yes | 424.4 | 1 | 55 | 362 | 202 | 401 | 70 |
+| 256 MB | no | 424.4 | 3 | 25 to 29 | 0 | 184 to 189 | 268 | 268 |
+| 256 MB | yes | 424.4 | 3 | 77 to 81 | 441 | 80 to 82 | 150 to 152 | 99 |
+
+The pass time is of all the passes of a run. On 256 MB each
+variant ran three times, and the file system's figures are of two
+of the three.
+
+- The store writes the same bytes in the same fragments either
+  way, and the file is read back as written.
+- On 256 MB the file system holds 80 to 82 MB for the disk file
+  on average, read each second, where it holds 184 to 189, and
+  never more than 152 where the file fills at 268.
+- A pass takes three to four times as long. On 512 MB the one
+  pass takes 55 ms where 13, for 2,036 holes: 20 microseconds a
+  hole. On 256 MB a pass takes 26 ms where 9, and the three are
+  0.15 % of the replay.
+- The replay takes 48.7 to 51.7 s with discard and 48.2 to 50.0
+  without, three runs each. The two ranges overlap; the runs do
+  not show that writing into holes costs time, nor that it does
+  not.
+- Of the 441 MB that the disk was told of on 256 MB, 333 MB were
+  gained by those passes. The rest, a quarter, is blocks told of
+  again because their segment's list changed.
+- The three passes gain 14 KB more with discard, the same in
+  every run. As that reads, a longer pass ends with less room,
+  and the next begins at another moment; it is not proven.
+
+**Limits.**
+
+- A block device is not told. That is the case flash first is
+  about: on a file the discard reaches the device only as the
+  file system passes it on.
+- Not run on the mount.
+- What a discard costs a device is not measured. On a device that
+  is slow to discard, telling it again of blocks it was told of
+  would matter, and a record of what it has been told would be
+  the remedy.
+- The store learns that a file system makes no holes only when
+  the first pass fails.
+- The free space of a new disk is not discarded: `FormatDisk`
+  tells the disk of nothing, so a file or a device that held
+  something before keeps it until the store writes there or a
+  pass lists the space again.
+- Gaps too small to list are not told of, nor what the allocator
+  holds and lets go of.
+- The disk of the crash test makes garbage of every discard. A
+  disk that forgets some discards for good is not modelled apart;
+  a discard that is lost leaves the bytes as every other crash
+  test has them.
+
 ## 6. The cleaner
 
 ### The question
@@ -6829,7 +6992,11 @@ default leaf, as built").
   reuse are nearly the whole cleaner; the figure of merit is write
   amplification, not seeks; evacuation and several logs wait for
   measurements. The store should tell the device which extents are
-  free (discard), which the `Disk` interface cannot yet do.
+  free (discard). It now can (section 5, "Discard, as built"): a
+  pass tells a disk that is a `Discarder` of the free blocks it
+  lists, and a regular file is one. Not built: a block device.
+  Not measured: the option on the mount, and what a discard costs
+  a device.
 - **The mark on many small files.** The mark reads every leaf that
   holds IDs. For 100 million files at about 80 bytes an entry that is
   8 GB of directories. The estimate in section 7 covers large files
@@ -7170,6 +7337,8 @@ open is in section 8.
 | `leafend_test.go` | The tests of writes that begin where a leaf ends |
 | `cut_test.go` | The tests of the cut: what a write that replaces bytes leaves of the leaves at its bounds, and what a write at the end of the file leaves of a committed last leaf |
 | `node_test.go` | A disk written with one limit on its index nodes and opened with another |
+| `filedisk_linux.go`, `filedisk_other.go` | A file as a `Disk`: on Linux a regular file discards, by holes |
+| `discard_test.go`, `filedisk_linux_test.go` | The tests of discard: what a pass tells the disk and when, and a file that gives blocks back |
 | `path_test.go` | The offsets that a path holds after a step and after a seek, and the levels of a file that a write leaves shorter |
 | `workloads/` | The scripts for the kernel mount: `run.sh` runs the phases at each leaf size, `report.py` makes the tables, `README.md` has the particulars |
 | `cmd/navafs/navafs_test.go` | The tests of navafs: an in-process server and ninep's client, in both dialects |

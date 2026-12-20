@@ -593,6 +593,20 @@ func TestCrashAppend(t *testing.T) {
 	crashTest(t, gens, 5, false, true, conf)
 }
 
+// TestCrashDiscard is TestCrash with a shorter workload and a store that
+// tells the disk of the free blocks its passes list. The disk makes
+// garbage of what it is told of, and a crash keeps a discard, loses it or
+// tears it, as it does a write.
+func TestCrashDiscard(t *testing.T) {
+	gens := 200
+	if testing.Short() {
+		gens = 100
+	}
+	conf := testConfig
+	conf.Discard = true
+	crashTest(t, gens, 5, false, false, conf)
+}
+
 // TestCrashFitted is TestCrash with a shorter workload that writes and
 // removes small files beside the data file, so that commits write into
 // small free blocks: the chain leads into them and out of them, the
@@ -883,6 +897,12 @@ func crashTest(t *testing.T, gens, nseg int, pebbled, appends bool, conf Config)
 	})
 
 	t.Logf("%d crashes", ncrashes)
+	if conf.Discard {
+		t.Logf("%d discards", len(d.discards))
+		if len(d.discards) == 0 && !testing.Short() {
+			t.Errorf("no free block was discarded; the test is of those that are")
+		}
+	}
 	if pebbled && st.sm.nfitted == 0 && !testing.Short() {
 		t.Errorf("no fragment went into a small free block; the test is of those that do")
 	}
