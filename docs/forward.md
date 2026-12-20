@@ -295,7 +295,13 @@ Contents:
   with a write-ahead log that is never checkpointed is at 1.04,
   where 1.22. SQLite's log as it is by default is written over,
   not appended, and gains 0.01. The appended files are in more
-  leaves, and are read no more slowly. Not run on the mount.
+  leaves, and are read no more slowly. On the mount
+  (`20261219-072811`), which also ran the two changes before it
+  for the first time, SQLite with a journal is at 1.45 at the
+  default leaf and 1.82 at 57,344 bytes, where 1.47 and 1.97, and
+  the phase of four writers at 1.31 and 1.50, where 1.35 and
+  1.63; trees written beside a program that syncs are in 2 and
+  4.5 % more leaves; no phase failed.
   Also, the roadmap table of section 3 and the checkpoint in
   section 8 now say what section 10 says.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
@@ -5652,7 +5658,8 @@ needed now: without it two tests fail.
 
 **Limits.**
 
-- Not run on the mount.
+- Run on the mount since, with the rule for appends ("The append
+  after a sync, as built").
 - `seek` leaves the end of the leaf at zero in a path to a file
   of one leaf: it asks whether the file has levels where it means
   more than one. `growth` is written to what `seek` leaves, and
@@ -5776,7 +5783,7 @@ leaf.
 **Proposed** then: to build the rule, with its tests and a case in
 `TestCut`, and to run the phases on the mount with it. The author
 chose to build it on 2026-12-19; the part that follows is the rule
-as built. The mount has not run with it.
+as built, with the run on the mount that followed.
 
 **Limits.**
 
@@ -5881,11 +5888,88 @@ of the tree's, `delete` at 57,344 bytes writes 533,620,064 bytes
 in 12,059 fragments with either, and with the tree's code a
 second time: the logs of blocks are the same file.
 
-**Not done.** The mount has not run with the rule. The limits of
-the trial stand: no real program that appends but SQLite; a copy
-through the kernel's client, cut by a commit, may leave a short
-leaf; what more and smaller leaves do on a full disk is not
-measured.
+**On the mount.** The whole of `workloads/run.sh` with no flags
+and the binaries of e0ba9f9: the ten phases at the three leaf
+sizes, on a disk of 2 GB, in 61, 47 and 42 minutes
+(`20261219-072811`). It is the first run with the rule, with the
+path's corrections of 10574f5, and with nodes of 1,024 bytes by
+default and not by a flag. No phase failed, no store stuck, and
+the server's logs hold only the line of a new disk. Beside the run
+of ce6392a with `-node 1024` (`20261218-020648`):
+
+| Leaf | Store | `sqlite`, MB | WA | A sync, KB | Leaves of the database | `writers`, MB | WA |
+|---|---|---|---|---|---|---|---|
+| 4,096 | ce6392a | 357.6 | 1.21 | 22.3 | 6,470 | 1,077.5 | 1.21 |
+| 4,096 | e0ba9f9 | 356.8 | 1.21 | 22.3 | 6,470 | 1,075.6 | 1.21 |
+| 16,384 | ce6392a | 432.2 | 1.47 | 27.0 | 3,562 | 1,199.8 | 1.35 |
+| 16,384 | e0ba9f9 | 426.7 | 1.45 | 26.7 | 3,845 | 1,171.4 | 1.31 |
+| 57,344 | ce6392a | 579.8 | 1.97 | 36.2 | 2,900 | 1,457.4 | 1.63 |
+| 57,344 | e0ba9f9 | 535.9 | 1.82 | 33.5 | 3,285 | 1,338.3 | 1.50 |
+
+- **The mount gives what the replay gave.** The replay of `delete`
+  went from 1.46 to 1.44 at the default leaf and from 1.96 to 1.81
+  at 57,344 bytes, and left the database in 3,845 leaves at the
+  default: the mount's figures. At 4,096 bytes the phase writes
+  0.8 MB less, all of it nodes, which is the path's correction and
+  not the rule.
+- **The trees written beside the database gain more than the
+  database.** `writers` unpacks two trees and copies a third while
+  SQLite syncs 16,009 times. It wrote 28 MB less at the default
+  leaf and 119 MB less at 57,344 bytes, of which the database by
+  itself accounts for 5.5 and 44, if it gained there what it
+  gained in `sqlite`. Each sync commits the last leaf of every
+  file that is being written, and the write that follows no longer
+  writes that leaf again.
+- **What the limit of the trial foresaw is there, and small.** A
+  tree unpacked beside the database is in 2.0 to 2.3 % more leaves
+  at the default leaf, 23,109 to 23,177 where 22,648, and in 4.4
+  to 4.7 % more at 57,344 bytes, 14,316 to 14,355 where 13,707:
+  three trees at each size. At 4,096 bytes it has the leaves it
+  had. Every tree and file written with no program syncing beside
+  it has, at every size, exactly the leaves it had: the unpacked
+  tree, the build, the file of 230 MB, the copies of `churn` and
+  `full`, and those of the five rounds of `holes` and of `thin`.
+  No periodic commit left a short leaf in them.
+- **Fewer blocks, and fewer reads for the mark.** The unpacked
+  tree, of 1,224 directories, is written in about 700 fewer blocks
+  at each size, of 69,676, 25,934 and 15,995, and `sqlite` in an
+  eighth to a sixth fewer. Over the phases of a full disk the mark
+  makes 11 to 18 % fewer reads a pass at 4,096 bytes, 15 to 31 %
+  fewer at 16,384 and 31 to 39 % fewer at 57,344. It reads the
+  same bytes to within 4 % in twelve of the fifteen phases; 6 %
+  more in `full` and 8 % fewer in `holes` at 16,384, and 14 %
+  fewer in `holes` at 57,344. A pass takes
+  0.34, 0.15 and 0.09 s, where 0.34, 0.15 and 0.10. As I read it
+  this is the path's correction: a directory of one leaf no longer
+  has a node of one entry above it, which the mark read as a block
+  of its own.
+- **The other phases** are at 1.00 to 1.02, as they were. After
+  five rounds of `holes` the disk holds 1,509, 1,460 and 1,394 MB,
+  where 1,511, 1,448 and 1,380, and after five of `thin` 1,529,
+  1,473 and 1,322, where 1,529, 1,472 and 1,337. The first round
+  of `holes` at 4,096 bytes took 280 s and waited 59 s; the run
+  before had 475 and 146 s, and the two before that 213 and 218 s.
+- **The passes of a full disk vary as before.** At the default
+  leaf `full` made 81 passes, where 22 in each of the two runs
+  before, and `holes` made 112, where 322, 76 and 188. Over the
+  five phases of a full disk the three sizes made 151, 276 and 303
+  passes, where 141, 432 and 279. The run does not tell whether
+  the store of this revision makes more of them or fewer.
+- **The read phase,** from a server just started. The server reads
+  the disk 65,874, 61,296 and 54,776 times, where 65,867, 61,474
+  and 54,434. The file of 230 MB, which has the leaves it had,
+  took 1.15, 0.77 and 1.07 s, where 1.24, 0.87 and 0.90. The tree
+  written beside the database took 20.3, 18.1 and 20.6 s, where
+  18.1, 17.3 and 15.6. At 57,344 bytes that is a third longer, for
+  1.4 % more reads of the disk; at 4,096 bytes, where the tree has
+  the leaves it had and the server reads as often, it is 12 %
+  longer. One reading of each. The run does not show that the
+  added leaves cost a reader, and does not show that they cost
+  nothing.
+
+**Limits.** No real program that appends but SQLite. What more
+and smaller leaves do on a full disk is not measured. Of a tree
+written beside a program that syncs there is one reading a size.
 
 ## 6. The cleaner
 
@@ -6720,9 +6804,14 @@ default leaf, as built").
   such a leaf of 4,096 bytes or more alone, records appended with
   a sync at every eighth are at 1.68 where 3.83 at the default
   leaf, and at 1.73 where 10.17 at 57,344 bytes. The rule is
-  built ("The append after a sync, as built"). Not run on the
-  mount; not measured: an appending program other than SQLite,
-  and what more and smaller leaves do on a full disk.
+  built ("The append after a sync, as built"). On the mount
+  SQLite is then at 1.45 and 1.82 at the two larger leaves, and
+  files written beside a program that syncs gain as well, in 2 to
+  4.7 % more leaves. Not measured: an appending program other
+  than SQLite; what more and smaller leaves do on a full disk;
+  and whether a tree written beside a program that syncs is read
+  more slowly, of which the one run has one reading a size, 5 to
+  32 % longer, with 12 % longer where the tree did not change.
 - **Read locality** under hole reuse, on hard disks above all.
   Measured in part (section 5, "The second run" and "The long run"):
   files written into freed space are in 1.00 to 1.48 pieces on a
