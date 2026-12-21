@@ -38,6 +38,8 @@ below). The ten phases have run together three times, on a disk of
 to 62 minutes with index nodes of 1,024 bytes ("What SQLite still
 costs, and the size of the index node"), and in 42 to 61 minutes
 with the rule for appends ("The append after a sync, as built").
+They ran twice more at the default leaf alone, in 48 and 46
+minutes, without `-discard` and with it ("Discard, as built").
 `sqlite` fails with
 `cache=mmap` and `cache=loose` ("What to look out for", below). The
 mount options are composed from the kernel's documentation of them,

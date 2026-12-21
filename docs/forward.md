@@ -326,13 +326,23 @@ Contents:
   average where it held 186, and a pass takes 26 ms where it took
   9. A block device is not told yet, and the option has not run
   on the mount.
-- Committed with this revision: the scripts of the mount run
+- In a6526bb: the scripts of the mount run
   record what the file system holds for the disk file ("Discard,
   as built", under "The record of a mount run"). `run.sh` reads it
   every second and at the end of each phase; `report.py` prints
   the mean, the most and the last of each phase, with the bytes
   discarded. Tried off the mount, with the script's own functions
   around three replays. The store is unchanged.
+- Committed with this revision: the record of two runs on the
+  mount at the default leaf, one without `-discard` and one with
+  it ("Discard, as built", under "On the mount"). With it the
+  file system held 1,690 MB for the disk file of 2 GB on average
+  where it held 2,005 MB, and 52 to 70 % as much in the phases
+  that leave the disk room. A pass that frees a gigabyte took
+  0.06 to 0.12 s longer. The two phases that sync 16,009 times
+  took 2 s longer, of 45 and of 105, which one run does not
+  prove; no other phase took longer than in both runs without
+  the flag. No code is changed.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -6263,14 +6273,105 @@ It is one run of each, and the readings are of ext4. A file
 system that counts a file's blocks later than it takes them would
 give other figures.
 
+**On the mount.** The author ran the ten phases twice at the
+default leaf, on a disk of 2 GB, with the binaries of a6526bb:
+without the flag (`navafs-runs/20261220-132135`, 48 minutes) and
+with `NAVAFS_FLAGS="-discard"` (`navafs-runs/20261220-174836`, 46
+minutes). The disk file is on ext4. No phase failed, the store did
+not stick, and the server logged no error in either. What the file
+system held for the disk file, in megabytes, and what the passes
+did with the flag:
+
+| Phase | Without: mean | With: mean | Most | End | Discarded | Gained |
+|---|---|---|---|---|---|---|
+| `sqlite` | 1,894 | 986 | 1,917 | 655 | 1,496 | 1,496 |
+| `churn` | 1,952 | 1,179 | 1,851 | 873 | 1,283 | 1,120 |
+| `writers` | 2,037 | 1,431 | 1,894 | 1,151 | 932 | 798 |
+| `full` | 2,048 | 1,639 | 2,026 | 430 | 3,639 | 3,280 |
+| `pairs` | 2,048 | 1,479 | 2,021 | 2,021 | 14 | 2 |
+| `holes` | 2,048 | 1,726 | 1,935 | 1,935 | 4,476 | 3,213 |
+| `copies` | 2,048 | 1,313 | 2,021 | 2,021 | 1,642 | 1,603 |
+| `thin` | 2,048 | 1,883 | 2,026 | 1,975 | 4,662 | 3,850 |
+| all | 2,005 | 1,690 | 2,026 | 1,975 | 18,142 | 15,362 |
+
+The four phases before these make no pass, and the two runs agree
+in them: the file grows to 393 MB by the end of `git`, and what
+is written for the `read` phase takes it to 1,740 MB.
+
+- **What it saves.** Without the flag the file system holds all
+  of the 2 GB from `writers` on. With it the file system holds 1,690
+  MB on average over the phases, 315 MB less. In `sqlite`,
+  `churn` and `writers`, which leave the disk room, it holds 52,
+  60 and 70 % of what it holds without. In `holes` and `thin` the
+  files on the full disk are 1.1 to 1.5 GB, and the file system
+  holds 1.7 and 1.9 GB on average: what a pass gives back is
+  soon written again.
+- **The figure at the end of a phase** depends on when the last
+  pass ran: 430 MB after `full`, whose last act has statfs run a
+  pass over an empty disk, and 1,975 MB after `thin`, which
+  removes everything and makes no pass. The mean is the figure to
+  compare.
+- **What a pass costs.** Three phases make one pass each, the
+  same pass in every run, and the run of 2026-12-19 gives a second
+  figure without the flag:
+
+  | Pass of | Free blocks listed | Discarded, MB | Without, s | With, s |
+  |---|---|---|---|---|
+  | `sqlite` | 1,002 | 1,496 | 0.30, 0.31 | 0.38 |
+  | `churn` | 2,550 | 1,283 | 0.06, 0.07 | 0.13 |
+  | `writers` | 20,332 | 932 | 0.17, 0.17 | 0.29 |
+
+  A pass that frees about a gigabyte takes 0.06 to 0.12 s longer.
+  On the full disk, where a pass frees little, a pass takes 0.13
+  to 0.18 s with the flag and 0.14 to 0.16 s without, in `full`,
+  `pairs`, `holes`, `copies` and `thin`: no difference shows.
+- **What the phases cost.** The phases took 2,690 s with the flag
+  and 2,768 s without, and 2,723 s in the run of 2026-12-19.
+  `sqlite` and `writers`, which sync 16,009 times each, took 47
+  and 107 s with the flag where 45 and 105, and 44 and 105 on
+  2026-12-19. No other phase took longer with it than in both
+  of those runs. Two seconds are at the edge of what whole seconds and
+  one run show. They may be real: where a hole was, the file
+  system must allot blocks again, and a sync has that to make
+  durable as well; it is not proven. The fillings of `holes` and
+  `thin` wrote 5.0 to 11.0 MB/s with the flag and 5.7 to 11.8
+  without.
+- **The store's work is the same**: write amplification 1.03 in
+  all three runs, 1.45 in `sqlite`, 1.31 or 1.32 in `writers`;
+  the same mean extents but for a kilobyte in three rounds of
+  `thin`; and in each round of `holes` and `thin` the same share
+  of what was removed written back, to within a point.
+- **Told again.** The disk was told of 18,142 MB where the passes
+  gained 15,362: 15 % of what it was told it had been told
+  before. In the replay it was a quarter.
+- **The count of passes on a full disk is no measure.** Without
+  the flag `full` made 81 passes in one run and 22 in the other,
+  and `holes` 112 and 390; with it they made 19 and 216. The sums
+  of pass time follow the counts, 41 to 75 s a run, and say
+  nothing of discard. The time of one pass does, above.
+
+What the two runs do not show:
+
+- **A reader.** The `read` phase comes before the first pass, so
+  nothing is read back from space that was discarded and written
+  again, where the file system may have laid the file in more
+  pieces.
+- **That the data stand.** After the first pass the phases read
+  little of what they wrote: SQLite its pages, and nothing of the
+  copies of the tree. That no block is lost is what the tests
+  show, not these runs.
+- **Another leaf size, another file system, a device.** It is one
+  run of each kind, at 16,384 bytes, on ext4.
+
 **Limits.**
 
 - A block device is not told. That is the case flash first is
   about: on a file the discard reaches the device only as the
   file system passes it on.
-- Not run on the mount. The scripts are ready for it:
-  `NAVAFS_FLAGS="-discard" workloads/run.sh`, beside a run
-  without the flag, since no earlier run has the readings.
+- Off by default. To be the default it would have to do no harm
+  where it cannot work: today the setting is refused for a block
+  device, and on a file system that makes no holes the first pass
+  fails.
 - What a discard costs a device is not measured. On a device that
   is slow to discard, telling it again of blocks it was told of
   would matter, and a record of what it has been told would be
@@ -7062,9 +7163,12 @@ default leaf, as built").
   measurements. The store should tell the device which extents are
   free (discard). It now can (section 5, "Discard, as built"): a
   pass tells a disk that is a `Discarder` of the free blocks it
-  lists, and a regular file is one. Not built: a block device.
-  Not measured: the option on the mount, and what a discard costs
-  a device.
+  lists, and a regular file is one. On the mount, on a file, it
+  saved 16 % of what the file system held over the ten phases and
+  30 to 48 % where the disk had room, at 0.06 to 0.12 s for a
+  pass that frees a gigabyte. Not built: a block device. Not measured: what
+  a discard costs a device. Not decided: whether it is the
+  default.
 - **The mark on many small files.** The mark reads every leaf that
   holds IDs. For 100 million files at about 80 bytes an entry that is
   8 GB of directories. The estimate in section 7 covers large files
