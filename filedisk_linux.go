@@ -18,9 +18,9 @@ type fileDisk struct {
 	unit int64 // the file system's block size
 }
 
-// FileDisk returns f as a Disk. If f is a regular file, the disk is a
-// Discarder, on Linux. A block device is not one yet: Config.Discard is
-// refused for it.
+// FileDisk returns f as a Disk. If f is a regular file of a file system
+// that makes holes, the disk is a Discarder, on Linux. A block device is
+// not one yet.
 func FileDisk(f *os.File) Disk {
 	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
@@ -32,7 +32,16 @@ func FileDisk(f *os.File) Disk {
 		return f
 	}
 
-	return &fileDisk{f, int64(st.Blksize)}
+	// Asked for a hole past the end of the file, a file system that
+	// makes holes does nothing, and one that makes none says so. If the
+	// request fails for another reason, the first discard reports it.
+	d := &fileDisk{f, int64(st.Blksize)}
+	end := (fi.Size() + d.unit - 1) / d.unit * d.unit
+	if d.punch(end, d.unit) == syscall.EOPNOTSUPP {
+		return f
+	}
+
+	return d
 }
 
 // Discard punches a hole in the file where the range covers whole blocks
@@ -45,8 +54,13 @@ func (d *fileDisk) Discard(off, n int64) error {
 		return nil
 	}
 
+	return d.punch(start, end-start)
+}
+
+// punch asks the file system for a hole of n bytes at off.
+func (d *fileDisk) punch(off, n int64) error {
 	for {
-		err := syscall.Fallocate(int(d.Fd()), fallocKeepSize|fallocPunchHole, start, end-start)
+		err := syscall.Fallocate(int(d.Fd()), fallocKeepSize|fallocPunchHole, off, n)
 		if err != syscall.EINTR {
 			return err
 		}

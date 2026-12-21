@@ -1654,6 +1654,48 @@ func TestBadDirectory(t *testing.T) {
 	}
 }
 
+// A toldDisk is a disk file that can be told of free space, and forgets
+// nothing.
+type toldDisk struct {
+	*os.File
+}
+
+func (toldDisk) Discard(off, n int64) error {
+	return nil
+}
+
+// The settings that the statistics give say whether the collector tells
+// the disk of free space: with the setting it does if the disk can be
+// told, and the server starts all the same if it cannot.
+func TestDiscardSetting(t *testing.T) {
+	conf := testConfig
+	conf.Discard = true
+	// The disk of a testFs is a file behind a type with no Discard.
+	tf := newTestFsConf(t, "9P2000.L", conf)
+	st, err := stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Config != testConfig {
+		t.Errorf("on a disk that cannot be told, the settings: %+v", st.Config)
+	}
+
+	tf.stop()
+	f, err := os.OpenFile(tf.path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setup(toldDisk{f}, conf); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = stats(); err != nil {
+		t.Fatal(err)
+	}
+	if st.Config != conf {
+		t.Errorf("on a disk that can be told, the settings: %+v", st.Config)
+	}
+}
+
 // The statistics count what the clients write, read and sync, and give
 // the store's counters with them, so that the bytes the store wrote can
 // be set against the bytes it was given. The server reports them as JSON.

@@ -235,23 +235,29 @@ func TestNoDiscard(t *testing.T) {
 	checkKept(t, st, kept)
 }
 
-// OpenDisk refuses Config.Discard for a disk that cannot discard.
-func TestDiscardRefused(t *testing.T) {
-	conf := testConfig
-	st, d := newTestStore(t, 1024*1024, conf)
+// A store with Config.Discard opens on a disk that cannot be told, and
+// works there as it does without the setting: a pass frees the space of
+// what was removed and tells the disk of nothing.
+func TestDiscardCannot(t *testing.T) {
+	st, d, kept := discardFiles(t, testConfig)
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
+	conf := testConfig
 	conf.Discard = true
-	if st, err := OpenDisk(struct{ Disk }{d}, conf); err == nil {
-		st.Close()
-		t.Fatal("OpenDisk took Config.Discard for a disk with no Discard")
+	st, err := OpenDisk(struct{ Disk }{d}, conf)
+	if err != nil {
+		t.Fatalf("a disk with no Discard, and Config.Discard: %v", err)
 	}
-	st, err := OpenDisk(d, conf)
+	defer st.Close()
+	c, err := st.Collect()
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Close()
+	if c.Swept == 0 || c.Gained == 0 || c.Discarded != 0 || st.Counters().Discarded != 0 || len(d.discards) != 0 {
+		t.Fatalf("the pass: %+v, with %d discards", *c, len(d.discards))
+	}
+	checkKept(t, st, kept)
 }
 
 // A discard that fails fails its pass, with the disk's error. The lists

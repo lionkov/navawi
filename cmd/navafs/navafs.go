@@ -28,7 +28,7 @@ var node = flag.Int("node", navawi.DefaultConfig.Maxblocksz, "largest index node
 var reserve = flag.Uint64("reserve", navawi.DefaultConfig.Reserve, "free space kept from longer files, in bytes")
 var lowwater = flag.Uint64("lowwater", navawi.DefaultConfig.Lowwater, "room below which the collector runs in the background, in bytes; 0 for never")
 var markmem = flag.Uint64("markmem", navawi.DefaultConfig.Markmem, "limit on the memory of the collector's mark, in bytes; 0 for none")
-var discard = flag.Bool("discard", navawi.DefaultConfig.Discard, "tell the disk of the space that the collector frees: a file comes to have holes")
+var discard = flag.Bool("discard", navawi.DefaultConfig.Discard, "tell the disk of the space that the collector frees, if it can be told: a file comes to have holes")
 
 var fs *Fs
 var store *navawi.Store
@@ -247,6 +247,13 @@ func serveExtents(w http.ResponseWriter, r *http.Request) {
 // server fs.
 func setup(d navawi.Disk, c navawi.Config) error {
 	var err error
+
+	// The statistics give the settings, and should say what the store
+	// does.
+	if _, ok := d.(navawi.Discarder); c.Discard && !ok {
+		log.Println("the disk cannot be told of free space: the collector does not discard")
+		c.Discard = false
+	}
 
 	store, err = navawi.OpenDisk(d, c)
 	if err != nil {

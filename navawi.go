@@ -1,7 +1,6 @@
 package navawi
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,8 +51,8 @@ type Config struct {
 	Committime	time.Duration	// time between periodic commits; more than zero
 	// Discard has the collector tell the disk of the space that it puts
 	// on the free lists, once the lists are durable, so that a device
-	// can give up the flash behind it, or a file system the blocks. The
-	// disk must be a Discarder.
+	// can give up the flash behind it, or a file system the blocks. A
+	// disk that is no Discarder is not told.
 	Discard		bool
 
 	// For the tests, whose blocks are small: the smallest free block
@@ -199,12 +198,7 @@ func OpenDisk(d Disk, conf Config) (*Store, error) {
 	s.conf = conf
 	s.disk = d
 	if conf.Discard {
-		dd, ok := d.(Discarder)
-		if !ok {
-			return nil, errors.New("Discard is set, and the disk cannot discard")
-		}
-
-		s.discarder = dd
+		s.discarder, _ = d.(Discarder)
 	}
 
 	s.dc = NewDiskCache(d, conf.Dcacheblksz, conf.Dcachesz)

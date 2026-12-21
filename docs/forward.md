@@ -333,7 +333,7 @@ Contents:
   the mean, the most and the last of each phase, with the bytes
   discarded. Tried off the mount, with the script's own functions
   around three replays. The store is unchanged.
-- Committed with this revision: the record of two runs on the
+- In 9d8ddde: the record of two runs on the
   mount at the default leaf, one without `-discard` and one with
   it ("Discard, as built", under "On the mount"). With it the
   file system held 1,690 MB for the disk file of 2 GB on average
@@ -343,6 +343,16 @@ Contents:
   took 2 s longer, of 45 and of 105, which one run does not
   prove; no other phase took longer than in both runs without
   the flag. No code is changed.
+- Committed with this revision: discard does no harm where it
+  cannot work ("Discard, as built", under "Where the disk cannot
+  be told"). A store with `Config.Discard` opens on a disk that
+  is no `Discarder`, and tells it nothing; before, it did not
+  open. `FileDisk` asks the file system at the start whether it
+  makes holes, and a file of one that makes none is no
+  `Discarder`; before, the first pass failed. navafs says at its
+  start that the disk cannot be told, and its statistics then
+  give the setting as off. Discard is still off by default. The
+  format is unchanged.
 - **Uncommitted:** `CLAUDE.md`, the two experiment
   programs
   (`gcmap_test.go`, `experiments/gcsim/`), and the research report and
@@ -6100,8 +6110,8 @@ can be told is also a `Discarder`: `Discard(off, n)` says that
 the bytes hold nothing that will be read before they are written
 again. The disk may forget all of them, some or none, and a crash
 may keep a discard or lose it. `Config.Discard` has the collector
-use it; `OpenDisk` refuses the setting for a disk that is no
-`Discarder`.
+use it. For a disk that is no `Discarder` the setting does
+nothing ("Where the disk cannot be told", below).
 
 **The pass** (`sweep.go`). When the records of the free lists are
 durable, the pass tells the disk of each free block on the lists
@@ -6132,9 +6142,9 @@ file as a `Disk` that discards, on Linux: it punches a hole
 system, and leaves the ends, since a hole in part of a block is a
 write of zeros. `Open` uses it. navafs has `-discard`, and opens
 its disk the same way. A block device is returned as it is, and
-`-discard` is then refused: the call that tells a device
-(`BLKDISCARD`) destroys what it names, and there is no device
-here to try it on. On another system no file discards.
+is not told: the call that tells a device (`BLKDISCARD`)
+destroys what it names, and there is no device here to try it
+on. On another system no file discards.
 
 **Tests.**
 
@@ -6147,10 +6157,11 @@ here to try it on. On another system no file discards.
   that stay are read from the disk opened again; new files go
   into discarded blocks; and a second pass tells the disk of
   nothing.
-- `TestNoDiscard`, `TestDiscardRefused`, `TestDiscardFails`: no
-  discard without the setting; the setting refused for a disk
-  with no `Discard`; a failing discard fails the pass, and the
-  lists stand.
+- `TestNoDiscard`, `TestDiscardFails`: no discard without the
+  setting; a failing discard fails the pass, and the lists
+  stand. `TestDiscardRefused` held that the setting is refused
+  for a disk with no `Discard`; `TestDiscardCannot` has taken
+  its place (below).
 - `TestCrashDiscard` (`crash_test.go`): `TestCrash` with the
   setting, on the disk that makes garbage. A discard is among the
   writes that a crash keeps, loses or tears. Seeds 1 to 10 pass,
@@ -6363,21 +6374,81 @@ What the two runs do not show:
 - **Another leaf size, another file system, a device.** It is one
   run of each kind, at 16,384 bytes, on ext4.
 
+**Where the disk cannot be told.** The setting did harm on two
+kinds of disk: a store did not open on a block device, and on a
+file of a file system that makes no holes every pass failed, the
+first one first. Neither is so now, which the setting needs
+before it can be the default.
+
+- **The store** (`navawi.go`). With `Config.Discard`, `OpenDisk`
+  takes a disk that is no `Discarder` and tells it nothing: the
+  passes are those of a store without the setting. A caller that
+  must know asks the disk, `d.(Discarder)`.
+- **A file** (`filedisk_linux.go`). `FileDisk` asks the file
+  system for a hole of one block past the end of the file. A file
+  system that makes holes does nothing there; one that makes none
+  answers that it does not support the request (`EOPNOTSUPP`),
+  and the file is then returned as it is, no `Discarder`. If the
+  request fails for another reason, the file is a `Discarder`
+  and its first discard fails the pass with that reason, as any
+  failed discard does: a file that is open for reading only, or
+  one that may not be changed, is a fault to report and not a
+  disk that cannot be told.
+- **navafs** (`setup`). If the setting is on and the disk is no
+  `Discarder`, navafs logs that the disk cannot be told of free
+  space, and turns the setting off, so that `/navafs/stats`, and
+  with it the head of the tables of `report.py`, say what the
+  store does. The server starts.
+- **Tests.** `TestDiscardCannot`: on a disk with no `Discard`,
+  with the setting, the store opens, a pass frees what was
+  removed and discards nothing, and the files that stay are read.
+  `TestFileDiskAsks` (`filedisk_linux_test.go`): files of 0,
+  4,096 and 20,000 bytes are `Discarder`s, and have their size,
+  their blocks and their bytes after the question.
+  `TestFileDiskCannot`: a file of `/proc`, which is regular, can
+  be written, and whose file system makes no holes, is no
+  `Discarder`; nor is a pipe. `TestFileDiskFails`: a file open
+  for reading only is a `Discarder`, and its discard reports an
+  error. `TestDiscardSetting` (navafs): the statistics give the
+  setting as off on a disk that cannot be told and as on on one
+  that can. The tests of files ask the file system themselves
+  whether it makes holes, with a hole in a file of their own, and
+  skip only if it makes none: a `FileDisk` that never discarded
+  would fail them, not skip them.
+- Each of six safeguards was undone in a scratch copy, and a
+  test failed for each: the answer of the file system not
+  heeded; the hole asked for at the front of the file, where it
+  destroys a segment's header; the setting refused by `OpenDisk`
+  as before; navafs leaving the setting on; no file ever a
+  `Discarder`; every failed request taken for a file system that
+  makes no holes. One of the six did not build at first and
+  proved nothing; it was rewritten.
+- The suite passes, and so do the short run and the run with the
+  race detector. A replay of SQLite with a journal against the
+  new navafs with `-discard`, on a file of 256 MB on ext4, is as
+  before: 3 passes, 420 MB discarded, the file read back as
+  written.
+- No crash case comes with it: the change writes nothing, and
+  the hole asked for lies where the store keeps nothing.
+
+What is not tried: a file system that makes no holes for an
+ordinary file, such as FAT or an NFS server without the call.
+There is none here that a user may write to; `/proc` stands for
+it, and gives the same answer through the same call. A file
+system that answers the question at the end of the file one way
+and a discard inside it another would fail its passes as before.
+
 **Limits.**
 
 - A block device is not told. That is the case flash first is
   about: on a file the discard reaches the device only as the
   file system passes it on.
-- Off by default. To be the default it would have to do no harm
-  where it cannot work: today the setting is refused for a block
-  device, and on a file system that makes no holes the first pass
-  fails.
+- Off by default. That is now a decision and no longer a fault
+  to mend first.
 - What a discard costs a device is not measured. On a device that
   is slow to discard, telling it again of blocks it was told of
   would matter, and a record of what it has been told would be
   the remedy.
-- The store learns that a file system makes no holes only when
-  the first pass fails.
 - The free space of a new disk is not discarded: `FormatDisk`
   tells the disk of nothing, so a file or a device that held
   something before keeps it until the store writes there or a

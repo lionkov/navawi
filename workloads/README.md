@@ -250,9 +250,9 @@ How they bear on what is open:
   bytes of which the collector told the disk. Two runs, one with
   the flag and one without, show what it saves; `pass s` and `secs`
   of the same two runs show what it costs. The head of each table
-  says whether the flag was set. The file system under `OUT` must
-  make holes, as ext4 does; where it does not, the first pass of
-  the collector fails.
+  says whether the store discarded. The file system under `OUT`
+  must make holes, as ext4 does; where it does not, navafs says in
+  `navafs.log` that the disk cannot be told, and discards nothing.
 
 The raw statistics are JSON, one file for each phase, as
 `/navafs/stats` on the server's statistics port gives them: the

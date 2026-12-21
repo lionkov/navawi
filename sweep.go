@@ -30,8 +30,8 @@ type Collection struct {
 	Stranded uint64
 
 	// Discarded is the bytes of the free blocks on those lists that
-	// the pass told the disk of, if Config.Discard is set: all but
-	// their headers.
+	// the pass told the disk of, if Config.Discard is set and the disk
+	// is a Discarder: all but their headers.
 	Discarded uint64
 }
 
